@@ -562,6 +562,10 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 4, "SCAN", "0", "TYPE", "123");
     CHECK(strcmp(r, "-ERR unknown type name '123'") == 0, "SCAN TYPE unknown: returns ERR unknown type name '123'",
           pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "SCAN", "-1");
+    CHECK(strcmp(r, "-ERR invalid cursor") == 0, "SCAN cursor -1: returns ERR invalid cursor", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "SCAN", "abc-xyz");
+    CHECK(strcmp(r, "-ERR invalid cursor") == 0, "SCAN cursor non-numeric: returns ERR invalid cursor", pass, fail);
     proxy_cmd(fd, r, sizeof(r), 4, "SCAN", "0", "COUNT", "abc");
     CHECK(r[0] == '-' && strstr(r, "not an integer") != NULL, "SCAN COUNT non-integer: returns ERR not an integer",
           pass, fail);
