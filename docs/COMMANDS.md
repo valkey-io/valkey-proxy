@@ -333,10 +333,10 @@ The list below covers every supported command.
 | `FUNCTION LOAD` | Broadcast to every primary node; succeeds only if every node succeeds |
 | `FUNCTION STATS` | Broadcast to every primary node; each node's execution state is reported separately |
 | `SCRIPT EXISTS` | Forwarded to one primary node |
-| `SCRIPT FLUSH` | Broadcast to every primary node; the `ASYNC`/`SYNC` argument is ignored (always `ASYNC`), always replies `+OK` |
+| `SCRIPT FLUSH` | Broadcast to every primary and replica node; the `ASYNC`/`SYNC` argument is ignored (always `ASYNC`); `+OK` only if every node succeeds, else a node's error or `-ERR SCRIPT FLUSH failed on <primary\|replica> <ip:port>` |
 | `SCRIPT HELP` | Answered by proxy |
 | `SCRIPT KILL` | Broadcast to every primary node; succeeds if any node succeeds |
-| `SCRIPT LOAD` | Broadcast to every primary node so any shard can run the script; only one sha1 is relayed back |
+| `SCRIPT LOAD` | Broadcast to every primary and replica node so any shard can run the script, also after a failover; the sha1 only if every node succeeds, else a node's error or `-ERR SCRIPT LOAD failed on <primary\|replica> <ip:port>` |
 | `SCRIPT SHOW` | Forwarded to one primary node |
 
 ### Server Management

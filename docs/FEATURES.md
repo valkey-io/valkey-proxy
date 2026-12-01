@@ -71,10 +71,13 @@ only if every node succeeds, else a node's error, and the nodes that accepted it
 runs on one node),
 `SCRIPT KILL` (succeeds if
 **any** node succeeds), `SCRIPT FLUSH [ASYNC|SYNC]` (**the argument is ignored** — always
-rewritten as `SCRIPT FLUSH ASYNC` and broadcast, always replies `+OK`), `SCRIPT LOAD` (broadcast
-to every node so any shard's subsequent `EVALSHA` can find it; only one sha1 is relayed back),
-`FUNCTION KILL` (succeeds if **any** node succeeds), `FUNCTION FLUSH [ASYNC|SYNC]` (same
-treatment as `SCRIPT FLUSH` — always `ASYNC`, always `+OK`), `FUNCTION DELETE` (succeeds only if
+rewritten as `SCRIPT FLUSH ASYNC` and broadcast to every primary **and every live replica**; `+OK`
+only if every node succeeds), `SCRIPT LOAD` (broadcast to every primary **and every live replica**
+so any shard's subsequent `EVALSHA` can find it, also after a failover; the sha1 is relayed only if
+every node succeeds) — for both, a failure relays a node's error, or `-ERR SCRIPT <FLUSH|LOAD>
+failed on <primary|replica> <ip:port>` for a node that gave no reply,
+`FUNCTION KILL` (succeeds if **any** node succeeds), `FUNCTION FLUSH [ASYNC|SYNC]` (the argument
+is ignored — always `ASYNC`, broadcast to every primary, always `+OK`), `FUNCTION DELETE` (succeeds only if
 every node succeeds), `FUNCTION LOAD` (succeeds only if every node succeeds), `FUNCTION STATS`
 (each node's execution state is reported separately, not merged).
 
