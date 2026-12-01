@@ -827,6 +827,18 @@ static void scan_decode_cursor(const char *s, int slen, uint64_t *cursors, int n
 }
 
 static char *fanout_agg_scan(FanoutCtx *ctx, int *out_len) {
+    /* e.g. unknown TYPE name, bad COUNT, syntax error -- relay the backend's
+     * error verbatim instead of folding it into an empty "0" page */
+    for (int si = 0; si < ctx->nsubs; si++) {
+        FanoutSub *s = &ctx->subs[si];
+        if (s->error || !s->rbuf || s->rbuf_len < 1 || s->rbuf[0] != '-') continue;
+        char *r = malloc((size_t)s->rbuf_len);
+        if (!r) return NULL;
+        memcpy(r, s->rbuf, (size_t)s->rbuf_len);
+        *out_len = s->rbuf_len;
+        return r;
+    }
+
     uint64_t new_cursors[MAX_NODES];
     memcpy(new_cursors, ctx->scan_node_cursors, (size_t)ctx->scan_ntargets * sizeof(uint64_t));
 
