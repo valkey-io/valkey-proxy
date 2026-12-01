@@ -78,6 +78,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 3, "BLPOP", "{bl}:list", "1");
     CHECK(strcmp(r, "*-1") == 0, "BLPOP non-zero timeout on empty key: returns *-1 after timeout", pass, fail);
 
+    /* 3c. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 3, "BLPOP", "{negative_list}1", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BLPOP negative timeout: returns ERR timeout is negative", pass, fail);
+
     /* 4a. Zero timeout with data — pops from left (head) */
     proxy_cmd(fd, r, sizeof(r), 3, "RPUSH", "{bl}:list", "hello");
     proxy_cmd(fd, r, sizeof(r), 3, "BLPOP", "{bl}:list", "0");
@@ -130,6 +135,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 3, "BRPOP", "{br}:list", "1");
     CHECK(strcmp(r, "*-1") == 0, "BRPOP non-zero timeout on empty key: returns *-1 after timeout", pass, fail);
 
+    /* 4b. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 3, "BRPOP", "{br}:list", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BRPOP negative timeout: returns ERR timeout is negative", pass, fail);
+
     /* 5. Zero timeout with data — pops from right (tail) */
     proxy_cmd(fd, r, sizeof(r), 3, "RPUSH", "{br}:list", "world");
     proxy_cmd(fd, r, sizeof(r), 3, "BRPOP", "{br}:list", "0");
@@ -172,6 +182,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 4, "BRPOPLPUSH", "{brpl}:src", "{brpl}:dst", "1");
     CHECK(strcmp(r, "*-1") == 0, "BRPOPLPUSH empty src with timeout: returns *-1 after timeout", pass, fail);
 
+    /* 4. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 4, "BRPOPLPUSH", "{brpl}:src", "{brpl}:dst", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BRPOPLPUSH negative timeout: returns ERR timeout is negative", pass, fail);
+
     /* ══════════════════════════════════════════════════════════════════════
      * BLMOVE  src dst LEFT|RIGHT LEFT|RIGHT timeout
      *   src and dst must be on the same slot.
@@ -210,6 +225,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     /* 4. Empty src with timeout — returns nil array */
     proxy_cmd(fd, r, sizeof(r), 6, "BLMOVE", "{blm}:src", "{blm}:dst", "LEFT", "RIGHT", "1");
     CHECK(strcmp(r, "*-1") == 0, "BLMOVE empty src with timeout: returns *-1 after timeout", pass, fail);
+
+    /* 5. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 6, "BLMOVE", "{blm}:src", "{blm}:dst", "LEFT", "RIGHT", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BLMOVE negative timeout: returns ERR timeout is negative", pass, fail);
 
     /* ══════════════════════════════════════════════════════════════════════
      * BLMPOP  timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]
@@ -256,6 +276,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     /* 4. Empty keys with timeout — returns *-1 */
     proxy_cmd(fd, r, sizeof(r), 5, "BLMPOP", "1", "1", "{blmp}:list", "LEFT");
     CHECK(strcmp(r, "*-1") == 0, "BLMPOP timeout on empty key: returns *-1", pass, fail);
+
+    /* 5. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 5, "BLMPOP", "-1", "1", "{blmp}:list", "LEFT");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BLMPOP negative timeout: returns ERR timeout is negative", pass, fail);
 
     /* ══════════════════════════════════════════════════════════════════════
      * BZPOPMIN  key [key ...] timeout
@@ -304,6 +329,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 3, "BZPOPMIN", "{bzmin}:zset", "1");
     CHECK(strcmp(r, "*-1") == 0, "BZPOPMIN timeout on empty key: returns *-1", pass, fail);
 
+    /* 5. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 3, "BZPOPMIN", "{bzmin}:zset", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BZPOPMIN negative timeout: returns ERR timeout is negative", pass, fail);
+
     /* ══════════════════════════════════════════════════════════════════════
      * BZPOPMAX  key [key ...] timeout
      *   Response: *3 → key name, member, score  (or *-1 on timeout)
@@ -350,6 +380,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     /* 4. Empty zset with timeout — returns *-1 */
     proxy_cmd(fd, r, sizeof(r), 3, "BZPOPMAX", "{bzmax}:zset", "1");
     CHECK(strcmp(r, "*-1") == 0, "BZPOPMAX timeout on empty key: returns *-1", pass, fail);
+
+    /* 5. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 3, "BZPOPMAX", "{bzmax}:zset", "-1");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BZPOPMAX negative timeout: returns ERR timeout is negative", pass, fail);
 
     /* ══════════════════════════════════════════════════════════════════════
      * BZMPOP  timeout numkeys key [key ...] MIN|MAX [COUNT count]
@@ -402,6 +437,11 @@ void run_blocking_tests(const char *host, int port, int *pass, int *fail) {
     /* 4. Empty zsets with timeout — returns *-1 */
     proxy_cmd(fd, r, sizeof(r), 5, "BZMPOP", "1", "1", "{bzmp}:zset", "MIN");
     CHECK(strcmp(r, "*-1") == 0, "BZMPOP timeout on empty key: returns *-1", pass, fail);
+
+    /* 5. Negative timeout — server rejects with "timeout is negative" */
+    proxy_cmd(fd, r, sizeof(r), 5, "BZMPOP", "-1", "1", "{bzmp}:zset", "MIN");
+    CHECK(r[0] == '-' && strstr(r, "timeout is negative") != NULL,
+          "BZMPOP negative timeout: returns ERR timeout is negative", pass, fail);
 
     close(fd);
 }
