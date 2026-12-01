@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <time.h>
 #include "event_loop.h"
+#include "log.h"
 
 #ifdef USE_TLS
 #include <openssl/ssl.h>
@@ -578,6 +579,12 @@ typedef struct {
     /* 1 = CONFIG GET/SET are sent to every primary (see handle_config_cmd()
      * in src/fanout.c); 0 = CONFIG is refused. Settable at runtime. */
     int config_command_enable;
+    /* Logging (see src/log.h): log-level itself lives in g_log_level; these
+     * are kept as written in proxy.conf for PROXY CONFIG GET, and fixed at
+     * startup. */
+    char log_format[8];
+    char log_dir[256];
+    char component_log_level[256];
 } Config;
 
 /* ── globals ────────────────────────────────────────────────────────── */

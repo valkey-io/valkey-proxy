@@ -78,6 +78,31 @@ static int read_file(const char *path, char *buf, int cap) {
     return n;
 }
 
+/* Whether text has a non-comment line "<name><spaces><word>". */
+static int file_has_word(const char *text, const char *name, const char *word) {
+    size_t nl = strlen(name), wl = strlen(word);
+    for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        while (*l == ' ' || *l == '\t') l++;
+        if (strncmp(l, name, nl) != 0 || (l[nl] != ' ' && l[nl] != '\t')) continue;
+        const char *v = l + nl;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!strncmp(v, word, wl) && (v[wl] == '\n' || v[wl] == ' ' || v[wl] == '\t' || !v[wl])) return 1;
+    }
+    return 0;
+}
+
+/* PROXY CONFIG GET <name>'s value as a string ("" if not one pair). */
+static void proxy_config_get_str(int fd, const char *name, char *out, int cap) {
+    char buf[512];
+    out[0] = '\0';
+    if (resp_send_raw_reply(fd, buf, sizeof(buf), 4, "PROXY", "CONFIG", "GET", name) <= 0 ||
+        strncmp(buf, "*2\r\n", 4) != 0)
+        return;
+    const char *v = strstr(buf + 4, "\r\n$");
+    v = v ? strstr(v + 3, "\r\n") : NULL;
+    if (v) snprintf(out, (size_t)cap, "%.*s", (int)strcspn(v + 2, "\r"), v + 2);
+}
+
 /* Whether text has a non-comment line "<name><spaces><value>". */
 static int file_has_setting(const char *text, const char *name, int value) {
     size_t nl = strlen(name);
@@ -450,6 +475,49 @@ void run_proxy_config_tests(const char *host, int port, int *pass, int *fail) {
         unlink(path);
     } else {
         printf("  [SKIP] SAVE <file> contents (%s isn't readable here: proxy on another host?)\n", path);
+    }
+
+    /* ── log-level: settable by name; the rest of logging is fixed ───── */
+    {
+        char orig_lvl[16], lv[16];
+        proxy_config_get_str(fd, "log-level", orig_lvl, sizeof(orig_lvl));
+        CHECK(!strcmp(orig_lvl, "trace") || !strcmp(orig_lvl, "debug") || !strcmp(orig_lvl, "info") ||
+                  !strcmp(orig_lvl, "warn") || !strcmp(orig_lvl, "error") || !strcmp(orig_lvl, "critical") ||
+                  !strcmp(orig_lvl, "off"),
+              "GET log-level: a level name", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", "DEBUG");
+        proxy_config_get_str(fd, "log-level", lv, sizeof(lv));
+        CHECK(strcmp(r, "+OK") == 0 && !strcmp(lv, "debug"), "SET log-level DEBUG: +OK, GET says debug", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", "warning");
+        proxy_config_get_str(fd, "log-level", lv, sizeof(lv));
+        CHECK(strcmp(r, "+OK") == 0 && !strcmp(lv, "warn"), "SET log-level warning: taken as warn", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", "loud");
+        proxy_config_get_str(fd, "log-level", lv, sizeof(lv));
+        CHECK(strstr(r, "argument must be one of trace") && !strcmp(lv, "warn"),
+              "SET log-level loud: refused, unchanged", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", "1");
+        CHECK(strstr(r, "argument must be one of trace") != NULL, "SET log-level 1: numbers refused", pass, fail);
+        snprintf(path, sizeof(path), "/tmp/tc-proxy-config-log-%d.conf", (int)getpid());
+        proxy_cmd(fd, r, sizeof(r), 4, "PROXY", "CONFIG", "SAVE", path);
+        flen = read_file(path, big, cap);
+        if (flen >= 0) {
+            CHECK(strcmp(r, "+OK") == 0 && file_has_word(big, "log-level", "warn"), "SAVE <file>: log-level by name",
+                  pass, fail);
+            unlink(path);
+        } else {
+            printf("  [SKIP] SAVE <file> log-level (%s isn't readable here)\n", path);
+        }
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", orig_lvl);
+        CHECK(strcmp(r, "+OK") == 0, "SET log-level: back to the original", pass, fail);
+        const char *fixed[] = {"log-dir", "log-format", "component-log-level"};
+        for (int i = 0; i < 3; i++) {
+            proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", fixed[i], "x");
+            char what[64];
+            snprintf(what, sizeof(what), "SET %s: fixed at startup", fixed[i]);
+            CHECK(strstr(r, "can't set immutable config") != NULL, what, pass, fail);
+        }
+        proxy_config_get_str(fd, "log-format", lv, sizeof(lv));
+        CHECK(!strcmp(lv, "envoy") || !strcmp(lv, "json"), "GET log-format: envoy or json", pass, fail);
     }
 
     /* ── config-command-enable: CONFIG GET / SET sent to every primary ── */

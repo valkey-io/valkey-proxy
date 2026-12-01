@@ -152,10 +152,11 @@ Valkey's `CONFIG SET` wording (`can't set immutable config`, `Unknown option ...
 | `cluster-refresh-interval-ms` | ≥ 0 | From the next cycle; 0 pauses refresh, and a positive value starts it if it was off at startup |
 | `config-command-enable` | 0 or 1 | On the next `CONFIG` command; each change is logged (turning it on with a warning that the shards' configurations may end up inconsistent, which is also logged at startup when the config file sets it to 1) |
 | `min-<pool>-connection` / `max-<pool>-connection` (`normal`, `blocking`, `subscription`, `transaction`, `acl`) | min ≥ 0, 1 ≤ max ≤ `max-connection`, min ≤ max | Each worker resizes its own pools as soon as it wakes: raising `min` opens connections up to it, raising `max` hands the new room to clients waiting for a connection, lowering `max` closes idle connections past it at once and busy ones as they're released |
+| `log-level` | `trace`, `debug`, `info`, `warn` (or `warning`), `error`, `critical`, `off`, any case | At once, on every thread; `GET` and `SAVE` write the name (see §9) |
 
 The rest (listen address, `worker-thread-no`, `max-connection`, `db`, `backend-multiplexing`,
-`shared-connection-per-node`, TLS, `reported-*`, the `proxy-config-*-users` lists) is fixed at
-startup. `PROXY CONFIG HELP` prints
+`shared-connection-per-node`, TLS, `reported-*`, the `proxy-config-*-users` lists,
+`component-log-level`, `log-format`, `log-dir`) is fixed at startup. `PROXY CONFIG HELP` prints
 the syntax and the settable parameters with the values each accepts.
 
 `PROXY CONFIG SAVE [<file>]` writes the config file the proxy was started with again, with the
@@ -242,6 +243,10 @@ directly affect command behavior are listed here:
 | `backend-multiplexing` | yes | Single-key and fan-out commands share a fixed set of connections per node and run concurrently within a pipeline (see §7) |
 | `shared-connection-per-node` | 4 | Size of that shared pool, per node (per db, per worker thread); fixed, a restart is needed to change it |
 | `max-pipeline-inflight` | 256 | Most commands one client may have in flight before the proxy stops reading from it |
+| `log-level` | info | Lowest level logged: `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off` (see §9). Settable at runtime with `PROXY CONFIG SET` |
+| `component-log-level` | unset | Per-component levels that override `log-level`, e.g. `redis:debug,pool:warn` |
+| `log-format` | envoy | `envoy` lines, or `json` (one object per line) |
+| `log-dir` | unset | Write `<log-dir>/valkey-proxy.log` instead of stderr; SIGHUP reopens it |
 
 ## 7. Pipelining and backend multiplexing
 
@@ -301,3 +306,82 @@ Known limitations:
   connection until it disconnects.
 - For a multi-key command with more than 512 keys inside `MULTI`, the proxy checks only the first
   512 keys' slots; a later key in another slot is caught by the backend's `-CROSSSLOT`.
+
+## 9. Logging
+
+The format, levels and redaction rules match Envoy's Redis proxy, so existing log parsers and
+habits carry over. Only the framework exists so far. Most of the proxy's output is still plain
+`printf` text, and it moves to leveled log lines step by step. Plain output goes wherever the log
+goes (see "Output" below).
+
+**Format.** By default (`log-format envoy`) each line uses Envoy's default pattern,
+`[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v`:
+
+```
+[2026-12-01 10:00:00.123][123456][info][main] [src/valkey-proxy.c:412] logging: level=info components=(none) format=envoy output=stderr
+```
+
+The fields are local time with milliseconds, the OS thread id, the level, the component, the
+source file and line, and the message. Control characters in the message are escaped (`\n`,
+`\r`, `\t`, `\xNN`), so one entry is always exactly one line. With `log-format json`, each entry
+is one JSON object:
+
+```
+{"time":"2026-12-01T10:00:00.123+08:00","thread":123456,"level":"info","component":"main","source":"src/valkey-proxy.c:412","msg":"..."}
+```
+
+Each line is built in full and written with a single `write()`, so lines from different threads
+never interleave. A message longer than about 8 KB is cut and ends in `...(truncated)`.
+
+**Levels.** `trace`, `debug`, `info`, `warning`, `error`, `critical` (as logged), plus `off`.
+`log-level` sets the level for every component, and `PROXY CONFIG SET log-level <level>` changes it
+at runtime. `component-log-level` gives individual components their own level, which takes
+precedence over `log-level`:
+
+| Component | Covers |
+|---|---|
+| `main` | Startup, threads, signals |
+| `config` | `proxy.conf`, `PROXY CONFIG` |
+| `cluster` | Topology discovery and refresh |
+| `pool` | Connection pools, multiplexing, backend connections |
+| `redis` | Client commands (Envoy's name for the command path) |
+
+The first line logged at startup (at `info`) states the effective level, per-component levels,
+format and output.
+
+**Output.** Logs go to stderr unless `log-dir` is set. When it is, the proxy appends to
+`<log-dir>/valkey-proxy.log`, creating the file if needed. Both stdout and stderr point at that
+file, so the proxy's other output goes there too. If the file can't be opened, the proxy refuses
+to start. The proxy does not rotate the file itself. Use logrotate, and send SIGHUP so the proxy
+reopens the file:
+
+```
+/var/log/valkey-proxy/valkey-proxy.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    postrotate
+        pkill -HUP -x valkey-proxy
+    endscript
+}
+```
+
+After a reopen, the proxy logs `SIGHUP: log file reopened` in the new file. SIGHUP never stops the
+proxy, even when it logs to stderr. Only the accept thread receives SIGHUP, so it can't interrupt
+a worker or the topology refresh. `copytruncate` also works without the signal, but lines written
+during the copy can be lost.
+
+**Redaction.** Secrets are never logged. When a command is logged argument by argument, the
+following arguments are written as `***` (see `log_arg_is_secret()` in `src/log.c`):
+
+- every argument of `AUTH`;
+- the user and password after `HELLO ... AUTH`;
+- the value of a password-like parameter in `CONFIG SET`: `requirepass`, `masterauth`,
+  `masteruser`, `primaryauth`, `primaryuser`, the `tls-*-pass` parameters, and anything ending in
+  `password`;
+- the arguments after `MIGRATE ... AUTH` / `AUTH2`;
+- `ACL SETUSER` password and hash rules (`>`, `<`, `#`, `!`).
+
+Request payloads are never logged at `info` or above.

@@ -70,6 +70,7 @@ void parse_conf(const char *path) {
     g_config.shared_connection_per_node = DEFAULT_SHARED_CONNECTION_PER_NODE;
     g_config.max_pipeline_inflight = DEFAULT_MAX_PIPELINE_INFLIGHT;
     g_config.transaction_replay_buffer_size = 1024 * 1024;
+    snprintf(g_config.log_format, sizeof(g_config.log_format), "envoy");
     int have_server_port = 0, have_port = 0;
     char line[512], key[64], val[448];
     int lineno = 0;
@@ -166,7 +167,37 @@ void parse_conf(const char *path) {
             set_reported(key, p, val, g_config.reported_role, sizeof(g_config.reported_role));
         else if (!strcmp(key, "reported-modules"))
             set_reported(key, p, val, g_config.reported_modules, sizeof(g_config.reported_modules));
-        else {
+        else if (!strcmp(key, "log-level")) {
+            int l = log_parse_level(val, -1);
+            if (l < 0) {
+                fprintf(stderr, "%s:%d: log-level must be one of trace, debug, info, warn, error, critical, off\n", path,
+                        lineno);
+                exit(1);
+            }
+            log_set_level(l);
+        } else if (!strcmp(key, "component-log-level")) {
+            char err[160];
+            if (strlen(val) >= sizeof(g_config.component_log_level) || log_parse_components(val, err, sizeof(err)) < 0) {
+                fprintf(stderr, "%s:%d: component-log-level: %s\n", path, lineno,
+                        strlen(val) >= sizeof(g_config.component_log_level) ? "too long" : err);
+                exit(1);
+            }
+            snprintf(g_config.component_log_level, sizeof(g_config.component_log_level), "%s", val);
+        } else if (!strcmp(key, "log-format")) {
+            if (log_parse_format(val) < 0) {
+                fprintf(stderr, "%s:%d: log-format must be envoy or json\n", path, lineno);
+                exit(1);
+            }
+            snprintf(g_config.log_format, sizeof(g_config.log_format), "%s", val);
+            for (char *c = g_config.log_format; *c; c++) *c = (char)tolower((unsigned char)*c);
+        } else if (!strcmp(key, "log-dir")) {
+            if (strlen(val) >= sizeof(g_config.log_dir)) {
+                fprintf(stderr, "%s:%d: log-dir is longer than %zu characters\n", path, lineno,
+                        sizeof(g_config.log_dir) - 1);
+                exit(1);
+            }
+            snprintf(g_config.log_dir, sizeof(g_config.log_dir), "%s", val);
+        } else {
             fprintf(stderr, "%s:%d: unknown config option \"%s\"\n", path, lineno, key);
             exit(1);
         }

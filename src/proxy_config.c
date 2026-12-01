@@ -33,12 +33,12 @@
  * Writes are serialized by config_lock and done with atomic stores; the
  * existing readers of these ints read them plainly. */
 
-typedef enum { P_INT, P_BOOL, P_STR } ParamType;
+typedef enum { P_INT, P_BOOL, P_STR, P_LEVEL } ParamType;
 
 typedef struct {
     const char *name;
     ParamType type;
-    void *ptr;    /* int * (P_INT, P_BOOL) or char * (P_STR) */
+    void *ptr;    /* int * (P_INT, P_BOOL, P_LEVEL) or char * (P_STR) */
     int settable; /* 0 = fixed at startup, GET only */
     int min;      /* smallest value SET accepts (P_INT) */
     int pool;     /* pool type for min-/max-*-connection, else -1 */
@@ -54,6 +54,10 @@ typedef struct {
     { n, P_STR, p, 0, 0, -1, 0, 0 }
 #define RW_INT(n, p, lo) \
     { n, P_INT, p, 1, lo, -1, 0, 0 }
+/* A log level: an int in memory, its name (see log_parse_level()) in GET,
+ * SET and the saved file. */
+#define RW_LEVEL(n, p) \
+    { n, P_LEVEL, p, 1, 0, -1, 0, 0 }
 #define RW_FLAG(n, p) \
     { n, P_INT, p, 1, 0, -1, 0, 1 }
 #define RW_POOL_MIN(n, pt) \
@@ -98,6 +102,10 @@ static const Param PARAMS[] = {
     RW_FLAG("config-command-enable", &g_config.config_command_enable),
     RO_STR("proxy-config-admin-users", g_config.proxy_config_admin_users),
     RO_STR("proxy-config-readonly-users", g_config.proxy_config_readonly_users),
+    RW_LEVEL("log-level", &g_log_level),
+    RO_STR("component-log-level", g_config.component_log_level),
+    RO_STR("log-format", g_config.log_format),
+    RO_STR("log-dir", g_config.log_dir),
 };
 #define NPARAMS ((int)(sizeof(PARAMS) / sizeof(PARAMS[0])))
 
@@ -207,6 +215,8 @@ static void proxy_config_get(Worker *w, ClientConn *client) {
             val = (const char *)p->ptr;
         else if (p->type == P_BOOL)
             val = int_load(p) ? "yes" : "no";
+        else if (p->type == P_LEVEL)
+            val = log_level_conf_name(int_load(p));
         else
             snprintf(num, sizeof(num), "%d", int_load(p));
         if (gb_bulk(&g, p->name, (int)strlen(p->name)) < 0 || gb_bulk(&g, val, (int)strlen(val)) < 0) rc = -1;
@@ -270,6 +280,16 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
                 set_fail(w, client, a, al, "duplicate parameter");
                 goto out;
             }
+        if (p->type == P_LEVEL) {
+            int l = log_parse_level(v, vl);
+            if (l < 0) {
+                set_fail(w, client, a, al, "argument must be one of trace, debug, info, warn, error, critical, off");
+                goto out;
+            }
+            which[i] = p;
+            newval[i] = l;
+            continue;
+        }
         char buf[24];
         char *end;
         if (vl <= 0 || vl >= (int)sizeof(buf)) {
@@ -325,8 +345,12 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
         int old = int_load(p);
         if (old == newval[i]) continue;
         __atomic_store_n((int *)p->ptr, newval[i], __ATOMIC_RELAXED);
-        printf("[config] %s %d -> %d (PROXY CONFIG SET from client id=%llu)\n", p->name, old, newval[i],
-               (unsigned long long)client->id);
+        if (p->type == P_LEVEL)
+            printf("[config] %s %s -> %s (PROXY CONFIG SET from client id=%llu)\n", p->name, log_level_conf_name(old),
+                   log_level_conf_name(newval[i]), (unsigned long long)client->id);
+        else
+            printf("[config] %s %d -> %d (PROXY CONFIG SET from client id=%llu)\n", p->name, old, newval[i],
+                   (unsigned long long)client->id);
         if (p->pool >= 0) pools_changed = 1;
         if (p->ptr == &g_config.cluster_refresh_interval_ms && newval[i] > 0) refresh_on = 1;
         if (p->ptr == &g_config.config_command_enable) config_command_log(newval[i]);
@@ -355,6 +379,11 @@ out:
  * value has changed since startup -- the others are still at the default
  * the file relied on. The file is written beside its destination and
  * renamed over it, so a failure never leaves a half-written config. */
+
+/* A settable parameter's value as proxy.conf spells it. */
+static int gb_value(GrowBuf *g, const Param *p, int v) {
+    return p->type == P_LEVEL ? gb_append_fmt(g, "%s", log_level_conf_name(v)) : gb_append_fmt(g, "%d", v);
+}
 
 /* Appends src_path, rewritten with vals[], to g. 0 on success, -1 with
  * errno set. */
@@ -390,11 +419,13 @@ static int render_config(const char *src_path, const int *vals, GrowBuf *g) {
         while (ve < end && !isspace((unsigned char)*ve)) ve++;
         if (ve == v) { /* key without a value: give it the usual spacing */
             rc = gb_append(g, line, (int)(ke - line));
-            if (rc == 0) rc = gb_append_fmt(g, "  %d\n", vals[pi]);
+            if (rc == 0) rc = gb_append(g, "  ", 2);
+            if (rc == 0) rc = gb_value(g, &PARAMS[pi], vals[pi]);
+            if (rc == 0) rc = gb_append(g, "\n", 1);
             continue;
         }
         rc = gb_append(g, line, (int)(v - line));
-        if (rc == 0) rc = gb_append_fmt(g, "%d", vals[pi]);
+        if (rc == 0) rc = gb_value(g, &PARAMS[pi], vals[pi]);
         if (rc == 0) rc = gb_append(g, ve, (int)(end - ve));
         if (rc == 0 && line[len - 1] != '\n') rc = gb_append(g, "\n", 1);
     }
@@ -409,7 +440,9 @@ static int render_config(const char *src_path, const int *vals, GrowBuf *g) {
     for (int i = 0; i < NPARAMS && rc == 0; i++) {
         if (!PARAMS[i].settable || seen[i] || vals[i] == startup_val[i]) continue;
         if (!header++) rc = gb_append_fmt(g, "\n# Added by PROXY CONFIG SAVE\n");
-        if (rc == 0) rc = gb_append_fmt(g, "%s  %d\n", PARAMS[i].name, vals[i]);
+        if (rc == 0) rc = gb_append_fmt(g, "%s  ", PARAMS[i].name);
+        if (rc == 0) rc = gb_value(g, &PARAMS[i], vals[i]);
+        if (rc == 0) rc = gb_append(g, "\n", 1);
     }
     if (rc < 0) errno = ENOMEM;
     return rc;
@@ -530,7 +563,9 @@ static void proxy_config_help(Worker *w, ClientConn *client) {
     for (int i = 0; i < NPARAMS; i++) {
         const Param *p = &PARAMS[i];
         if (!p->settable) continue;
-        if (p->pool >= 0 && p->pool_max)
+        if (p->type == P_LEVEL)
+            snprintf(buf[i], sizeof(buf[i]), "    %-32s trace|debug|info|warn|error|critical|off", p->name);
+        else if (p->pool >= 0 && p->pool_max)
             snprintf(buf[i], sizeof(buf[i]), "    %-32s %d..max-connection, >= min-%s-connection", p->name, p->min,
                      POOL_NAME[p->pool]);
         else if (p->pool >= 0)

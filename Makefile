@@ -15,7 +15,7 @@ POOL_TARGET = valkey-proxy
 POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
-              src/client_list.c src/txn.c src/proxy_config.c
+              src/client_list.c src/txn.c src/proxy_config.c src/log.c
 BUILD_DIR   = build
 POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 
@@ -82,8 +82,14 @@ test: run-test
 # Standalone configuration/network tests; no running Valkey cluster required.
 test-config:
 	@mkdir -p $(BUILD_DIR)/test
-	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c src/log.c
 	$(BUILD_DIR)/test/test_config
+
+# Unit tests of the logging module (src/log.c), no cluster needed
+test-log:
+	@mkdir -p $(BUILD_DIR)/test
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_log test/test_log.c src/log.c
+	$(BUILD_DIR)/test/test_log
 
 clean:
 	rm -f $(POOL_TARGET) run-test
@@ -98,5 +104,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config format format-check
+.PHONY: clean test test-config test-log format format-check
 
