@@ -4512,6 +4512,18 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
+    /* Proxy cursors are "0" or per-node hex chunks; anything else (e.g. "-1",
+     * "") would decode to all-zero and silently end the scan. Reject it the
+     * way the server does for an unparseable cursor. */
+    int cursor_ok = cursor_len > 0;
+    for (int i = 0; cursor_ok && i < cursor_len; i++)
+        if (!isxdigit((unsigned char)cursor_str[i])) cursor_ok = 0;
+    if (!cursor_ok) {
+        client_send_error(w, client, "invalid cursor");
+        client->hbuf_len = 0;
+        return;
+    }
+
     int target_nodes[MAX_NODES];
     int ntargets = topo_all_masters(w, target_nodes);
 
