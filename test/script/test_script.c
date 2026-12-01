@@ -1,5 +1,28 @@
 #include "test_common.h"
 
+/* How many of the --cluster nodes (replicas too) report sha in their script
+ * cache, asked directly; *total gets how many were asked, *nrep how many of
+ * them are replicas. */
+static int nodes_with_script(const char *sha, int *total, int *nrep) {
+    int have = 0, n = test_cluster_node_count();
+    *total = n;
+    *nrep = 0;
+    for (int i = 0; i < n; i++) {
+        int port, replica;
+        const char *h = test_cluster_node(i, &port, &replica);
+        *nrep += replica;
+        int fd = proxy_connect(h, port);
+        if (fd < 0) continue;
+        char r[64];
+        resp_send(fd, 3, "SCRIPT", "EXISTS", sha);
+        resp_next_str(fd, r, sizeof(r)); /* array header */
+        resp_next_str(fd, r, sizeof(r));
+        if (!strcmp(r, ":1")) have++;
+        close(fd);
+    }
+    return have;
+}
+
 void run_script_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== Script Tests ===\n");
 
@@ -155,4 +178,27 @@ void run_script_tests(const char *host, int port, int *pass, int *fail) {
 
     proxy_cmd(fd, r, sizeof(r), 3, "SCRIPT", "FLUSH", "SYNC");
     CHECK(strcmp(r, "+OK") == 0, "SCRIPT FLUSH SYNC: returns +OK", pass, fail);
+
+    /* ── SCRIPT LOAD / FLUSH reach every primary and every replica ───── */
+    {
+        char sha[512];
+        int total, nrep;
+        proxy_cmd(fd, sha, sizeof(sha), 3, "SCRIPT", "LOAD", "return 'tc:sc:replica'");
+        nodes_with_script(sha, &total, &nrep);
+        if (nrep == 0) {
+            SKIP("SCRIPT LOAD/FLUSH on replicas (needs --cluster with replicas)");
+        } else {
+            CHECK(strlen(sha) == 40 && nodes_with_script(sha, &total, &nrep) == total,
+                  "SCRIPT LOAD: every primary and replica has the script", pass, fail);
+            proxy_cmd(fd, r, sizeof(r), 2, "SCRIPT", "FLUSH");
+            /* FLUSH is sent as ASYNC; give the nodes a moment */
+            int have = total;
+            for (int t = 0; t < 50 && have; t++) {
+                have = nodes_with_script(sha, &total, &nrep);
+                if (have) usleep(20000);
+            }
+            CHECK(strcmp(r, "+OK") == 0 && have == 0, "SCRIPT FLUSH: every primary and replica dropped the script",
+                  pass, fail);
+        }
+    }
 }

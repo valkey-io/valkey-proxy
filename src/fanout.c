@@ -258,37 +258,7 @@ static char *fanout_agg_any_ok(FanoutCtx *ctx, int *out_len) {
     return r;
 }
 
-/* Like fanout_agg_any_ok, but returns the first successful node's raw
- * response verbatim (e.g. the sha1 bulk string from SCRIPT LOAD) instead of
- * collapsing it to a generic +OK. */
-static char *fanout_agg_first_ok(FanoutCtx *ctx, int *out_len) {
-    for (int i = 0; i < ctx->nsubs; i++) {
-        FanoutSub *s = &ctx->subs[i];
-        if (!s->error && s->rbuf && s->rbuf[0] != '-') {
-            char *r = malloc((size_t)s->rbuf_len);
-            if (!r) return NULL;
-            memcpy(r, s->rbuf, (size_t)s->rbuf_len);
-            *out_len = s->rbuf_len;
-            return r;
-        }
-    }
-    for (int i = 0; i < ctx->nsubs; i++) {
-        FanoutSub *s = &ctx->subs[i];
-        if (s->rbuf && s->rbuf_len > 0) {
-            char *r = malloc((size_t)s->rbuf_len);
-            if (!r) return NULL;
-            memcpy(r, s->rbuf, (size_t)s->rbuf_len);
-            *out_len = s->rbuf_len;
-            return r;
-        }
-    }
-    const char *e = "-ERR fan-out backend error\r\n";
-    char *r = strdup(e);
-    *out_len = (int)strlen(e);
-    return r;
-}
-
-/* Requires every node to succeed (unlike fanout_agg_first_ok, which is
+/* Requires every node to succeed (unlike fanout_agg_any_ok, which is
  * satisfied by any single success). Used for commands whose success reply
  * isn't a simple '+' string (e.g. FUNCTION LOAD's library-name bulk string),
  * so fanout_agg_ok's '+'-prefix check can't be reused: it would mistake the
@@ -631,12 +601,13 @@ bad:
     return -1;
 }
 
-/* "-ERR CONFIG <sub> failed on <ip:port>" for a node that gave no reply
- * (unreachable, connection lost), so the client knows which one. */
-static char *config_node_failed(Worker *w, const FanoutSub *s, const char *sub, int *out_len) {
+/* "-ERR <what> failed on <primary|replica> <ip:port>" (what is e.g.
+ * "CONFIG SET", "SCRIPT LOAD") for a node that gave no reply (unreachable,
+ * connection lost), so the client knows which one. */
+static char *node_failed(Worker *w, const FanoutSub *s, const char *what, int *out_len) {
     const ClusterNode *n = s->replica ? &w->topo.replicas[s->node_idx].node : &w->topo.nodes[s->node_idx];
     char buf[192];
-    int len = snprintf(buf, sizeof(buf), "-ERR CONFIG %s failed on %s %s:%d\r\n", sub,
+    int len = snprintf(buf, sizeof(buf), "-ERR %s failed on %s %s:%d\r\n", what,
                        s->replica ? "replica" : "primary", n->ip, n->port);
     if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
     char *r = malloc((size_t)len);
@@ -646,12 +617,13 @@ static char *config_node_failed(Worker *w, const FanoutSub *s, const char *sub, 
     return r;
 }
 
-/* CONFIG SET: +OK only if every node (primaries and replicas) said so; else
- * the first node's error as is, or which node gave no reply at all. */
-static char *fanout_agg_config_set(Worker *w, FanoutCtx *ctx, int *out_len) {
+/* CONFIG SET / SCRIPT FLUSH: +OK only if every node (primaries and
+ * replicas) said so; else the first node's error as is, or which node gave
+ * no reply at all. */
+static char *fanout_agg_all_nodes_ok(Worker *w, FanoutCtx *ctx, const char *what, int *out_len) {
     for (int i = 0; i < ctx->nsubs; i++) {
         FanoutSub *s = &ctx->subs[i];
-        if (s->error || !s->rbuf || s->rbuf_len < 1) return config_node_failed(w, s, "SET", out_len);
+        if (s->error || !s->rbuf || s->rbuf_len < 1) return node_failed(w, s, what, out_len);
         if (s->rbuf[0] != '+') {
             char *r = malloc((size_t)s->rbuf_len);
             if (!r) return NULL;
@@ -665,12 +637,38 @@ static char *fanout_agg_config_set(Worker *w, FanoutCtx *ctx, int *out_len) {
     return r;
 }
 
+/* SCRIPT LOAD: the sha1 only if every node (primaries and replicas) loaded
+ * the script; else the first node's error as is, or which node gave no
+ * reply at all. */
+static char *fanout_agg_script_load(Worker *w, FanoutCtx *ctx, int *out_len) {
+    for (int i = 0; i < ctx->nsubs; i++) {
+        FanoutSub *s = &ctx->subs[i];
+        if (s->error || !s->rbuf || s->rbuf_len < 1) return node_failed(w, s, "SCRIPT LOAD", out_len);
+    }
+    if (ctx->nsubs < 1) {
+        char *r = strdup("-ERR fan-out backend error\r\n");
+        if (r) *out_len = (int)strlen(r);
+        return r;
+    }
+    FanoutSub *pick = &ctx->subs[0];
+    for (int i = 0; i < ctx->nsubs; i++)
+        if (ctx->subs[i].rbuf[0] == '-') {
+            pick = &ctx->subs[i];
+            break;
+        }
+    char *r = malloc((size_t)pick->rbuf_len);
+    if (!r) return NULL;
+    memcpy(r, pick->rbuf, (size_t)pick->rbuf_len);
+    *out_len = pick->rbuf_len;
+    return r;
+}
+
 static char *fanout_agg_config_get(Worker *w, FanoutCtx *ctx, int *out_len) {
     static const char not_same[] = "-ERR all responses not same\r\n";
     const char *err = NULL;
     for (int i = 0; i < ctx->nsubs; i++) {
         FanoutSub *s = &ctx->subs[i];
-        if (s->error || !s->rbuf || s->rbuf_len < 1) return config_node_failed(w, s, "GET", out_len);
+        if (s->error || !s->rbuf || s->rbuf_len < 1) return node_failed(w, s, "CONFIG GET", out_len);
     }
     FanoutSub *first = &ctx->subs[0];
     if (!err && first->rbuf[0] == '-') {
@@ -1752,9 +1750,9 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     } else if (!strcmp(ctx->cmd, "SCRIPT_KILL")) {
         resp = fanout_agg_any_ok(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "SCRIPT_FLUSH")) {
-        resp = fanout_agg_always_ok(ctx, &resp_len);
+        resp = fanout_agg_all_nodes_ok(w, ctx, "SCRIPT FLUSH", &resp_len);
     } else if (!strcmp(ctx->cmd, "SCRIPT_LOAD")) {
-        resp = fanout_agg_first_ok(ctx, &resp_len);
+        resp = fanout_agg_script_load(w, ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "FUNCTION_LOAD")) {
         resp = fanout_agg_all_ok_bulk(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "FUNCTION_DELETE")) {
@@ -1774,7 +1772,7 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     } else if (!strcmp(ctx->cmd, "RESET")) {
         resp = fanout_agg_ok(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CONFIG_SET")) {
-        resp = fanout_agg_config_set(w, ctx, &resp_len);
+        resp = fanout_agg_all_nodes_ok(w, ctx, "CONFIG SET", &resp_len);
     } else if (!strcmp(ctx->cmd, "CONFIG_GET")) {
         resp = fanout_agg_config_get(w, ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CHANNELS")) {
@@ -2522,8 +2520,8 @@ static void fanout_all_masters(Worker *w, ClientConn *client, FanoutCtx *ctx, co
     fanout_to_nodes(w, client, ctx, cmd_buf, cmd_len, target_nodes, ntargets);
 }
 
-/* target_nodes holds master indices, or -1 - i for replica i (CONFIG
- * only, see fanout_config_targets()). */
+/* target_nodes holds master indices, or -1 - i for replica i (CONFIG,
+ * SCRIPT FLUSH / LOAD only, see fanout_primary_replica_targets()). */
 void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len,
                      const int *target_nodes, int ntargets) {
     ctx->nsubs = ntargets;
@@ -2989,9 +2987,9 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
  * value: Valkey's CONFIG SET is all-or-nothing per node, not across them).
  * GET answers only if every node's reply is the same, see
  * fanout_agg_config_get(). The other subcommands stay unsupported. */
-/* CONFIG's targets: every master, then every live replica with a pool (as
- * -1 - i, see fanout_to_nodes()). Returns the count. */
-static int fanout_config_targets(Worker *w, int *out) {
+/* CONFIG's and SCRIPT FLUSH / LOAD's targets: every master, then every live
+ * replica with a pool (as -1 - i, see fanout_to_nodes()). Returns the count. */
+static int fanout_primary_replica_targets(Worker *w, int *out) {
     int n = topo_all_masters(w, out);
     for (int i = 0; i < w->topo.replica_count && n < MAX_FANOUT_SUBS; i++)
         if (w->topo.replica_alive[i] && w->replica_pool_gen[i]) out[n++] = -1 - i;
@@ -3024,7 +3022,7 @@ void handle_config_cmd(Worker *w, ClientConn *client, int cmdlen) {
     snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", tag);
     client->fanout_ctx = ctx;
     int targets[MAX_FANOUT_SUBS];
-    int ntargets = fanout_config_targets(w, targets);
+    int ntargets = fanout_primary_replica_targets(w, targets);
     fanout_to_nodes(w, client, ctx, client->hbuf, cmdlen, targets, ntargets);
 }
 
@@ -3649,8 +3647,9 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
     }
 
     /* SCRIPT FLUSH [ASYNC|SYNC] — regardless of the client's original
-     * argument, always forwarded as SCRIPT FLUSH ASYNC to every master
-     * node, and the client always sees success. */
+     * argument, always forwarded as SCRIPT FLUSH ASYNC to every primary and
+     * every replica; +OK only if all of them succeeded, see
+     * fanout_agg_all_nodes_ok(). */
     if (!strcmp(subcmd, "FLUSH")) {
         const char *args[2] = {"FLUSH", "ASYNC"};
         int arglens[2] = {5, 5};
@@ -3673,14 +3672,17 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "SCRIPT_FLUSH");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        int targets[MAX_FANOUT_SUBS];
+        int ntargets = fanout_primary_replica_targets(w, targets);
+        fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
         free(built);
         return;
     }
 
-    /* SCRIPT LOAD <script> — fan-out to all master nodes so any subsequent
-     * EVALSHA on any shard can find it; every node returns the same sha1,
-     * so only one value is relayed back to the client. */
+    /* SCRIPT LOAD <script> — fan-out to every primary and every replica so
+     * any subsequent EVALSHA on any shard (also after a failover) can find
+     * it; the sha1 is relayed only if every node loaded it, see
+     * fanout_agg_script_load(). */
     if (!strcmp(subcmd, "LOAD")) {
         const char *script;
         int scriptlen;
@@ -3710,7 +3712,9 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "SCRIPT_LOAD");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        int targets[MAX_FANOUT_SUBS];
+        int ntargets = fanout_primary_replica_targets(w, targets);
+        fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
         free(built);
         return;
     }
