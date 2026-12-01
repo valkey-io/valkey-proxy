@@ -558,6 +558,14 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:scan:nd1");
     proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:scan:nd2");
 
+    /* SCAN backend errors must be relayed, not folded into an empty page */
+    proxy_cmd(fd, r, sizeof(r), 4, "SCAN", "0", "TYPE", "123");
+    CHECK(strcmp(r, "-ERR unknown type name '123'") == 0, "SCAN TYPE unknown: returns ERR unknown type name '123'",
+          pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 4, "SCAN", "0", "COUNT", "abc");
+    CHECK(r[0] == '-' && strstr(r, "not an integer") != NULL, "SCAN COUNT non-integer: returns ERR not an integer",
+          pass, fail);
+
     /* ── KEYS ────────────────────────────────────────────────────────── */
     proxy_cmd(fd, r, sizeof(r), 3, "SET", "tc:gn:keys:alpha", "1");
     proxy_cmd(fd, r, sizeof(r), 3, "SET", "tc:gn:keys:beta", "2");
