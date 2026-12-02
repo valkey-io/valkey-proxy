@@ -156,7 +156,10 @@ static void accept_loop(void) {
     if (g_tcp_fd >= 0) el_add(el, g_tcp_fd, EL_READABLE);
     if (g_unix_fd >= 0) el_add(el, g_unix_fd, EL_READABLE);
     for (;;) {
-        int n = el_poll(el, -1);
+        /* Wakes at local midnight to rotate the log file on time, even
+         * when nothing is being logged (see log_rotate_check()). */
+        int n = el_poll(el, log_ms_until_midnight());
+        log_rotate_check();
         if (n < 0) {
             perror("el_poll (accept loop)");
             break;
@@ -381,6 +384,15 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     parse_conf(conf_path);
+    if (log_init(g_config.log_path) < 0) {
+        fprintf(stderr, "can't open the log file for log-path %s: %s\n", g_config.log_path, strerror(errno));
+        exit(1);
+    }
+    {
+        char desc[512];
+        log_describe(desc, sizeof(desc));
+        LOG_INFO(LC_MAIN, "logging: %s", desc);
+    }
     info_init(argv[0], conf_path);
     proxy_config_init();
     adjust_open_files_limit();

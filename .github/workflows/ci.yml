@@ -38,6 +38,8 @@ jobs:
         run: make -j4 test
       - name: Configuration tests (no cluster needed)
         run: make test-config
+      - name: Logging tests (no cluster needed)
+        run: make test-log
 
   test:
     name: integration tests (valkey ${{ matrix.valkey }})

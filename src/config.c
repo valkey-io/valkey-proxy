@@ -166,7 +166,22 @@ void parse_conf(const char *path) {
             set_reported(key, p, val, g_config.reported_role, sizeof(g_config.reported_role));
         else if (!strcmp(key, "reported-modules"))
             set_reported(key, p, val, g_config.reported_modules, sizeof(g_config.reported_modules));
-        else {
+        else if (!strcmp(key, "log-level")) {
+            int l = log_parse_level(val, -1);
+            if (l < 0) {
+                fprintf(stderr, "%s:%d: log-level must be one of trace, debug, info, warn, error, critical, off\n", path,
+                        lineno);
+                exit(1);
+            }
+            log_set_level(l);
+        } else if (!strcmp(key, "log-path")) {
+            if (strlen(val) >= sizeof(g_config.log_path)) {
+                fprintf(stderr, "%s:%d: log-path is longer than %zu characters\n", path, lineno,
+                        sizeof(g_config.log_path) - 1);
+                exit(1);
+            }
+            snprintf(g_config.log_path, sizeof(g_config.log_path), "%s", val);
+        } else {
             fprintf(stderr, "%s:%d: unknown config option \"%s\"\n", path, lineno, key);
             exit(1);
         }
