@@ -10,7 +10,7 @@ static char *recv_bulk(int fd, size_t *out_len) {
     *out_len = 0;
     char *buf = malloc(cap);
     if (!buf) {
-        perror("malloc");
+        LOG_ERROR(LC_CLUSTER, "recv_bulk: out of memory");
         return NULL;
     }
     for (;;) {
@@ -18,7 +18,7 @@ static char *recv_bulk(int fd, size_t *out_len) {
             cap *= 2;
             char *tmp = realloc(buf, cap);
             if (!tmp) {
-                perror("realloc");
+                LOG_ERROR(LC_CLUSTER, "recv_bulk: out of memory growing to %zu bytes", cap);
                 free(buf);
                 return NULL;
             }
@@ -125,9 +125,10 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
     int ms = g_config.backend_connect_timeout_ms;
     char valkey_version[32] = "", redis_version[32] = "";
     BackendModule mods[MAX_BACKEND_MODULES], node_mods[MAX_BACKEND_MODULES];
-    int nmods = 0, answered = 0;
+    int nmods = 0, answered = 0, asked = 0;
     for (int i = 0; i < count; i++) {
         if (!has_slots[i]) continue;
+        asked++;
         int fd = tcp_connect_timeout(nodes[i].ip, nodes[i].port, ms);
         if (fd < 0) continue;
         struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
@@ -157,7 +158,15 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
         }
         free(resp);
     }
-    if (valkey_version[0] || redis_version[0]) info_set_backend_info(valkey_version, redis_version, mods, nmods);
+    if (asked && !answered)
+        LOG_WARN(LC_CLUSTER, "version probe: none of %d shard(s) answered INFO, keeping the previous versions", asked);
+    else if (answered < asked)
+        LOG_WARN(LC_CLUSTER, "version probe: %d of %d shard(s) didn't answer INFO", asked - answered, asked);
+    if (valkey_version[0] || redis_version[0]) {
+        LOG_INFO(LC_CLUSTER, "backend versions (lowest across %d shard(s)): valkey=%s redis=%s modules=%d", answered,
+                 valkey_version[0] ? valkey_version : "-", redis_version[0] ? redis_version : "-", nmods);
+        info_set_backend_info(valkey_version, redis_version, mods, nmods);
+    }
 }
 
 /* Exact match against one comma-separated token in a CLUSTER NODES flags
@@ -180,6 +189,15 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
                                      ReplicaNode *out_reps, int *out_rcount, int verbose) {
     *out_rcount = 0;
     char buf[65536];
+    size_t dlen = strlen(data);
+    /* Logged when it starts happening, not on every refresh cycle. Only one
+     * thread parses at a time (startup, then the refresh thread). */
+    static int was_truncated;
+    if (dlen >= sizeof(buf) && !was_truncated)
+        LOG_WARN(LC_CLUSTER,
+                 "CLUSTER NODES reply is %zu bytes, only the first %zu are parsed; nodes past that are missed", dlen,
+                 sizeof(buf) - 1);
+    was_truncated = dlen >= sizeof(buf);
     snprintf(buf, sizeof(buf), "%s", data);
     char *p = buf;
     while (*p && *out_count < MAX_NODES) {
@@ -240,7 +258,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
             }
         }
         if (!is_master || is_failed) {
-            if (verbose) printf("  skipping node %s %s (flags=%s)\n", id, addr, flags);
+            if (verbose) LOG_INFO(LC_CLUSTER, "skipping node %s %s (flags=%s)", id, addr, flags);
             if (eol) *eol = saved;
             p = eol ? eol + 1 : p + strlen(p);
             continue;
@@ -340,12 +358,16 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
 }
 
 void fetch_cluster_nodes(void) {
-    printf("Connecting to %s:%d to fetch cluster topology...\n", g_config.server_ip, g_config.server_port);
+    LOG_INFO(LC_CLUSTER, "connecting to %s:%d to fetch cluster topology", g_config.server_ip, g_config.server_port);
     int fd = tcp_connect(g_config.server_ip, g_config.server_port);
-    if (fd < 0) exit(1);
+    if (fd < 0) {
+        LOG_CRITICAL(LC_CLUSTER, "can't reach the seed node %s:%d", g_config.server_ip, g_config.server_port);
+        exit(1);
+    }
     ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
-        perror("write");
+        LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
+                     strerror(errno));
         close(fd);
         exit(1);
     }
@@ -353,7 +375,10 @@ void fetch_cluster_nodes(void) {
     char *resp = recv_bulk(fd, &len);
     close(fd);
     if (len == 0 || resp[0] == '-') {
-        fprintf(stderr, "CLUSTER NODES failed: %.*s\n", (int)len, resp ? resp : "");
+        /* Up to the first CR/LF: the error line, without its terminator. */
+        int elen = 0;
+        while (resp && (size_t)elen < len && resp[elen] != '\r' && resp[elen] != '\n') elen++;
+        LOG_CRITICAL(LC_CLUSTER, "CLUSTER NODES failed: %.*s", elen, resp ? resp : "");
         free(resp);
         exit(1);
     }
@@ -379,15 +404,14 @@ void fetch_cluster_nodes(void) {
         if (g_slot_map[s] >= 0) g_node_has_slots[g_slot_map[s]] = 1;
     atomic_store_explicit(&g_topology_version, 1, memory_order_release);
 
-    printf("Discovered %d cluster node(s):\n", g_node_count);
+    LOG_INFO(LC_CLUSTER, "discovered %d cluster node(s)", g_node_count);
     for (int i = 0; i < g_node_count; i++)
-        printf("  [%d] %s:%d  flags=%-24s %s\n", i, g_nodes[i].ip, g_nodes[i].port, g_nodes[i].flags,
-               g_nodes[i].is_master ? "(master)" : "(replica)");
-    printf("Discovered %d replica(s) (used by CONFIG GET/SET only):\n", g_replica_count);
+        LOG_INFO(LC_CLUSTER, "node [%d] %s:%d flags=%s %s", i, g_nodes[i].ip, g_nodes[i].port, g_nodes[i].flags,
+                 g_nodes[i].is_master ? "(master)" : "(replica)");
+    LOG_INFO(LC_CLUSTER, "discovered %d replica(s) (used by CONFIG GET/SET only)", g_replica_count);
     for (int i = 0; i < g_replica_count; i++)
-        printf("  [r%d] %s:%d  replica of %.12s\n", i, g_replicas[i].node.ip, g_replicas[i].node.port,
-               g_replicas[i].master_id);
-    printf("\n");
+        LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d replica of %.12s", i, g_replicas[i].node.ip, g_replicas[i].node.port,
+                 g_replicas[i].master_id);
     probe_backend_versions(g_nodes, g_node_count, g_node_has_slots);
 }
 
@@ -470,8 +494,8 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
             }
         if (idx < 0) {
             if (*rcount >= MAX_REPLICAS) {
-                fprintf(stderr, "[topology] MAX_REPLICAS(%d) reached, ignoring replica %s:%d\n", MAX_REPLICAS,
-                        dr[j].node.ip, dr[j].node.port);
+                LOG_WARN(LC_CLUSTER, "MAX_REPLICAS(%d) reached, ignoring replica %s:%d", MAX_REPLICAS, dr[j].node.ip,
+                         dr[j].node.port);
                 continue;
             }
             idx = (*rcount)++;
@@ -479,10 +503,10 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
             rgen[idx] = 0;
             ralive[idx] = 1;
             changed = 1;
-            printf("[topology] replica [r%d] %s:%d   <-- NEW\n", idx, dr[j].node.ip, dr[j].node.port);
+            LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- NEW", idx, dr[j].node.ip, dr[j].node.port);
         } else if (!ralive[idx] || strcmp(reps[idx].node.ip, dr[j].node.ip) || reps[idx].node.port != dr[j].node.port) {
-            printf("[topology] replica [r%d] %s:%d   <-- %s\n", idx, dr[j].node.ip, dr[j].node.port,
-                   ralive[idx] ? "ADDRESS CHANGED" : "BACK");
+            LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- %s", idx, dr[j].node.ip, dr[j].node.port,
+                     ralive[idx] ? "ADDRESS CHANGED" : "BACK");
             reps[idx] = dr[j];
             rgen[idx]++;
             ralive[idx] = 1;
@@ -494,8 +518,8 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
     }
     for (int i = 0; i < *rcount; i++)
         if (ralive[i] && !seen[i]) {
-            printf("[topology] replica [r%d] %s:%d   <-- GONE (failed or no longer a replica)\n", i, reps[i].node.ip,
-                   reps[i].node.port);
+            LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- GONE (failed or no longer a replica)", i, reps[i].node.ip,
+                     reps[i].node.port);
             ralive[i] = 0;
             rgen[i]++;
             changed = 1;
@@ -582,10 +606,10 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
             is_new[ni] = 1;
             disc_to_idx[j] = ni;
         } else {
-            fprintf(stderr,
-                    "[topology] MAX_NODES(%d) reached, dropping newly discovered "
-                    "shard %s (%s:%d) -- its slots stay unmapped\n",
-                    MAX_NODES, dn[j].node_id, dn[j].ip, dn[j].port);
+            LOG_WARN(LC_CLUSTER,
+                     "MAX_NODES(%d) reached, dropping newly discovered "
+                     "shard %s (%s:%d) -- its slots stay unmapped",
+                     MAX_NODES, dn[j].node_id, dn[j].ip, dn[j].port);
             disc_to_idx[j] = -1;
         }
     }
@@ -631,7 +655,10 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     int rgen[MAX_REPLICAS], ralive[MAX_REPLICAS], rcount;
     int rchanged = reconcile_replicas(dr, drcount, reps, rgen, ralive, &rcount);
 
-    if (!changed && !rchanged) return;
+    if (!changed && !rchanged) {
+        LOG_DEBUG(LC_CLUSTER, "refresh from %s:%d: no change (%d master(s))", src_ip, src_port, count);
+        return;
+    }
     if (!changed) {
         /* Only the replicas changed: publish just those. */
         pthread_rwlock_wrlock(&g_topology_lock);
@@ -647,9 +674,10 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
 
     /* Only printed when the master set/topology actually changed this
      * round, with whatever's new/updated called out. */
-    printf("[topology] current master(s) (%d), source=%s:%d:\n", count, src_ip, src_port);
+    LOG_INFO(LC_CLUSTER, "current master(s) (%d), source=%s:%d", count, src_ip, src_port);
     for (int i = 0; i < count; i++)
-        printf("  [%d] %s:%d%s\n", i, nodes[i].ip, nodes[i].port, is_new[i] ? "   <-- NEW/UPDATED MASTER" : "");
+        LOG_INFO(LC_CLUSTER, "master [%d] %s:%d%s", i, nodes[i].ip, nodes[i].port,
+                 is_new[i] ? " <-- NEW/UPDATED MASTER" : "");
 
     pthread_rwlock_wrlock(&g_topology_lock);
     memcpy(g_nodes, nodes, sizeof(g_nodes));
@@ -665,7 +693,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     atomic_fetch_add_explicit(&g_topology_version, 1, memory_order_release);
     wake_all_workers();
 
-    printf("[topology] refresh published: %d node(s) (was %d), source=%s:%d\n", count, old_count, src_ip, src_port);
+    LOG_INFO(LC_CLUSTER, "refresh published: %d node(s) (was %d), source=%s:%d", count, old_count, src_ip, src_port);
     probe_backend_versions(nodes, count, has_slots);
 }
 
@@ -674,6 +702,9 @@ static void *topology_refresh_loop(void *arg) {
     char last_ip[sizeof(g_config.server_ip)];
     snprintf(last_ip, sizeof(last_ip), "%s", g_config.server_ip);
     int last_port = g_config.server_port;
+    /* Failed cycles in a row: a run of them is logged once when it starts
+     * and once when it ends, not every interval. */
+    int fail_streak = 0;
     for (;;) {
         /* Re-read every cycle: PROXY CONFIG SET may change it, and 0 pauses
          * refresh (checked again every second) without stopping the thread. */
@@ -710,16 +741,22 @@ static void *topology_refresh_loop(void *arg) {
         }
 
         if (ok < 0) {
-            fprintf(stderr, "[topology] refresh failed: all known nodes "
-                            "unreachable, keeping last-known-good topology\n");
+            if (fail_streak++ == 0)
+                LOG_WARN(LC_CLUSTER, "refresh failed: all known nodes unreachable, keeping last-known-good topology");
             continue;
         }
         if (dcount == 0) {
-            fprintf(stderr,
-                    "[topology] refresh returned 0 master(s) from %s:%d, ignoring "
-                    "(keeping last-known-good topology)\n",
-                    last_ip, last_port);
+            if (fail_streak++ == 0)
+                LOG_WARN(LC_CLUSTER,
+                         "refresh returned 0 master(s) from %s:%d, ignoring "
+                         "(keeping last-known-good topology)",
+                         last_ip, last_port);
             continue;
+        }
+        if (fail_streak) {
+            LOG_INFO(LC_CLUSTER, "refresh recovered after %d failed cycle(s), source=%s:%d", fail_streak, last_ip,
+                     last_port);
+            fail_streak = 0;
         }
         reconcile_and_publish(dn, dcount, dslot, dr, drcount, last_ip, last_port);
     }
@@ -732,13 +769,13 @@ void topology_start_refresh_thread(void) {
     if (atomic_exchange(&started, 1)) return;
     pthread_t tid;
     if (pthread_create(&tid, NULL, topology_refresh_loop, NULL) != 0) {
-        perror("pthread_create(topology_refresh_loop)");
+        LOG_ERROR(LC_CLUSTER, "pthread_create(topology_refresh_loop) failed, topology refresh is off");
         atomic_store(&started, 0);
         return;
     }
     pthread_detach(tid);
-    printf("Cluster topology refresh: every %dms (fail-grace=%dms)\n\n", g_config.cluster_refresh_interval_ms,
-           g_config.cluster_node_fail_grace_ms);
+    LOG_INFO(LC_CLUSTER, "topology refresh: every %dms (fail-grace=%dms)", g_config.cluster_refresh_interval_ms,
+             g_config.cluster_node_fail_grace_ms);
 }
 
 /* ── CRC16 for slot computation ─────────────────────────────────────── */

@@ -87,7 +87,9 @@ void mux_pool_init(Worker *w, ConnPool *p) {
     int ok = 0;
     for (int i = 0; i < p->count; i++)
         if (mux_conn_connect(w, &p->conns[i]) == 0) ok++;
-    printf("      %-14s pool: %d/%d connections ready\n", POOL_NAME[POOL_SHARED], ok, p->max);
+    const ClusterNode *nd = pool_node(w, p);
+    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id,
+             POOL_NAME[POOL_SHARED], nd->ip, nd->port, p->db, ok, p->max);
 }
 
 /* NULL if the connection is down and can't be reconnected right now. */
@@ -191,8 +193,8 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
     ConnPool *p = c->pool;
     const ClusterNode *nd = &w->topo.nodes[p->node_idx];
     if (c->fd >= 0) {
-        printf("[worker %d] [pool:%s] destroy  fd=%-4d  node=%s:%d  db=%d  in-flight=%d  (%s)\n", w->thread_id,
-               POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
+        LOG_WARN(LC_POOL, "[worker %d] [pool:%s] destroy fd=%d node=%s:%d db=%d in-flight=%d (%s)", w->thread_id,
+                 POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
         fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
         close(c->fd);
