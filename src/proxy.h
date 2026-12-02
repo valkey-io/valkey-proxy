@@ -111,6 +111,15 @@ typedef enum {
 } TxnOp;
 
 /* ── forward declarations ───────────────────────────────────────────── */
+/* One command's debug log entry (see src/cmdlog.c), from dispatch until
+ * the first byte of its reply goes out. */
+typedef struct {
+    int active;
+    char name[40];
+    char route[96];
+    uint64_t start_us;
+} CmdLog;
+
 typedef struct ConnPool ConnPool;
 typedef struct ClientConn ClientConn;
 typedef struct FanoutSub FanoutSub;
@@ -260,6 +269,7 @@ typedef struct {
 /* ── client connection ──────────────────────────────────────────────── */
 struct ClientConn {
     int fd, db;
+    CmdLog cmdlog; /* the command in progress, when debug logging is on */
     int in_transaction, in_subscribe;
     ClientState state;
     char hbuf[HDR_BUF_SIZE];
@@ -579,12 +589,9 @@ typedef struct {
     /* 1 = CONFIG GET/SET are sent to every primary (see handle_config_cmd()
      * in src/fanout.c); 0 = CONFIG is refused. Settable at runtime. */
     int config_command_enable;
-    /* Logging (see src/log.h): log-level itself lives in g_log_level; these
-     * are kept as written in proxy.conf for PROXY CONFIG GET, and fixed at
-     * startup. */
-    char log_format[8];
-    char log_dir[256];
-    char component_log_level[256];
+    /* Logging (see src/log.h): log-level itself lives in g_log_level.
+     * log-path as written in proxy.conf ("" = stderr), fixed at startup. */
+    char log_path[256];
 } Config;
 
 /* ── globals ────────────────────────────────────────────────────────── */
@@ -755,6 +762,7 @@ struct Req {
     /* Reply shaping, captured when the command was sent rather than read
      * from the client later, since more commands may have run since. */
     int client_resp, nil_array_depth, pair_transform;
+    CmdLog cmdlog; /* taken over from the client (see mux_req_new()) */
 };
 
 void mux_pool_init(Worker *w, ConnPool *p);
@@ -783,6 +791,15 @@ PoolType route_command(ClientConn *client, const char *cmd);
 CmdClass classify_command(const char *cmd, PoolType pt);
 int cmd_is_fanout(const char *cmd);
 void record_last_cmd(ClientConn *client, const char *cmd, const char *key, int keylen);
+
+/* ── per-command debug log (src/cmdlog.c) ── */
+void cmdlog_begin(Worker *w, ClientConn *client, const char *cmd, CmdClass cls, PoolType pt, int argc);
+void cmdlog_route(Worker *w, ClientConn *client, int node_idx, int slot);
+/* Before bytes are written to client's socket: logs the command in
+ * progress, if any, with buf's first reply as its status. */
+void cmdlog_on_write(ClientConn *client, const char *buf, int len);
+/* Logs l for client (buf NULL: the client went away first). */
+void cmdlog_finish(CmdLog *l, const ClientConn *client, const char *buf, int len);
 /* Which recursion depth (if any) of cmd's reply is semantically a nil
  * *array* rather than a nil bulk string -- feeds resp3_downgrade()'s
  * nil_array_depth argument directly. -1 = never (the common case). Most

@@ -103,9 +103,7 @@ static const Param PARAMS[] = {
     RO_STR("proxy-config-admin-users", g_config.proxy_config_admin_users),
     RO_STR("proxy-config-readonly-users", g_config.proxy_config_readonly_users),
     RW_LEVEL("log-level", &g_log_level),
-    RO_STR("component-log-level", g_config.component_log_level),
-    RO_STR("log-format", g_config.log_format),
-    RO_STR("log-dir", g_config.log_dir),
+    RO_STR("log-path", g_config.log_path),
 };
 #define NPARAMS ((int)(sizeof(PARAMS) / sizeof(PARAMS[0])))
 

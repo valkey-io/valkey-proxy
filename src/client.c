@@ -10,6 +10,7 @@ void client_send_error(Worker *w, ClientConn *client, const char *msg) {
         mux_queue_error(client, buf, n);
         return;
     }
+    cmdlog_on_write(client, buf, n);
     ssize_t wr = write(client->fd, buf, (size_t)n);
     (void)wr;
     (void)w;
@@ -20,6 +21,7 @@ void client_send_raw(ClientConn *client, const char *reply, int len) {
         mux_queue_error(client, reply, len);
         return;
     }
+    cmdlog_on_write(client, reply, len);
     ssize_t wr = write(client->fd, reply, (size_t)len);
     (void)wr;
 }
@@ -163,6 +165,7 @@ void client_run_buffered_input(Worker *w) {
 
 void close_client(Worker *w, ClientConn *client) {
     int fd = client->fd;
+    cmdlog_finish(&client->cmdlog, client, NULL, 0); /* closed before its reply */
     fd_unwatch(w, fd, EL_READABLE | EL_WRITABLE);
     if (fd >= 0 && fd < g_config.max_connection) w->client_map[fd] = NULL;
     if (client->state == CS_WAITING_CONN && client->waiting_pool) {
@@ -598,6 +601,7 @@ void handle_client_writable(Worker *w, ClientConn *client) {
         client->state = CS_READING_HDR;
         return;
     }
+    cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
     ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
     if (n < 0) {
         if (errno == EAGAIN) return;
@@ -985,6 +989,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
     PoolType pt = route_command(client, cmd);
     CmdClass cls = classify_command(cmd, pt);
     client->total_cmd_len = total_cmd_len;
+    cmdlog_begin(w, client, cmd, cls, pt, argc);
 
     if (!cmd_is_supported(cmd)) {
         /* Inside MULTI this fails the transaction, as on Valkey. */
@@ -1222,6 +1227,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
             return;
         }
         client->node_idx = node_idx;
+        cmdlog_route(w, client, node_idx, slot);
 
         if (client->mux_cmd) {
             if (mux_send_cmd(w, client, node_idx, slot, client->hbuf, client->hbuf_len) < 0) return;

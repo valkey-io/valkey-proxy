@@ -373,6 +373,10 @@ Req *mux_req_new(ClientConn *client) {
     req->client_resp = client->resp;
     req->nil_array_depth = cmd_resp2_nil_array_depth(client->last_cmd);
     req->pair_transform = cmd_resp3_pair_transform(client->last_cmd);
+    /* The command in progress is now this request's to log: more commands
+     * may be dispatched before its reply comes back. */
+    req->cmdlog = client->cmdlog;
+    client->cmdlog.active = 0;
     if (client->req_tail)
         client->req_tail->next = req;
     else
@@ -387,6 +391,7 @@ Req *mux_req_new(ClientConn *client) {
 void mux_queue_error(ClientConn *client, const char *line, int len) {
     Req *req = mux_req_new(client);
     if (!req) return;
+    cmdlog_finish(&req->cmdlog, client, line, len);
     req->reply = malloc((size_t)len);
     if (req->reply) {
         memcpy(req->reply, line, (size_t)len);
@@ -466,6 +471,7 @@ void mux_req_complete(Worker *w, Req *req, const char *buf, int len) {
         mux_req_free(req);
         return;
     }
+    cmdlog_finish(&req->cmdlog, cl, buf, len);
     if (req == cl->req_head) {
         /* The common case: straight into wbuf, no copy. */
         cl->req_head = req->next;
@@ -535,6 +541,7 @@ int mux_send_sub(Worker *w, FanoutSub *sub, int db, const char *buf, int len) {
  * meanwhile, so this must leave state and hbuf alone. */
 void mux_client_flush(Worker *w, ClientConn *client) {
     while (client->wbuf_off < client->wbuf_len) {
+        cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
         ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
         if (n < 0) {
             if (errno == EAGAIN) return;
@@ -557,6 +564,7 @@ void mux_client_release(ClientConn *client) {
         if (req->done) {
             mux_req_free(req);
         } else {
+            cmdlog_finish(&req->cmdlog, client, NULL, 0); /* its reply will be dropped */
             req->client = NULL;
             req->next = NULL;
             if (req->fanout) req->fanout->client = NULL;

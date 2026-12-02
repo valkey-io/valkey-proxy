@@ -156,7 +156,7 @@ Valkey's `CONFIG SET` wording (`can't set immutable config`, `Unknown option ...
 
 The rest (listen address, `worker-thread-no`, `max-connection`, `db`, `backend-multiplexing`,
 `shared-connection-per-node`, TLS, `reported-*`, the `proxy-config-*-users` lists,
-`component-log-level`, `log-format`, `log-dir`) is fixed at startup. `PROXY CONFIG HELP` prints
+`log-path`) is fixed at startup. `PROXY CONFIG HELP` prints
 the syntax and the settable parameters with the values each accepts.
 
 `PROXY CONFIG SAVE [<file>]` writes the config file the proxy was started with again, with the
@@ -244,9 +244,7 @@ directly affect command behavior are listed here:
 | `shared-connection-per-node` | 4 | Size of that shared pool, per node (per db, per worker thread); fixed, a restart is needed to change it |
 | `max-pipeline-inflight` | 256 | Most commands one client may have in flight before the proxy stops reading from it |
 | `log-level` | info | Lowest level logged: `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off` (see §9). Settable at runtime with `PROXY CONFIG SET` |
-| `component-log-level` | unset | Per-component levels that override `log-level`, e.g. `redis:debug,pool:warn` |
-| `log-format` | envoy | `envoy` lines, or `json` (one object per line) |
-| `log-dir` | unset | Write `<log-dir>/valkey-proxy.log` instead of stderr; SIGHUP reopens it |
+| `log-path` | unset | Write to a file instead of stderr: a directory means `<dir>/valkey-proxy.log`, anything else is the file itself; rotated daily (see §9) |
 
 ## 7. Pipelining and backend multiplexing
 
@@ -309,79 +307,76 @@ Known limitations:
 
 ## 9. Logging
 
-The format, levels and redaction rules match Envoy's Redis proxy, so existing log parsers and
-habits carry over. Only the framework exists so far. Most of the proxy's output is still plain
-`printf` text, and it moves to leveled log lines step by step. Plain output goes wherever the log
-goes (see "Output" below).
+Most of the proxy's output is still plain `printf` text, and it moves to leveled log lines step by
+step. Plain output goes wherever the log goes (see "Output" below).
 
-**Format.** By default (`log-format envoy`) each line uses Envoy's default pattern,
-`[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v`:
+**Format.** Each line uses the valkey-proxy log format, `[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v`:
 
 ```
-[2026-12-01 10:00:00.123][123456][info][main] [src/valkey-proxy.c:412] logging: level=info components=(none) format=envoy output=stderr
+[2026-12-01 10:00:00.123][123456][info][main] [src/valkey-proxy.c:412] logging: level=info output=stderr
 ```
 
-The fields are local time with milliseconds, the OS thread id, the level, the component, the
+The fields are local time with milliseconds, the OS thread id, the level, the logger name, the
 source file and line, and the message. Control characters in the message are escaped (`\n`,
-`\r`, `\t`, `\xNN`), so one entry is always exactly one line. With `log-format json`, each entry
-is one JSON object:
+`\r`, `\t`, `\xNN`), so one entry is always exactly one line. Each line is built in full and
+written with a single `write()`, so lines from different threads never interleave. A message
+longer than about 8 KB is cut and ends in `...(truncated)`.
 
-```
-{"time":"2026-12-01T10:00:00.123+08:00","thread":123456,"level":"info","component":"main","source":"src/valkey-proxy.c:412","msg":"..."}
-```
+The logger name says which part of the proxy wrote the line:
 
-Each line is built in full and written with a single `write()`, so lines from different threads
-never interleave. A message longer than about 8 KB is cut and ends in `...(truncated)`.
-
-**Levels.** `trace`, `debug`, `info`, `warning`, `error`, `critical` (as logged), plus `off`.
-`log-level` sets the level for every component, and `PROXY CONFIG SET log-level <level>` changes it
-at runtime. `component-log-level` gives individual components their own level, which takes
-precedence over `log-level`:
-
-| Component | Covers |
+| Logger | Covers |
 |---|---|
-| `main` | Startup, threads, signals |
+| `main` | Startup, threads |
 | `config` | `proxy.conf`, `PROXY CONFIG` |
 | `cluster` | Topology discovery and refresh |
 | `pool` | Connection pools, multiplexing, backend connections |
-| `redis` | Client commands (Envoy's name for the command path) |
+| `valkey-proxy` | Client commands |
 
-The first line logged at startup (at `info`) states the effective level, per-component levels,
-format and output.
+**Levels.** `trace`, `debug`, `info`, `warning`, `error`, `critical` (as logged), plus `off`.
+`log-level` (default `info`) sets the lowest level logged; it is written `warn` or `warning` in
+`proxy.conf`, and `PROXY CONFIG SET log-level <level>` changes it at runtime. The first line logged
+at startup (at `info`) states the level and the output.
 
-**Output.** Logs go to stderr unless `log-dir` is set. When it is, the proxy appends to
-`<log-dir>/valkey-proxy.log`, creating the file if needed. Both stdout and stderr point at that
-file, so the proxy's other output goes there too. If the file can't be opened, the proxy refuses
-to start. The proxy does not rotate the file itself. Use logrotate, and send SIGHUP so the proxy
-reopens the file:
+**Command log.** At `debug`, every client command gets one line when the first byte of its reply
+is sent (for a multiplexed command, when its reply arrives from the backend):
 
 ```
-/var/log/valkey-proxy/valkey-proxy.log {
-    daily
-    rotate 7
-    compress
-    delaycompress
-    missingok
-    postrotate
-        pkill -HUP -x valkey-proxy
-    endscript
-}
+[...][debug][valkey-proxy] [src/cmdlog.c:96] cmd=GET route=10.0.0.5:7001 slot=1234 client=127.0.0.1:52344 latency_us=183 status=OK
 ```
 
-After a reopen, the proxy logs `SIGHUP: log file reopened` in the new file. SIGHUP never stops the
-proxy, even when it logs to stderr. Only the accept thread receives SIGHUP, so it can't interrupt
-a worker or the topology refresh. `copytruncate` also works without the signal, but lines written
-during the copy can be lost.
+| Field | Meaning |
+|---|---|
+| `cmd` | Command name |
+| `route` | For a single-key command, the primary and slot it went to; otherwise its kind: `multi-key`, `no-slot`, `blocking`, `pubsub`, `acl` or `txn` |
+| `client` | Client address (`ip:port`, or the Unix socket path) |
+| `latency_us` | Microseconds from dispatch to the reply |
+| `status` | `OK`, `ERR:<code>` for an error reply (only its first word, such as `ERR:MOVED` or `ERR:WRONGTYPE`), or `closed` if the client went away first |
 
-**Redaction.** Secrets are never logged. When a command is logged argument by argument, the
-following arguments are written as `***` (see `log_arg_is_secret()` in `src/log.c`):
+At `trace`, each command also gets a line with its arguments (`cmd=... client=... args=...`), each
+cut to 64 bytes, with secrets written as `***` (see "Redaction"). Replies are never logged.
 
-- every argument of `AUTH`;
-- the user and password after `HELLO ... AUTH`;
-- the value of a password-like parameter in `CONFIG SET`: `requirepass`, `masterauth`,
-  `masteruser`, `primaryauth`, `primaryuser`, the `tls-*-pass` parameters, and anything ending in
-  `password`;
-- the arguments after `MIGRATE ... AUTH` / `AUTH2`;
-- `ACL SETUSER` password and hash rules (`>`, `<`, `#`, `!`).
+**Output.** Logs go to stderr unless `log-path` is set. A directory, or a path ending in `/`,
+means `<dir>/valkey-proxy.log`; anything else is used as the file. The proxy appends to the file,
+creating it if needed, and both stdout and stderr point at it, so the proxy's other output goes
+there too. If the file can't be opened, the proxy refuses to start.
 
-Request payloads are never logged at `info` or above.
+**Rotation.** The proxy rotates the file itself, daily. At local midnight (or the first write after
+it) the file is renamed to `<file>.YYYY-MM-DD`, named after the day it holds, and a new file is
+started. If that name is taken, `.1`, `.2`, ... is appended. A file left over from an earlier day
+is archived the same way when the proxy starts. Archives are never deleted by the proxy. If a
+rotation fails, the proxy keeps writing to the current file, logs an error and tries again the
+next day.
+
+**Redaction.** Secrets are never logged:
+
+- At `info` and above, no command contents are logged. At `debug`, only the command name is.
+- At `trace`, the following arguments are written as `***` (see `log_arg_is_secret()` in
+  `src/log.c`):
+  - every argument of `AUTH`;
+  - the user and password after `HELLO ... AUTH`;
+  - the value of a password-like parameter in `CONFIG SET`: `requirepass`, `masterauth`,
+    `masteruser`, `primaryauth`, `primaryuser`, the `tls-*-pass` parameters, and anything ending
+    in `password`;
+  - the arguments after `MIGRATE ... AUTH` / `AUTH2`;
+  - `ACL SETUSER` password and hash rules (`>`, `<`, `#`, `!`).
+- Replies are never logged, since some carry secrets (`CONFIG GET requirepass`).

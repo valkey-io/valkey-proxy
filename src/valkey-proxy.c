@@ -155,21 +155,11 @@ static void accept_loop(void) {
     }
     if (g_tcp_fd >= 0) el_add(el, g_tcp_fd, EL_READABLE);
     if (g_unix_fd >= 0) el_add(el, g_unix_fd, EL_READABLE);
-    /* The one thread SIGHUP is delivered to, see main(); el_poll() comes
-     * back early (EINTR) when it arrives, so it's logged right away. */
-    sigset_t hup;
-    sigemptyset(&hup);
-    sigaddset(&hup, SIGHUP);
-    pthread_sigmask(SIG_UNBLOCK, &hup, NULL);
     for (;;) {
-        int n = el_poll(el, -1);
-        int reopen_err;
-        if (log_take_reopened(&reopen_err)) {
-            if (reopen_err)
-                LOG_ERROR(LC_MAIN, "SIGHUP: reopening the log file failed: %s", strerror(reopen_err));
-            else
-                LOG_INFO(LC_MAIN, "SIGHUP: log file reopened");
-        }
+        /* Wakes at local midnight to rotate the log file on time, even
+         * when nothing is being logged (see log_rotate_check()). */
+        int n = el_poll(el, log_ms_until_midnight());
+        log_rotate_check();
         if (n < 0) {
             perror("el_poll (accept loop)");
             break;
@@ -394,18 +384,10 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     parse_conf(conf_path);
-    if (log_init(log_parse_format(g_config.log_format), g_config.log_dir) < 0) {
-        fprintf(stderr, "can't open the log file in log-dir %s: %s\n", g_config.log_dir, strerror(errno));
+    if (log_init(g_config.log_path) < 0) {
+        fprintf(stderr, "can't open the log file for log-path %s: %s\n", g_config.log_path, strerror(errno));
         exit(1);
     }
-    /* SIGHUP (reopen the log file) is taken by the accept loop only, which
-     * unblocks it: every thread started from here on inherits it blocked,
-     * so it can't cut short a blocking call there (e.g. the topology
-     * refresh's connect/poll). */
-    sigset_t hup;
-    sigemptyset(&hup);
-    sigaddset(&hup, SIGHUP);
-    pthread_sigmask(SIG_BLOCK, &hup, NULL);
     {
         char desc[512];
         log_describe(desc, sizeof(desc));

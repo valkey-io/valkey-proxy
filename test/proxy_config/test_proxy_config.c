@@ -509,15 +509,10 @@ void run_proxy_config_tests(const char *host, int port, int *pass, int *fail) {
         }
         proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-level", orig_lvl);
         CHECK(strcmp(r, "+OK") == 0, "SET log-level: back to the original", pass, fail);
-        const char *fixed[] = {"log-dir", "log-format", "component-log-level"};
-        for (int i = 0; i < 3; i++) {
-            proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", fixed[i], "x");
-            char what[64];
-            snprintf(what, sizeof(what), "SET %s: fixed at startup", fixed[i]);
-            CHECK(strstr(r, "can't set immutable config") != NULL, what, pass, fail);
-        }
-        proxy_config_get_str(fd, "log-format", lv, sizeof(lv));
-        CHECK(!strcmp(lv, "envoy") || !strcmp(lv, "json"), "GET log-format: envoy or json", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-path", "x");
+        CHECK(strstr(r, "can't set immutable config") != NULL, "SET log-path: fixed at startup", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "log-format", "x");
+        CHECK(strncmp(r, "-ERR", 4) == 0 && !strstr(r, "immutable"), "log-format: no such parameter", pass, fail);
     }
 
     /* ── config-command-enable: CONFIG GET / SET sent to every primary ── */

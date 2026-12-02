@@ -2,29 +2,32 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
 
-const char *const LOG_COMP_NAME[LC_COUNT] = {"main", "config", "cluster", "pool", "redis"};
+const char *const LOG_COMP_NAME[LC_COUNT] = {"main", "config", "cluster", "pool", "valkey-proxy"};
 
 int g_log_level = LOG_LVL_INFO;
-int g_log_comp_level[LC_COUNT] = {-1, -1, -1, -1, -1};
 
-static LogFormat g_log_format = LOG_FMT_ENVOY;
-/* <log-dir>/valkey-proxy.log, or "" for stderr. Set once by log_init()
- * before any thread or the SIGHUP handler can read it. */
+/* The log file, or "" for stderr. Set once by log_init() before any other
+ * thread starts. */
 static char g_log_path[4096];
-static volatile sig_atomic_t g_reopened, g_reopen_err;
+/* Local day the current file was opened on: year * 1000 + day of year.
+ * Read lock-free by every writer; changed under g_rotate_lock. */
+static int g_log_day;
+static struct tm g_log_day_tm; /* that day, for the archive's name */
+static pthread_mutex_t g_rotate_lock = PTHREAD_MUTEX_INITIALIZER;
+static time_t (*g_clock)(void);
 
-/* Envoy (spdlog) level names, as they appear in a log line. */
+/* Level names as they appear in a log line. */
 static const char *const LEVEL_NAME[LOG_LVL_COUNT] = {"trace", "debug", "info", "warning", "error", "critical", "off"};
 /* As written in proxy.conf and answered by PROXY CONFIG GET. */
 static const char *const LEVEL_CONF_NAME[LOG_LVL_COUNT] = {"trace", "debug",    "info", "warn",
@@ -49,56 +52,21 @@ const char *log_level_conf_name(int l) {
     return l >= 0 && l < LOG_LVL_COUNT ? LEVEL_CONF_NAME[l] : "?";
 }
 
-int log_parse_components(const char *s, char *err, int errcap) {
-    int lv[LC_COUNT];
-    for (int c = 0; c < LC_COUNT; c++) lv[c] = -2; /* untouched */
-    const char *p = s;
-    if (!*p) goto bad_empty;
-    for (;;) {
-        const char *e = strchr(p, ',');
-        int n = e ? (int)(e - p) : (int)strlen(p);
-        const char *colon = memchr(p, ':', (size_t)n);
-        if (!colon) {
-            if (err) snprintf(err, (size_t)errcap, "\"%.*s\" isn't <component>:<level>", n, p);
-            return -1;
-        }
-        int cn = (int)(colon - p), c = -1;
-        for (int i = 0; i < LC_COUNT; i++)
-            if ((int)strlen(LOG_COMP_NAME[i]) == cn && !strncasecmp(p, LOG_COMP_NAME[i], (size_t)cn)) c = i;
-        if (c < 0) {
-            if (err)
-                snprintf(err, (size_t)errcap, "unknown component \"%.*s\" (main, config, cluster, pool, redis)", cn, p);
-            return -1;
-        }
-        int l = log_parse_level(colon + 1, n - cn - 1);
-        if (l < 0) {
-            if (err)
-                snprintf(err, (size_t)errcap,
-                         "unknown level \"%.*s\" for %s (trace, debug, info, warn, error, critical, off)", n - cn - 1,
-                         colon + 1, LOG_COMP_NAME[c]);
-            return -1;
-        }
-        lv[c] = l;
-        if (!e) break;
-        p = e + 1;
-        if (!*p) goto bad_empty;
-    }
-    for (int c = 0; c < LC_COUNT; c++)
-        if (lv[c] != -2) __atomic_store_n(&g_log_comp_level[c], lv[c], __ATOMIC_RELAXED);
-    return 0;
-bad_empty:
-    if (err) snprintf(err, (size_t)errcap, "empty entry");
-    return -1;
-}
-
-int log_parse_format(const char *s) {
-    if (!strcasecmp(s, "envoy")) return LOG_FMT_ENVOY;
-    if (!strcasecmp(s, "json")) return LOG_FMT_JSON;
-    return -1;
-}
-
 void log_set_level(int l) {
     __atomic_store_n(&g_log_level, l, __ATOMIC_RELAXED);
+}
+
+void log_set_clock_for_test(time_t (*now)(void)) {
+    g_clock = now;
+}
+
+static void now_ts(struct timespec *ts) {
+    if (g_clock) {
+        ts->tv_sec = g_clock();
+        ts->tv_nsec = 0;
+    } else {
+        clock_gettime(CLOCK_REALTIME, ts);
+    }
 }
 
 /* ── output ── */
@@ -151,27 +119,20 @@ static void out_fmt(Out *o, const char *fmt, ...) {
     }
 }
 
-/* Writes s escaped: for envoy, control characters (so a message can never
- * break the one-line-per-entry rule); for JSON, what a JSON string needs. */
-static void out_escaped(Out *o, const char *s, int json) {
+/* Writes s[0..len) with control characters escaped, so a message can never
+ * break the one-line-per-entry rule. */
+static void out_escaped(Out *o, const char *s, int len) {
     static const char hex[] = "0123456789abcdef";
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
         if (c == '\n') {
             out_str(o, "\\n");
         } else if (c == '\r') {
             out_str(o, "\\r");
         } else if (c == '\t') {
             out_str(o, "\\t");
-        } else if (json && (c == '"' || c == '\\')) {
-            out_ch(o, '\\');
-            out_ch(o, (char)c);
         } else if (c < 0x20 || c == 0x7f) {
-            if (json) {
-                out_str(o, "\\u00");
-            } else {
-                out_str(o, "\\x");
-            }
+            out_str(o, "\\x");
             out_ch(o, hex[c >> 4]);
             out_ch(o, hex[c & 15]);
         } else {
@@ -192,57 +153,12 @@ static void write_all(int fd, const char *p, int len) {
     }
 }
 
-void log_write(LogComponent c, LogLevel l, const char *file, int line, const char *fmt, ...) {
-    int saved_errno = errno; /* so a LOG_*() between a call and its errno check is harmless */
-    char msg[LOG_LINE_MAX];
-    va_list ap;
-    va_start(ap, fmt);
-    int mlen = vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-    int msg_trunc = mlen >= (int)sizeof(msg);
-
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);
-    int ms = (int)(ts.tv_nsec / 1000000);
-
-    /* Room is kept for the truncation mark, the JSON closing and '\n'. */
-    char line_buf[LOG_LINE_MAX + 64];
-    Out o = {line_buf, 0, LOG_LINE_MAX, 0};
-    int json = g_log_format == LOG_FMT_JSON;
-    if (json) {
-        char tz[8];
-        strftime(tz, sizeof(tz), "%z", &tm); /* +0800 -> +08:00 */
-        out_fmt(&o,
-                "{\"time\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03d%.3s:%.2s\",\"thread\":%ld,\"level\":\"%s\","
-                "\"component\":\"%s\",\"source\":\"",
-                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms, tz, tz + 3,
-                thread_id(), LEVEL_NAME[l], LOG_COMP_NAME[c]);
-        out_escaped(&o, file, 1);
-        out_fmt(&o, ":%d\",\"msg\":\"", line);
-        out_escaped(&o, msg, 1);
-    } else {
-        out_fmt(&o, "[%04d-%02d-%02d %02d:%02d:%02d.%03d][%ld][%s][%s] [%s:%d] ", tm.tm_year + 1900, tm.tm_mon + 1,
-                tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms, thread_id(), LEVEL_NAME[l], LOG_COMP_NAME[c], file,
-                line);
-        out_escaped(&o, msg, 0);
-    }
-    if (o.trunc || msg_trunc) {
-        o.cap = (int)sizeof(line_buf);
-        o.trunc = 0;
-        out_str(&o, TRUNC_MARK);
-    }
-    o.cap = (int)sizeof(line_buf);
-    if (json) out_str(&o, "\"}");
-    out_ch(&o, '\n');
-    write_all(STDERR_FILENO, o.buf, o.len);
-    errno = saved_errno;
+/* ── file output and daily rotation ── */
+static int day_key(const struct tm *tm) {
+    return (tm->tm_year + 1900) * 1000 + tm->tm_yday;
 }
 
-/* ── file output and SIGHUP ── */
-/* Points fd 1 and 2 at the log file. Only async-signal-safe calls: it also
- * runs in the SIGHUP handler. 0 or an errno. */
+/* Points fd 1 and 2 at the log file. 0 or an errno. */
 static int open_onto_std(void) {
     int fd = open(g_log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return errno ? errno : EIO;
@@ -252,63 +168,137 @@ static int open_onto_std(void) {
     return rc;
 }
 
-static void on_sighup(int sig) {
-    (void)sig;
-    int saved_errno = errno;
-    if (g_log_path[0]) {
-        g_reopen_err = open_onto_std();
-        g_reopened = 1;
+/* Renames the log file to <file>.YYYY-MM-DD for day (adding .1, .2, ... if
+ * that is taken). 0 or an errno. */
+static int archive(const struct tm *day) {
+    char base[sizeof(g_log_path) + 64], name[sizeof(base) + 16];
+    snprintf(base, sizeof(base), "%s.%04d-%02d-%02d", g_log_path, day->tm_year + 1900, day->tm_mon + 1, day->tm_mday);
+    snprintf(name, sizeof(name), "%s", base);
+    struct stat st;
+    for (int i = 1; lstat(name, &st) == 0; i++) snprintf(name, sizeof(name), "%s.%d", base, i);
+    return rename(g_log_path, name) < 0 ? errno : 0;
+}
+
+/* The file is for today: archive it and start a new one if not. Returns 0,
+ * or an errno to report once the line at hand has been written. */
+static int rotate_if_needed(const struct tm *now) {
+    int key = day_key(now);
+    if (!g_log_path[0] || __atomic_load_n(&g_log_day, __ATOMIC_ACQUIRE) == key) return 0;
+    int err = 0;
+    pthread_mutex_lock(&g_rotate_lock);
+    if (g_log_day != key) {
+        /* dup2() swaps fd 1/2 atomically: a concurrent write lands in
+         * either the old file or the new one. On failure the old file is
+         * kept, and the day still moves on, so it's tried once a day. */
+        err = archive(&g_log_day_tm);
+        if (!err) err = open_onto_std();
+        g_log_day_tm = *now;
+        __atomic_store_n(&g_log_day, key, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&g_rotate_lock);
+    return err;
+}
+
+static void report_rotate_error(int err) {
+    if (err) LOG_ERROR(LC_MAIN, "rotating the log file %s failed: %s", g_log_path, strerror(err));
+}
+
+void log_rotate_check(void) {
+    struct timespec ts;
+    now_ts(&ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    report_rotate_error(rotate_if_needed(&tm));
+}
+
+int log_ms_until_midnight(void) {
+    struct timespec ts;
+    now_ts(&ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    tm.tm_mday++;
+    tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    time_t next = mktime(&tm);
+    long long ms = ((long long)next - ts.tv_sec) * 1000 - ts.tv_nsec / 1000000;
+    if (ms < 1) ms = 1;
+    if (ms > 86400000LL + 3600000LL) ms = 86400000LL; /* DST oddities: never wait past a day */
+    return (int)ms;
+}
+
+void log_write(LogComponent c, LogLevel l, const char *file, int line, const char *fmt, ...) {
+    int saved_errno = errno; /* so a LOG_*() between a call and its errno check is harmless */
+    char msg[LOG_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    int mlen = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    int msg_trunc = mlen >= (int)sizeof(msg);
+    if (mlen < 0) mlen = 0;
+    if (msg_trunc) mlen = (int)sizeof(msg) - 1;
+
+    struct timespec ts;
+    now_ts(&ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    int ms = (int)(ts.tv_nsec / 1000000);
+
+    /* Room is kept for the truncation mark and '\n'. */
+    char line_buf[LOG_LINE_MAX + 64];
+    Out o = {line_buf, 0, LOG_LINE_MAX, 0};
+    out_fmt(&o, "[%04d-%02d-%02d %02d:%02d:%02d.%03d][%ld][%s][%s] [%s:%d] ", tm.tm_year + 1900, tm.tm_mon + 1,
+            tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms, thread_id(), LEVEL_NAME[l], LOG_COMP_NAME[c], file, line);
+    out_escaped(&o, msg, mlen);
+    o.cap = (int)sizeof(line_buf);
+    if (o.trunc || msg_trunc) {
+        o.trunc = 0;
+        out_str(&o, TRUNC_MARK);
+    }
+    out_ch(&o, '\n');
+    int rot_err = rotate_if_needed(&tm);
+    write_all(STDERR_FILENO, o.buf, o.len);
+    report_rotate_error(rot_err);
     errno = saved_errno;
 }
 
-int log_init(LogFormat fmt, const char *dir) {
-    g_log_format = fmt;
+int log_init(const char *path) {
     g_log_path[0] = '\0';
-    if (dir && *dir) {
-        int n = snprintf(g_log_path, sizeof(g_log_path), "%s%svalkey-proxy.log", dir,
-                         dir[strlen(dir) - 1] == '/' ? "" : "/");
-        if (n >= (int)sizeof(g_log_path)) {
-            g_log_path[0] = '\0';
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-        int err = open_onto_std();
-        if (err) {
-            g_log_path[0] = '\0';
-            errno = err;
-            return -1;
-        }
+    if (!path || !*path) return 0;
+    size_t pl = strlen(path);
+    struct stat st;
+    int is_dir = path[pl - 1] == '/' || (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    int n = is_dir
+                ? snprintf(g_log_path, sizeof(g_log_path), "%s%svalkey-proxy.log", path, path[pl - 1] == '/' ? "" : "/")
+                : snprintf(g_log_path, sizeof(g_log_path), "%s", path);
+    if (n >= (int)sizeof(g_log_path)) {
+        g_log_path[0] = '\0';
+        errno = ENAMETOOLONG;
+        return -1;
     }
-    /* Caught even when logging to stderr: SIGHUP's default would kill the
-     * proxy, and "reopen your logs" is all it means to a daemon. */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sighup;
-    sa.sa_flags = SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGHUP, &sa, NULL);
+    struct timespec ts;
+    now_ts(&ts);
+    struct tm today;
+    localtime_r(&ts.tv_sec, &today);
+    /* A file left from an earlier day is archived under that day. */
+    if (stat(g_log_path, &st) == 0 && S_ISREG(st.st_mode)) {
+        struct tm mday;
+        localtime_r(&st.st_mtime, &mday);
+        if (day_key(&mday) != day_key(&today)) archive(&mday);
+    }
+    int err = open_onto_std();
+    if (err) {
+        g_log_path[0] = '\0';
+        errno = err;
+        return -1;
+    }
+    g_log_day_tm = today;
+    __atomic_store_n(&g_log_day, day_key(&today), __ATOMIC_RELEASE);
     return 0;
-}
-
-int log_take_reopened(int *err) {
-    if (!g_reopened) return 0;
-    g_reopened = 0;
-    if (err) *err = g_reopen_err;
-    return 1;
 }
 
 void log_describe(char *buf, int cap) {
     Out o = {buf, 0, cap - 1, 0};
-    out_fmt(&o, "level=%s components=", LEVEL_CONF_NAME[__atomic_load_n(&g_log_level, __ATOMIC_RELAXED)]);
-    int any = 0;
-    for (int c = 0; c < LC_COUNT; c++) {
-        int l = __atomic_load_n(&g_log_comp_level[c], __ATOMIC_RELAXED);
-        if (l < 0) continue;
-        out_fmt(&o, "%s%s:%s", any++ ? "," : "", LOG_COMP_NAME[c], LEVEL_CONF_NAME[l]);
-    }
-    if (!any) out_str(&o, "(none)");
-    out_fmt(&o, " format=%s output=%s", g_log_format == LOG_FMT_JSON ? "json" : "envoy",
+    out_fmt(&o, "level=%s output=%s", LEVEL_CONF_NAME[__atomic_load_n(&g_log_level, __ATOMIC_RELAXED)],
             g_log_path[0] ? g_log_path : "stderr");
     buf[o.len] = '\0';
 }
@@ -363,4 +353,32 @@ int log_arg_is_secret(int argc, const char *const *args, const int *lens, int i)
         return r == '>' || r == '<' || r == '#' || r == '!';
     }
     return 0;
+}
+
+int log_format_args(char *out, int cap, int argc, int n, const char *const *args, const int *lens) {
+    if (cap <= 0) return 0;
+    /* Keeps room for the "... (N args)" ending. */
+    Out o = {out, 0, cap - 1 > 32 ? cap - 1 - 32 : 0, 0};
+    int shown = 0;
+    for (int i = 0; i < n && i < argc; i++) {
+        int before = o.len;
+        if (i) out_ch(&o, ' ');
+        if (log_arg_is_secret(argc, args, lens, i)) {
+            out_str(&o, "***");
+        } else {
+            int len = lens[i];
+            out_escaped(&o, args[i], len > LOG_ARG_MAX ? LOG_ARG_MAX : len);
+            if (len > LOG_ARG_MAX) out_fmt(&o, "...(%d bytes)", len);
+        }
+        if (o.trunc) {
+            o.len = before; /* never leave half an argument */
+            break;
+        }
+        shown++;
+    }
+    o.cap = cap - 1;
+    o.trunc = 0;
+    if (shown < argc) out_fmt(&o, "%s... (%d args)", shown ? " " : "", argc);
+    out[o.len] = '\0';
+    return o.len;
 }
