@@ -40,7 +40,7 @@ static void adjust_open_files_limit(void) {
     rlim_t want = (rlim_t)g_config.max_connection + 64;
     struct rlimit lim;
     if (getrlimit(RLIMIT_NOFILE, &lim) < 0) {
-        perror("getrlimit(RLIMIT_NOFILE)");
+        LOG_ERROR(LC_MAIN, "getrlimit(RLIMIT_NOFILE): %s", strerror(errno));
         return;
     }
     if (lim.rlim_cur >= want) return;
@@ -48,15 +48,15 @@ static void adjust_open_files_limit(void) {
     rlim_t old_soft = lim.rlim_cur;
     lim.rlim_cur = (lim.rlim_max == RLIM_INFINITY || lim.rlim_max > want) ? want : lim.rlim_max;
     if (setrlimit(RLIMIT_NOFILE, &lim) < 0 || lim.rlim_cur < want) {
-        fprintf(stderr,
-                "Warning: could not raise RLIMIT_NOFILE to %llu (stuck at %llu); "
-                "effective connection capacity is reduced accordingly, since "
-                "client and backend connections share this fd budget. Raise the "
-                "'nofile' limit for this process/user to reach max-connection=%d.\n",
-                (unsigned long long)want, (unsigned long long)lim.rlim_cur, g_config.max_connection);
+        LOG_WARN(LC_MAIN,
+                 "could not raise RLIMIT_NOFILE to %llu (stuck at %llu); "
+                 "effective connection capacity is reduced accordingly, since "
+                 "client and backend connections share this fd budget. Raise the "
+                 "'nofile' limit for this process/user to reach max-connection=%d.",
+                 (unsigned long long)want, (unsigned long long)lim.rlim_cur, g_config.max_connection);
     } else {
-        printf("Raised RLIMIT_NOFILE: %llu -> %llu (max-connection=%d)\n", (unsigned long long)old_soft,
-               (unsigned long long)lim.rlim_cur, g_config.max_connection);
+        LOG_INFO(LC_MAIN, "raised RLIMIT_NOFILE: %llu -> %llu (max-connection=%d)", (unsigned long long)old_soft,
+                 (unsigned long long)lim.rlim_cur, g_config.max_connection);
     }
 }
 
@@ -107,7 +107,13 @@ static void accept_and_dispatch(int listen_fd) {
         int fd = accept(listen_fd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) perror("accept");
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                /* EMFILE/ENFILE come back on every readiness event while the
+                 * fd budget is exhausted: log a run of the same error once. */
+                static int last_errno;
+                if (errno != last_errno) LOG_ERROR(LC_MAIN, "accept: %s", strerror(errno));
+                last_errno = errno;
+            }
             return;
         }
         if (fd >= g_config.max_connection) {
@@ -137,7 +143,7 @@ static void accept_and_dispatch(int listen_fd) {
         do wr = write(w->handoff_w, &fd, sizeof(fd));
         while (wr < 0 && errno == EINTR);
         if (wr != (ssize_t)sizeof(fd)) {
-            perror("write(handoff)");
+            LOG_ERROR(LC_MAIN, "write(handoff) to worker %d: %s", wi, strerror(errno));
             atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
             close(fd);
         }
@@ -150,7 +156,7 @@ static void accept_and_dispatch(int listen_fd) {
 static void accept_loop(void) {
     EventLoop *el = el_create(4);
     if (!el) {
-        fprintf(stderr, "el_create failed (accept loop)\n");
+        LOG_CRITICAL(LC_MAIN, "el_create failed (accept loop)");
         exit(1);
     }
     if (g_tcp_fd >= 0) el_add(el, g_tcp_fd, EL_READABLE);
@@ -161,7 +167,7 @@ static void accept_loop(void) {
         int n = el_poll(el, log_ms_until_midnight());
         log_rotate_check();
         if (n < 0) {
-            perror("el_poll (accept loop)");
+            LOG_CRITICAL(LC_MAIN, "el_poll (accept loop): %s", strerror(errno));
             break;
         }
         for (int i = 0; i < n; i++) accept_and_dispatch(el->fired[i].fd);
@@ -211,6 +217,7 @@ static void client_attach(Worker *w, int fd) {
             rc = SSL_accept(client->ssl);
         } while (rc <= 0 && SSL_get_error(client->ssl, rc) == SSL_ERROR_WANT_READ);
         if (rc <= 0) {
+            LOG_WARN(LC_PROXY, "[worker %d] TLS handshake failed: %s fd=%d", w->thread_id, client->addr, fd);
             ERR_print_errors_fp(stderr);
             SSL_free(client->ssl);
             close(fd);
@@ -222,10 +229,11 @@ static void client_attach(Worker *w, int fd) {
 #endif
 
     if (sa.ss_family == AF_INET || sa.ss_family == AF_INET6) {
-        printf("[worker %d] client connected: %s  fd=%d%s\n", w->thread_id, client->addr, fd,
-               g_config.tls_enabled ? "  (TLS)" : "");
+        LOG_INFO(LC_PROXY, "[worker %d] client connected: %s fd=%d id=%llu%s", w->thread_id, client->addr, fd,
+                 (unsigned long long)client->id, g_config.tls_enabled ? " (TLS)" : "");
     } else {
-        printf("[worker %d] client connected: unix socket  fd=%d\n", w->thread_id, fd);
+        LOG_INFO(LC_PROXY, "[worker %d] client connected: unix socket fd=%d id=%llu", w->thread_id, fd,
+                 (unsigned long long)client->id);
     }
     w->client_map[fd] = client;
     fd_watch(w, fd, EL_READABLE);
@@ -275,14 +283,15 @@ static void *worker_thread(void *arg) {
     w->input_ready = calloc((size_t)g_config.max_connection, sizeof(*w->input_ready));
     w->input_ready_len = 0;
     if (!w->client_map || !w->backend_map || !w->fd_mask || !w->input_ready) {
-        fprintf(stderr, "out of memory allocating connection tables (max-connection=%d)\n", g_config.max_connection);
+        LOG_CRITICAL(LC_MAIN, "[worker %d] out of memory allocating connection tables (max-connection=%d)",
+                     w->thread_id, g_config.max_connection);
         atomic_store_explicit(&w->handoff_ready, -1, memory_order_release);
         return worker_failed();
     }
     pthread_mutex_init(&w->db_lock, NULL);
     atomic_store_explicit(&w->stats_ready, 1, memory_order_release);
     if (!w->el) {
-        fprintf(stderr, "el_create failed\n");
+        LOG_CRITICAL(LC_MAIN, "[worker %d] el_create failed", w->thread_id);
         atomic_store_explicit(&w->handoff_ready, -1, memory_order_release);
         return worker_failed();
     }
@@ -299,7 +308,7 @@ static void *worker_thread(void *arg) {
      * can't watch it doesn't start. */
     w->fd_mask[w->wake_r] |= EL_READABLE;
     if (el_add(w->el, w->wake_r, w->fd_mask[w->wake_r]) < 0) {
-        perror("el_add(wake)");
+        LOG_CRITICAL(LC_MAIN, "[worker %d] el_add(wake): %s", w->thread_id, strerror(errno));
         return worker_failed();
     }
     atomic_store_explicit(&w->list_ready, 1, memory_order_release);
@@ -323,7 +332,11 @@ static void *worker_thread(void *arg) {
         /* Don't block while some client still has pipelined commands queued
          * in user space (see client_run_buffered_input()). */
         int n = el_poll(w->el, w->input_ready_len ? 0 : -1);
-        if (n < 0) break;
+        if (n < 0) {
+            /* This worker's clients stop being served from here on. */
+            LOG_CRITICAL(LC_MAIN, "[worker %d] el_poll: %s, worker exiting", w->thread_id, strerror(errno));
+            break;
+        }
         if (w->topology_version_seen != topology_version_load()) worker_sync_topology(w);
         /* After the topology sync, so pools refilled to the new minimum
          * dial the current addresses. Like the sync, this is a safe point:
@@ -399,17 +412,18 @@ int main(int argc, char **argv) {
 
     memset(g_slot_map, -1, sizeof(g_slot_map));
 
-    printf("Event loop backend : %s\n", el_backend_name());
-    printf("Config: server=%s:%d  bind=%s:%d  workers=%d  default-db=%d\n", g_config.server_ip, g_config.server_port,
-           g_config.bind_ip, g_config.proxy_port, g_config.worker_thread_no, g_config.db);
-    printf("Pool sizes (min/max): normal=%d/%d  blocking=%d/%d"
-           "  subscription=%d/%d  transaction=%d/%d  acl=%d/%d\n",
-           g_pool_min[POOL_NORMAL], g_pool_max[POOL_NORMAL], g_pool_min[POOL_BLOCKING], g_pool_max[POOL_BLOCKING],
-           g_pool_min[POOL_SUBSCRIPTION], g_pool_max[POOL_SUBSCRIPTION], g_pool_min[POOL_TRANSACTION],
-           g_pool_max[POOL_TRANSACTION], g_pool_min[POOL_ACL], g_pool_max[POOL_ACL]);
-    printf("Backend multiplexing: %s  (shared connections/node=%d  max in-flight/client=%d)\n\n",
-           g_config.backend_multiplexing ? "yes" : "no", g_config.shared_connection_per_node,
-           g_config.max_pipeline_inflight);
+    LOG_INFO(LC_MAIN, "event loop backend: %s", el_backend_name());
+    LOG_INFO(LC_MAIN, "config: server=%s:%d bind=%s:%d workers=%d default-db=%d", g_config.server_ip,
+             g_config.server_port, g_config.bind_ip, g_config.proxy_port, g_config.worker_thread_no, g_config.db);
+    LOG_INFO(LC_MAIN,
+             "pool sizes (min/max): normal=%d/%d blocking=%d/%d"
+             " subscription=%d/%d transaction=%d/%d acl=%d/%d",
+             g_pool_min[POOL_NORMAL], g_pool_max[POOL_NORMAL], g_pool_min[POOL_BLOCKING], g_pool_max[POOL_BLOCKING],
+             g_pool_min[POOL_SUBSCRIPTION], g_pool_max[POOL_SUBSCRIPTION], g_pool_min[POOL_TRANSACTION],
+             g_pool_max[POOL_TRANSACTION], g_pool_min[POOL_ACL], g_pool_max[POOL_ACL]);
+    LOG_INFO(LC_MAIN, "backend multiplexing: %s (shared connections/node=%d max in-flight/client=%d)",
+             g_config.backend_multiplexing ? "yes" : "no", g_config.shared_connection_per_node,
+             g_config.max_pipeline_inflight);
     if (g_config.config_command_enable) config_command_log(1);
 
 #ifdef USE_TLS
@@ -427,11 +441,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < g_config.worker_thread_no; i++) {
         int wakefds[2];
         if (pipe(wakefds) < 0) {
-            perror("pipe(wake)");
+            LOG_CRITICAL(LC_MAIN, "pipe(wake): %s", strerror(errno));
             exit(1);
         }
         if (wakefds[0] >= g_config.max_connection) {
-            fprintf(stderr, "wake pipe fd %d is past max-connection %d\n", wakefds[0], g_config.max_connection);
+            LOG_CRITICAL(LC_MAIN, "wake pipe fd %d is past max-connection %d", wakefds[0], g_config.max_connection);
             exit(1);
         }
         set_nonblocking(wakefds[0]);
@@ -446,48 +460,54 @@ int main(int argc, char **argv) {
          * every worker -- and again for each extra db a client SELECTs. */
         long shared = (long)g_config.shared_connection_per_node * g_node_count * g_config.worker_thread_no;
         if (shared * 2 > g_config.max_connection)
-            fprintf(stderr,
-                    "Warning: shared connections alone (%ld = %d per node x %d node(s) x %d worker(s), per db) "
-                    "take over half of max-connection (%d)\n",
-                    shared, g_config.shared_connection_per_node, g_node_count, g_config.worker_thread_no,
-                    g_config.max_connection);
+            LOG_WARN(LC_MAIN,
+                     "shared connections alone (%ld = %d per node x %d node(s) x %d worker(s), per db) "
+                     "take over half of max-connection (%d)",
+                     shared, g_config.shared_connection_per_node, g_node_count, g_config.worker_thread_no,
+                     g_config.max_connection);
     }
     topology_start_refresh_thread();
 
     g_tcp_fd = create_tcp_listener(g_config.bind_ip, g_config.proxy_port);
     if (g_tcp_fd < 0) exit(1);
-    printf("Listening on %s:%d (TCP)\n", g_config.bind_ip, g_config.proxy_port);
+    LOG_INFO(LC_MAIN, "listening on %s:%d (TCP)", g_config.bind_ip, g_config.proxy_port);
 
     if (g_config.unix_socket_path[0]) {
         g_unix_fd = create_unix_listener(g_config.unix_socket_path);
         if (g_unix_fd < 0) exit(1);
-        printf("Listening on %s (Unix socket)\n", g_config.unix_socket_path);
+        LOG_INFO(LC_MAIN, "listening on %s (Unix socket)", g_config.unix_socket_path);
     }
-    printf("\n");
 
     int nw = g_config.worker_thread_no; /* clamped to [1, MAX_WORKERS] by parse_conf() */
-    printf("Starting %d worker thread(s)...\n\n", nw);
+    LOG_INFO(LC_MAIN, "starting %d worker thread(s)", nw);
 
     for (int i = 0; i < nw; i++) {
         /* Before the thread starts, so it's there for worker_thread() to
          * watch and for accept_loop() to write to. */
         int hfds[2];
         if (pipe(hfds) != 0) {
-            perror("pipe(handoff)");
+            LOG_CRITICAL(LC_MAIN, "pipe(handoff): %s", strerror(errno));
             exit(1);
         }
         set_nonblocking(hfds[0]);
         g_workers[i].handoff_r = hfds[0];
         g_workers[i].handoff_w = hfds[1];
         g_workers[i].thread_id = i;
-        pthread_create(&g_workers[i].tid, NULL, worker_thread, &g_workers[i]);
+        int rc = pthread_create(&g_workers[i].tid, NULL, worker_thread, &g_workers[i]);
+        if (rc != 0) {
+            /* Reported as failed here, since worker_thread() never runs to
+             * do it, or the wait below would never end. */
+            LOG_CRITICAL(LC_MAIN, "pthread_create(worker %d): %s", i, strerror(rc));
+            atomic_store_explicit(&g_workers[i].handoff_ready, -1, memory_order_release);
+            report_start(0);
+        }
     }
     pthread_mutex_lock(&g_start_lock);
     while (g_workers_reported < nw) pthread_cond_wait(&g_start_cond, &g_start_lock);
     int failed = g_workers_failed;
     pthread_mutex_unlock(&g_start_lock);
     if (failed) {
-        fprintf(stderr, "%d of %d worker thread(s) failed to start\n", failed, nw);
+        LOG_CRITICAL(LC_MAIN, "%d of %d worker thread(s) failed to start", failed, nw);
         exit(1);
     }
 
@@ -504,7 +524,7 @@ int main(int argc, char **argv) {
         if (st == 1) ready++;
     }
     if (ready == 0) {
-        fprintf(stderr, "no worker thread started\n");
+        LOG_CRITICAL(LC_MAIN, "no worker thread started");
         exit(1);
     }
 

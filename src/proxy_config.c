@@ -113,11 +113,11 @@ static pthread_mutex_t config_lock = PTHREAD_MUTEX_INITIALIZER;
  * startup when the config file turns it on. */
 void config_command_log(int on) {
     if (on)
-        printf("[config] WARNING: CONFIG GET/SET enabled -- changing valkey server configuration through the proxy "
-               "may leave the shards with inconsistent configurations\n");
+        LOG_WARN(LC_CONFIG, "CONFIG GET/SET enabled -- changing valkey server configuration through the proxy "
+                            "may leave the shards with inconsistent configurations");
     else
-        printf("[config] CONFIG GET/SET disabled -- valkey server configuration can no longer be changed through "
-               "the proxy\n");
+        LOG_INFO(LC_CONFIG, "CONFIG GET/SET disabled -- valkey server configuration can no longer be changed through "
+                            "the proxy");
 }
 
 static int int_load(const Param *p) {
@@ -342,13 +342,15 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
         const Param *p = which[i];
         int old = int_load(p);
         if (old == newval[i]) continue;
-        __atomic_store_n((int *)p->ptr, newval[i], __ATOMIC_RELAXED);
+        /* Logged before the store, so raising log-level above info still
+         * leaves a line saying who did it. */
         if (p->type == P_LEVEL)
-            printf("[config] %s %s -> %s (PROXY CONFIG SET from client id=%llu)\n", p->name, log_level_conf_name(old),
-                   log_level_conf_name(newval[i]), (unsigned long long)client->id);
+            LOG_INFO(LC_CONFIG, "%s %s -> %s (PROXY CONFIG SET from client id=%llu)", p->name, log_level_conf_name(old),
+                     log_level_conf_name(newval[i]), (unsigned long long)client->id);
         else
-            printf("[config] %s %d -> %d (PROXY CONFIG SET from client id=%llu)\n", p->name, old, newval[i],
-                   (unsigned long long)client->id);
+            LOG_INFO(LC_CONFIG, "%s %d -> %d (PROXY CONFIG SET from client id=%llu)", p->name, old, newval[i],
+                     (unsigned long long)client->id);
+        __atomic_store_n((int *)p->ptr, newval[i], __ATOMIC_RELAXED);
         if (p->pool >= 0) pools_changed = 1;
         if (p->ptr == &g_config.cluster_refresh_interval_ms && newval[i] > 0) refresh_on = 1;
         if (p->ptr == &g_config.config_command_enable) config_command_log(newval[i]);
@@ -521,10 +523,11 @@ static void proxy_config_save(Worker *w, ClientConn *client) {
     free(g.buf);
 
     if (rc < 0) {
+        LOG_ERROR(LC_CONFIG, "PROXY CONFIG SAVE failed (client id=%llu): %s", (unsigned long long)client->id, msg);
         client_reject_error(w, client, msg);
         return;
     }
-    printf("[config] PROXY CONFIG SAVE wrote %s (client id=%llu)\n", dst, (unsigned long long)client->id);
+    LOG_INFO(LC_CONFIG, "PROXY CONFIG SAVE wrote %s (client id=%llu)", dst, (unsigned long long)client->id);
     send_ok(w, client);
 }
 

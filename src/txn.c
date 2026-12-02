@@ -272,8 +272,8 @@ void txn_cmd_failed(Worker *w, ClientConn *cl) {
 
 void txn_reconcile(Worker *w, ClientConn *cl) {
     if (cl->txn_op == TXN_OP_NONE) return;
-    printf("[worker %d] client-fd=%d: transaction request left over (op=%d), failing it\n", w->thread_id, cl->fd,
-           cl->txn_op);
+    LOG_WARN(LC_PROXY, "[worker %d] client-fd=%d: transaction request left over (op=%d), failing it", w->thread_id,
+             cl->fd, cl->txn_op);
     txn_cmd_failed(w, cl);
 }
 
@@ -306,8 +306,8 @@ void txn_client_free(Worker *w, ClientConn *cl) {
 static void txn_check_conn(Worker *w, ClientConn *cl) {
     PoolConn *c = cl->txn_conn;
     if (!c || !c->discard_on_release) return;
-    printf("[worker %d] client-fd=%d: transaction connection fd=%d lost to a topology change\n", w->thread_id, cl->fd,
-           c->fd);
+    LOG_WARN(LC_PROXY, "[worker %d] client-fd=%d: transaction connection fd=%d lost to a topology change", w->thread_id,
+             cl->fd, c->fd);
     if (cl->pending_conn == c) cl->pending_conn = NULL;
     if (c->pool->type == POOL_ACL) {
         if (cl->acl_conns[c->pool->node_idx] == c) cl->acl_conns[c->pool->node_idx] = NULL;
@@ -818,9 +818,10 @@ static int txn_moved_target(Worker *w, const char *r, int len) {
  * is TXN_OP_EXEC) in one go. The old connection is closed: it may still
  * hold a failed MULTI. */
 static void txn_redirect(Worker *w, ClientConn *cl, int target, int phase) {
-    printf("[worker %d] client-fd=%d: transaction slot %d moved, replaying %d command(s)%s on node [%d] %s:%d\n",
-           w->thread_id, cl->fd, cl->txn_slot, cl->txn_ncmds + (phase == TXN_OP_QUEUE ? 1 : 0),
-           phase == TXN_OP_EXEC ? " and EXEC" : "", target, w->topo.nodes[target].ip, w->topo.nodes[target].port);
+    LOG_INFO(LC_PROXY,
+             "[worker %d] client-fd=%d: transaction slot %d moved, replaying %d command(s)%s on node [%d] %s:%d",
+             w->thread_id, cl->fd, cl->txn_slot, cl->txn_ncmds + (phase == TXN_OP_QUEUE ? 1 : 0),
+             phase == TXN_OP_EXEC ? " and EXEC" : "", target, w->topo.nodes[target].ip, w->topo.nodes[target].port);
     txn_unbind(w, cl, 0);
     cl->txn_node = target;
     cl->txn_redirects++;

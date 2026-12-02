@@ -1979,7 +1979,11 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         FANOUT_RESET_CLIENT(client);
         return;
     }
-    if (nkeys > MAX_FANOUT_KEYS) nkeys = MAX_FANOUT_KEYS;
+    if (nkeys > MAX_FANOUT_KEYS) {
+        LOG_WARN(LC_PROXY, "[worker %d] cmd=%s client=%s: %d+ keys, only the first %d are handled", w->thread_id, cmd,
+                 client->addr, nkeys, MAX_FANOUT_KEYS);
+        nkeys = MAX_FANOUT_KEYS;
+    }
 
     int key_node[MAX_FANOUT_KEYS];
     for (int i = 0; i < nkeys; i++) {
@@ -2066,7 +2070,11 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     }
 
     if (is_msetex) {
-        if (nkeys > MAX_FANOUT_SUBS) nkeys = MAX_FANOUT_SUBS;
+        if (nkeys > MAX_FANOUT_SUBS) {
+            LOG_WARN(LC_PROXY, "[worker %d] cmd=%s client=%s: %d keys, only the first %d are handled", w->thread_id,
+                     cmd, client->addr, nkeys, MAX_FANOUT_SUBS);
+            nkeys = MAX_FANOUT_SUBS;
+        }
         FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");

@@ -1,7 +1,17 @@
 #include "proxy.h"
 
 /* ── client helpers ─────────────────────────────────────────────────── */
+/* Every out-of-memory failure of a client command ends in one of the error
+ * replies below with this exact message, so it is logged here instead of at
+ * each of the many allocation sites. */
+static void log_if_oom(const ClientConn *client, const char *msg) {
+    if (strcmp(msg, "out of memory") != 0) return;
+    LOG_ERROR(LC_PROXY, "client=%s id=%llu cmd=%s: out of memory, failing the command", client->addr,
+              (unsigned long long)client->id, client->cmdlog.active ? client->cmdlog.name : "?");
+}
+
 void client_send_error(Worker *w, ClientConn *client, const char *msg) {
+    log_if_oom(client, msg);
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
@@ -49,6 +59,7 @@ void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len
 }
 
 void client_reject_error(Worker *w, ClientConn *client, const char *msg) {
+    log_if_oom(client, msg);
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
@@ -165,6 +176,8 @@ void client_run_buffered_input(Worker *w) {
 
 void close_client(Worker *w, ClientConn *client) {
     int fd = client->fd;
+    LOG_INFO(LC_PROXY, "[worker %d] client disconnected: %s fd=%d id=%llu age=%llds", w->thread_id, client->addr, fd,
+             (unsigned long long)client->id, (long long)(time(NULL) - client->connect_time));
     cmdlog_finish(&client->cmdlog, client, NULL, 0); /* closed before its reply */
     fd_unwatch(w, fd, EL_READABLE | EL_WRITABLE);
     if (fd >= 0 && fd < g_config.max_connection) w->client_map[fd] = NULL;
@@ -245,6 +258,12 @@ void close_client(Worker *w, ClientConn *client) {
  * yet, so there's no safe way to resync framing here -- closing the client
  * is the only option that can't desync the next command's parsing. */
 void client_recover_after_backend_error(Worker *w, ClientConn *client, PoolConn *conn, const char *msg) {
+    {
+        const ClusterNode *nd = pool_node(w, conn->pool);
+        LOG_WARN(LC_PROXY, "[worker %d] client=%s id=%llu: backend %s:%d fd=%d failed (%s), %s", w->thread_id,
+                 client->addr, (unsigned long long)client->id, nd->ip, nd->port, conn->fd, msg,
+                 client->state == CS_STREAMING_CMD ? "closing the client" : "failing the command");
+    }
     if (client->state == CS_STREAMING_CMD) {
         close_client(w, client);
         return;
@@ -366,9 +385,9 @@ void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn) {
      * this runs again once it has been. */
     if (txn_before_send(w, client, conn)) return;
     const ClusterNode *nd = pool_node(w, conn->pool);
-    printf("[worker %d] [pool:%s] acquire  fd=%-4d  node=%s:%d  db=%d  in-use=%d/%d  client-fd=%d\n", w->thread_id,
-           POOL_NAME[conn->pool->type], conn->fd, nd->ip, nd->port, conn->db, conn->pool->count, conn->pool->max,
-           client->fd);
+    LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] acquire fd=%d node=%s:%d db=%d in-use=%d/%d client-fd=%d", w->thread_id,
+              POOL_NAME[conn->pool->type], conn->fd, nd->ip, nd->port, conn->db, conn->pool->count, conn->pool->max,
+              client->fd);
 
     char *src_buf = client->using_pbuf ? client->pbuf : client->hbuf;
     int src_len = client->using_pbuf ? client->pbuf_len : client->hbuf_len;
@@ -1297,8 +1316,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
     } else if (cls == CMD_CLASS_ACL) {
         handle_acl_cmd(w, client, total_cmd_len);
     } else {
-        printf("[worker %d] [%s] cmd=%s  pool=%s  (not yet implemented)\n", w->thread_id, CMD_CLASS_NAME[cls], cmd,
-               POOL_NAME[pt]);
+        LOG_WARN(LC_PROXY, "[worker %d] [%s] cmd=%s pool=%s client=%s: command class not yet supported", w->thread_id,
+                 CMD_CLASS_NAME[cls], cmd, POOL_NAME[pt], client->addr);
         client_send_error(w, client, "command class not yet supported");
         client->hbuf_len = 0;
     }

@@ -307,8 +307,8 @@ Known limitations:
 
 ## 9. Logging
 
-Most of the proxy's output is still plain `printf` text, and it moves to leveled log lines step by
-step. Plain output goes wherever the log goes (see "Output" below).
+All of the proxy's output is leveled log lines. The one exception is a `log-path` that can't be
+opened at startup, which is reported as plain text on stderr before the proxy exits.
 
 **Format.** Each line uses the valkey-proxy log format, `[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v`:
 
@@ -336,6 +336,17 @@ The logger name says which part of the proxy wrote the line:
 `log-level` (default `info`) sets the lowest level logged; it is written `warn` or `warning` in
 `proxy.conf`, and `PROXY CONFIG SET log-level <level>` changes it at runtime. The first line logged
 at startup (at `info`) states the level and the output.
+
+What each level carries:
+
+| Level | Logged |
+|---|---|
+| `critical` | The proxy, or one of its worker threads, can't go on: a bad `proxy.conf`, a listener that can't bind, an unreachable seed node at startup, a worker thread that fails to start or whose event loop fails |
+| `error` | An operation failed and was given up: out of memory (the client's command gets `-ERR out of memory`), `accept()` errors (logged once per run of the same error), `PROXY CONFIG SAVE` failures |
+| `warning` | Something was dropped, cut short or retried: a backend that can't be reached or that drops a connection, a command failed by a backend error, topology refresh failing (once when it starts failing, then `info` when it recovers), a `CLUSTER NODES` reply over 64 KB, more keys than a multi-key command handles, `MAX_NODES` / `MAX_REPLICAS` reached, settings that fall back to their default |
+| `info` | Startup settings, topology changes, pool sizes as they are set up, backend connections destroyed or reconnected, clients connecting and disconnecting, `PROXY CONFIG SET` / `SAVE` |
+| `debug` | Per command: the command log line (below), each pool connection taken and given back, each new on-demand backend connection, clients waiting for a full pool, refreshes that found no change, refused logins (user name only) |
+| `trace` | The command log's arguments (below) |
 
 **Command log.** At `debug`, every client command gets one line when the first byte of its reply
 is sent (for a multiplexed command, when its reply arrives from the backend):

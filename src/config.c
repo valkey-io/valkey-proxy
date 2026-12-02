@@ -15,8 +15,8 @@
 static void set_reported(const char *key, const char *line, const char *val, char *dst, size_t cap) {
     char extra[2];
     if (sscanf(line, "%*s %*s %1s", extra) == 1)
-        fprintf(stderr, "Warning: %s takes one value without spaces; ignoring everything after \"%s\"\n", key, val);
-    if (strlen(val) >= cap) fprintf(stderr, "Warning: %s is longer than %zu characters; truncating\n", key, cap - 1);
+        LOG_WARN(LC_CONFIG, "%s takes one value without spaces; ignoring everything after \"%s\"", key, val);
+    if (strlen(val) >= cap) LOG_WARN(LC_CONFIG, "%s is longer than %zu characters; truncating", key, cap - 1);
     snprintf(dst, cap, "%.*s", (int)(cap - 1), val);
 }
 
@@ -28,24 +28,24 @@ static void add_users(const char *path, int lineno, const char *key, const char 
                       size_t cap) {
     char extra[2];
     if (sscanf(line, "%*s %*s %1s", extra) == 1) {
-        fprintf(stderr, "%s:%d: %s takes a comma-separated list of users without spaces\n", path, lineno, key);
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s takes a comma-separated list of users without spaces", path, lineno, key);
         exit(1);
     }
     for (const char *p = val;;) {
         const char *e = strchr(p, ',');
         size_t n = e ? (size_t)(e - p) : strlen(p);
         if (n == 0) {
-            fprintf(stderr, "%s:%d: %s has an empty user name\n", path, lineno, key);
+            LOG_CRITICAL(LC_CONFIG, "%s:%d: %s has an empty user name", path, lineno, key);
             exit(1);
         }
         if (n == 7 && !strncmp(p, "default", 7))
-            fprintf(stderr, "Warning: %s lists \"default\", which never has PROXY CONFIG access\n", key);
+            LOG_WARN(LC_CONFIG, "%s lists \"default\", which never has PROXY CONFIG access", key);
         if (!e) break;
         p = e + 1;
     }
     size_t used = strlen(dst);
     if (used + (used ? 1 : 0) + strlen(val) >= cap) {
-        fprintf(stderr, "%s:%d: %s lists more than %zu characters of user names\n", path, lineno, key, cap - 1);
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s lists more than %zu characters of user names", path, lineno, key, cap - 1);
         exit(1);
     }
     if (used) dst[used++] = ',';
@@ -55,7 +55,7 @@ static void add_users(const char *path, int lineno, const char *key, const char 
 void parse_conf(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
-        perror(path);
+        LOG_CRITICAL(LC_CONFIG, "%s: %s", path, strerror(errno));
         exit(1);
     }
     g_config.worker_thread_no = 1;
@@ -80,13 +80,13 @@ void parse_conf(const char *path) {
         if (*p == '\0' || *p == '#') continue;
         int n = sscanf(p, "%63s %447s", key, val);
         if (n != 2) {
-            fprintf(stderr, "%s:%d: config option \"%s\" has no value\n", path, lineno, key);
+            LOG_CRITICAL(LC_CONFIG, "%s:%d: config option \"%s\" has no value", path, lineno, key);
             exit(1);
         }
         if (!strcmp(key, "server-ip")) {
             if (strlen(val) >= sizeof(g_config.server_ip)) {
-                fprintf(stderr, "server-ip exceeds the maximum hostname length of %zu characters\n",
-                        sizeof(g_config.server_ip) - 1);
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: server-ip exceeds the maximum hostname length of %zu characters", path,
+                             lineno, sizeof(g_config.server_ip) - 1);
                 exit(1);
             }
             snprintf(g_config.server_ip, sizeof(g_config.server_ip), "%s", val);
@@ -156,7 +156,7 @@ void parse_conf(const char *path) {
                       sizeof(g_config.proxy_config_readonly_users));
         else if (!strcmp(key, "config-command-enable")) {
             if (strcmp(val, "0") != 0 && strcmp(val, "1") != 0) {
-                fprintf(stderr, "%s:%d: config-command-enable must be 0 or 1\n", path, lineno);
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: config-command-enable must be 0 or 1", path, lineno);
                 exit(1);
             }
             g_config.config_command_enable = atoi(val);
@@ -169,20 +169,21 @@ void parse_conf(const char *path) {
         else if (!strcmp(key, "log-level")) {
             int l = log_parse_level(val, -1);
             if (l < 0) {
-                fprintf(stderr, "%s:%d: log-level must be one of trace, debug, info, warn, error, critical, off\n", path,
-                        lineno);
+                LOG_CRITICAL(LC_CONFIG,
+                             "%s:%d: log-level must be one of trace, debug, info, warn, error, critical, off", path,
+                             lineno);
                 exit(1);
             }
             log_set_level(l);
         } else if (!strcmp(key, "log-path")) {
             if (strlen(val) >= sizeof(g_config.log_path)) {
-                fprintf(stderr, "%s:%d: log-path is longer than %zu characters\n", path, lineno,
-                        sizeof(g_config.log_path) - 1);
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: log-path is longer than %zu characters", path, lineno,
+                             sizeof(g_config.log_path) - 1);
                 exit(1);
             }
             snprintf(g_config.log_path, sizeof(g_config.log_path), "%s", val);
         } else {
-            fprintf(stderr, "%s:%d: unknown config option \"%s\"\n", path, lineno, key);
+            LOG_CRITICAL(LC_CONFIG, "%s:%d: unknown config option \"%s\"", path, lineno, key);
             exit(1);
         }
     }
@@ -191,47 +192,47 @@ void parse_conf(const char *path) {
     /* The ports have no sensible default: a proxy listening on, or dialing,
      * port 0 would come up looking healthy and serve nothing. */
     if (!have_server_port || g_config.server_port < 1 || g_config.server_port > 65535) {
-        fprintf(stderr, "%s: server-port must be set to a port number between 1 and 65535\n", path);
+        LOG_CRITICAL(LC_CONFIG, "%s: server-port must be set to a port number between 1 and 65535", path);
         exit(1);
     }
     if (!have_port || g_config.proxy_port < 1 || g_config.proxy_port > 65535) {
-        fprintf(stderr, "%s: port must be set to a port number between 1 and 65535\n", path);
+        LOG_CRITICAL(LC_CONFIG, "%s: port must be set to a port number between 1 and 65535", path);
         exit(1);
     }
     if (g_config.db < 0) {
-        fprintf(stderr, "Warning: db can't be negative (got %d); falling back to default 0\n", g_config.db);
+        LOG_WARN(LC_CONFIG, "db can't be negative (got %d); falling back to default 0", g_config.db);
         g_config.db = 0;
     }
     if (g_config.max_multikey_payload <= 0) {
-        fprintf(stderr, "Warning: max-multikey-payload must be positive (got %d); falling back to default %d\n",
-                g_config.max_multikey_payload, DEFAULT_MAX_MULTIKEY_PAYLOAD);
+        LOG_WARN(LC_CONFIG, "max-multikey-payload must be positive (got %d); falling back to default %d",
+                 g_config.max_multikey_payload, DEFAULT_MAX_MULTIKEY_PAYLOAD);
         g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     }
     if (g_config.max_connection <= 0) {
-        fprintf(stderr, "Warning: max-connection must be positive (got %d); falling back to default %d\n",
-                g_config.max_connection, DEFAULT_MAX_CONNECTIONS);
+        LOG_WARN(LC_CONFIG, "max-connection must be positive (got %d); falling back to default %d",
+                 g_config.max_connection, DEFAULT_MAX_CONNECTIONS);
         g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
     }
     /* 0 would make every backend connect time out at once, and as an
      * SO_RCVTIMEO it means no timeout at all. */
     if (g_config.backend_connect_timeout_ms <= 0) {
-        fprintf(stderr, "Warning: backend-connect-timeout-ms must be positive (got %d); falling back to default %d\n",
-                g_config.backend_connect_timeout_ms, DEFAULT_BACKEND_CONNECT_TIMEOUT_MS);
+        LOG_WARN(LC_CONFIG, "backend-connect-timeout-ms must be positive (got %d); falling back to default %d",
+                 g_config.backend_connect_timeout_ms, DEFAULT_BACKEND_CONNECT_TIMEOUT_MS);
         g_config.backend_connect_timeout_ms = DEFAULT_BACKEND_CONNECT_TIMEOUT_MS;
     }
     if (g_config.shared_connection_per_node <= 0) {
-        fprintf(stderr, "Warning: shared-connection-per-node must be positive (got %d); falling back to default %d\n",
-                g_config.shared_connection_per_node, DEFAULT_SHARED_CONNECTION_PER_NODE);
+        LOG_WARN(LC_CONFIG, "shared-connection-per-node must be positive (got %d); falling back to default %d",
+                 g_config.shared_connection_per_node, DEFAULT_SHARED_CONNECTION_PER_NODE);
         g_config.shared_connection_per_node = DEFAULT_SHARED_CONNECTION_PER_NODE;
     }
     if (g_config.max_pipeline_inflight <= 0) {
-        fprintf(stderr, "Warning: max-pipeline-inflight must be positive (got %d); falling back to default %d\n",
-                g_config.max_pipeline_inflight, DEFAULT_MAX_PIPELINE_INFLIGHT);
+        LOG_WARN(LC_CONFIG, "max-pipeline-inflight must be positive (got %d); falling back to default %d",
+                 g_config.max_pipeline_inflight, DEFAULT_MAX_PIPELINE_INFLIGHT);
         g_config.max_pipeline_inflight = DEFAULT_MAX_PIPELINE_INFLIGHT;
     }
     if (g_config.transaction_replay_buffer_size < 0) {
-        fprintf(stderr, "Warning: transaction-replay-buffer-size can't be negative (got %d); using 0 (no replay)\n",
-                g_config.transaction_replay_buffer_size);
+        LOG_WARN(LC_CONFIG, "transaction-replay-buffer-size can't be negative (got %d); using 0 (no replay)",
+                 g_config.transaction_replay_buffer_size);
         g_config.transaction_replay_buffer_size = 0;
     }
     /* Shared connections are picked by slot % count, so the pool must hold
@@ -263,7 +264,7 @@ void set_nonblocking(int fd) {
 static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        perror("socket");
+        LOG_ERROR(LC_POOL, "socket: %s", strerror(errno));
         return -1;
     }
     struct sockaddr_in a;
@@ -280,10 +281,7 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
 
     int ret = connect(fd, (struct sockaddr *)&a, sizeof(a));
     if (ret < 0 && errno != EINPROGRESS) {
-        if (errno == ECONNREFUSED)
-            fprintf(stderr, "Could not connect to Valkey at %s:%d: Connection refused\n", ip, port);
-        else
-            perror("connect");
+        LOG_WARN(LC_POOL, "could not connect to Valkey at %s:%d: %s", ip, port, strerror(errno));
         close(fd);
         return -1;
     }
@@ -298,7 +296,7 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
         do pr = poll(&pfd, 1, timeout_ms);
         while (pr < 0 && errno == EINTR);
         if (pr <= 0) {
-            fprintf(stderr, "Could not connect to Valkey at %s:%d: Connection timed out\n", ip, port);
+            LOG_WARN(LC_POOL, "could not connect to Valkey at %s:%d: Connection timed out", ip, port);
             close(fd);
             return -1;
         }
@@ -306,10 +304,7 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
         socklen_t elen = sizeof(err);
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
         if (err != 0) {
-            if (err == ECONNREFUSED)
-                fprintf(stderr, "Could not connect to Valkey at %s:%d: Connection refused\n", ip, port);
-            else
-                fprintf(stderr, "Could not connect to Valkey at %s:%d: %s\n", ip, port, strerror(err));
+            LOG_WARN(LC_POOL, "could not connect to Valkey at %s:%d: %s", ip, port, strerror(err));
             close(fd);
             return -1;
         }
@@ -336,7 +331,7 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     hints.ai_socktype = SOCK_STREAM;
     int err = getaddrinfo(host, NULL, &hints, &addresses);
     if (err != 0) {
-        fprintf(stderr, "Could not resolve Valkey host %s: %s\n", host, gai_strerror(err));
+        LOG_WARN(LC_POOL, "could not resolve Valkey host %s: %s", host, gai_strerror(err));
         return -1;
     }
 
@@ -359,7 +354,7 @@ int tcp_connect(const char *ip, int port) {
 int create_tcp_listener(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        perror("socket");
+        LOG_CRITICAL(LC_MAIN, "socket: %s", strerror(errno));
         return -1;
     }
     int yes = 1;
@@ -374,12 +369,12 @@ int create_tcp_listener(const char *ip, int port) {
     else
         a.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        perror("bind");
+        LOG_CRITICAL(LC_MAIN, "bind %s:%d: %s", ip[0] ? ip : "*", port, strerror(errno));
         close(fd);
         return -1;
     }
     if (listen(fd, 128) < 0) {
-        perror("listen");
+        LOG_CRITICAL(LC_MAIN, "listen %s:%d: %s", ip[0] ? ip : "*", port, strerror(errno));
         close(fd);
         return -1;
     }
@@ -389,7 +384,7 @@ int create_tcp_listener(const char *ip, int port) {
 int create_unix_listener(const char *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
-        perror("socket(unix)");
+        LOG_CRITICAL(LC_MAIN, "socket(unix): %s", strerror(errno));
         return -1;
     }
     set_nonblocking(fd);
@@ -399,12 +394,12 @@ int create_unix_listener(const char *path) {
     a.sun_family = AF_UNIX;
     snprintf(a.sun_path, sizeof(a.sun_path), "%.107s", path);
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        perror("bind(unix)");
+        LOG_CRITICAL(LC_MAIN, "bind %s: %s", path, strerror(errno));
         close(fd);
         return -1;
     }
     if (listen(fd, 128) < 0) {
-        perror("listen(unix)");
+        LOG_CRITICAL(LC_MAIN, "listen %s: %s", path, strerror(errno));
         close(fd);
         return -1;
     }
@@ -415,7 +410,7 @@ int create_unix_listener(const char *path) {
 #ifdef USE_TLS
 int init_tls(void) {
     if (!g_config.tls_cert[0] || !g_config.tls_key[0]) {
-        fprintf(stderr, "TLS: cert/key not set\n");
+        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key not set");
         return -1;
     }
     SSL_library_init();
@@ -435,10 +430,10 @@ int init_tls(void) {
         return -1;
     }
     if (!SSL_CTX_check_private_key(g_ssl_ctx)) {
-        fprintf(stderr, "TLS: cert/key mismatch\n");
+        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key mismatch");
         return -1;
     }
-    printf("TLS enabled  cert=%s\n", g_config.tls_cert);
+    LOG_INFO(LC_CONFIG, "TLS enabled, cert=%s", g_config.tls_cert);
     return 0;
 }
 #endif

@@ -67,6 +67,8 @@ int pool_new_fd(Worker *w, ConnPool *p) {
         return -1;
     }
     if (p->db != 0 && send_select(fd, p->db) < 0) {
+        LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d: SELECT %d failed, closing fd=%d", w->thread_id,
+                 POOL_NAME[p->type], node->ip, node->port, p->db, fd);
         close(fd);
         stat_add(&p->stats.connect_failures, 1);
         return -1;
@@ -98,7 +100,8 @@ static void pool_fill_to(Worker *w, ConnPool *p, int want) {
     while (p->count < want && p->count < p->max) {
         int fd = pool_new_fd(w, p);
         if (fd < 0) {
-            fprintf(stderr, "        [%d] %s:%d FAILED\n", p->count, node->ip, node->port);
+            LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: connection %d failed, pool has %d of %d wanted",
+                     w->thread_id, POOL_NAME[p->type], node->ip, node->port, p->db, p->count + 1, p->count, want);
             break;
         }
         PoolConn *c = &p->conns[p->count];
@@ -123,7 +126,8 @@ static void pool_fill_to(Worker *w, ConnPool *p, int want) {
         c->discard_on_release = 0;
         c->txn_client = NULL;
         if (fd < g_config.max_connection) w->backend_map[fd] = c;
-        printf("        [%d] fd=%-4d  %s:%d  db=%d\n", p->count, fd, node->ip, node->port, p->db);
+        LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d (%d/%d)", w->thread_id,
+                  POOL_NAME[p->type], fd, node->ip, node->port, p->db, p->count + 1, p->max);
         p->count++;
         /* Hand this brand-new connection straight to whoever's been parked
          * in wait_queue the longest instead of leaving it CONN_AVAILABLE --
@@ -140,8 +144,9 @@ static void pool_fill_to(Worker *w, ConnPool *p, int want) {
             c->waiting_client = next;
             c->epoch++;
             next->pending_conn = c;
-            printf("        [%d] fd=%-4d  %s:%d  db=%d  → reassigned to client-fd=%d  (queue=%d)\n", p->count - 1, fd,
-                   node->ip, node->port, p->db, next->fd, p->wait_len);
+            LOG_DEBUG(LC_POOL,
+                      "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d -> reassigned to client-fd=%d (queue=%d)",
+                      w->thread_id, POOL_NAME[p->type], fd, node->ip, node->port, p->db, next->fd, p->wait_len);
             pool_stats_handoff(p, next);
             resume_client_after_conn(w, next, c);
         }
@@ -178,13 +183,15 @@ void pool_init_sized(Worker *w, ConnPool *p, PoolType type, int node_idx, int db
     }
     atomic_store_explicit(&p->stats.live, 1, memory_order_release);
     int want = min;
+    const ClusterNode *node = pool_node(w, p);
     if (want == 0) {
-        printf("      %-14s pool:  0/%d (on-demand)\n", POOL_NAME[type], p->max);
+        LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: 0/%d (on-demand)", w->thread_id, POOL_NAME[type],
+                 node->ip, node->port, db, p->max);
         return;
     }
-    printf("      %-14s pool: (0/%d)\n", POOL_NAME[type], p->max);
     pool_fill_to(w, p, want);
-    printf("      %-14s pool: %d/%d connections ready\n", POOL_NAME[type], p->count, p->max);
+    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id, POOL_NAME[type],
+             node->ip, node->port, db, p->count, p->max);
 }
 
 /* Non-blocking acquire: returns NULL if pool is full (caller must enqueue). */
@@ -224,8 +231,8 @@ PoolConn *pool_acquire_nb(Worker *w, ConnPool *p) {
             c->discard_on_release = 0;
             c->txn_client = NULL;
             if (fd < g_config.max_connection) w->backend_map[fd] = c;
-            printf("  [%s pool] node [%s:%d] db=%d: new conn fd=%d (%d/%d)\n", POOL_NAME[p->type], node->ip, node->port,
-                   p->db, fd, p->count + 1, p->max);
+            LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d (%d/%d)", w->thread_id,
+                      POOL_NAME[p->type], fd, node->ip, node->port, p->db, p->count + 1, p->max);
             p->count++;
             stat_add(&p->stats.acquires, 1);
             pool_stats_publish(p);
@@ -239,11 +246,17 @@ void pool_enqueue_waiter(ConnPool *p, ClientConn *client) {
     if (p->wait_len == p->wait_cap) {
         int nc = p->wait_cap ? p->wait_cap * 2 : 8;
         ClientConn **tmp = realloc(p->wait_queue, (size_t)nc * sizeof(ClientConn *));
-        if (!tmp) return;
+        if (!tmp) {
+            LOG_ERROR(LC_POOL, "[pool:%s] out of memory growing the wait queue to %d, client-fd=%d not queued",
+                      POOL_NAME[p->type], nc, client->fd);
+            return;
+        }
         p->wait_queue = tmp;
         p->wait_cap = nc;
     }
     p->wait_queue[p->wait_len++] = client;
+    LOG_DEBUG(LC_POOL, "[pool:%s] pool full (%d/%d), client-fd=%d waits (queue=%d)", POOL_NAME[p->type], p->in_use,
+              p->max, client->fd, p->wait_len);
     client->waiting_pool = p;
     client->wait_since_us = mono_us();
     stat_add(&p->stats.waits, 1);
@@ -331,8 +344,8 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
     if (newfd < g_config.max_connection) w->backend_map[newfd] = c;
 
     const ClusterNode *node = pool_node(w, p);
-    printf("[worker %d] [pool:%s] reconnected fd=%-4d node=%s:%d (topology change, was fd=%d)\n", w->thread_id,
-           POOL_NAME[p->type], newfd, node->ip, node->port, old_fd);
+    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] reconnected fd=%d node=%s:%d (topology change, was fd=%d)", w->thread_id,
+             POOL_NAME[p->type], newfd, node->ip, node->port, old_fd);
     stat_add(&p->stats.reconnects, 1);
     stat_add(&p->stats.destroys, 1); /* old_fd, closed above */
     return 0;
@@ -355,8 +368,9 @@ void pool_release(Worker *w, PoolConn *c) {
         ClientConn *next = p->wait_queue[0];
         memmove(p->wait_queue, p->wait_queue + 1, (size_t)(p->wait_len - 1) * sizeof(ClientConn *));
         p->wait_len--;
-        printf("[worker %d] [pool:%s] release  fd=%-4d  node=%s:%d  db=%d  → reassigned to client-fd=%d  (queue=%d)\n",
-               w->thread_id, POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, next->fd, p->wait_len);
+        LOG_DEBUG(LC_POOL,
+                  "[worker %d] [pool:%s] release fd=%d node=%s:%d db=%d -> reassigned to client-fd=%d (queue=%d)",
+                  w->thread_id, POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, next->fd, p->wait_len);
         c->waiting_client = next;
         c->epoch++;
         next->pending_conn = c;
@@ -371,8 +385,8 @@ void pool_release(Worker *w, PoolConn *c) {
         conn_set_state(p, c, CONN_AVAILABLE);
         c->waiting_client = NULL;
         int avail = p->count - p->in_use;
-        printf("[worker %d] [pool:%s] release  fd=%-4d  node=%s:%d  db=%d  → available=%d  max=%d  waiting=%d\n",
-               w->thread_id, POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, avail, p->max, p->wait_len);
+        LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] release fd=%d node=%s:%d db=%d -> available=%d max=%d waiting=%d",
+                  w->thread_id, POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, avail, p->max, p->wait_len);
         pool_stats_publish(p);
     }
 }
@@ -394,8 +408,8 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
     if (p->type == POOL_ACL && c->waiting_client && c->waiting_client->acl_conns[p->node_idx] == c)
         c->waiting_client->acl_conns[p->node_idx] = NULL;
 
-    printf("[worker %d] [pool:%s] destroy  fd=%-4d  node=%s:%d  db=%d  (pool count: %d→%d)\n", w->thread_id,
-           POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, p->count, p->count - 1);
+    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] destroy fd=%d node=%s:%d db=%d (pool count: %d->%d)", w->thread_id,
+             POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, p->count, p->count - 1);
 
     fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
     if (c->fd >= 0) {
@@ -465,7 +479,7 @@ static DbGroup *db_group_create(Worker *w, int db) {
         DbGroup *tmp = realloc(w->db_groups, (size_t)nc * sizeof(DbGroup));
         if (!tmp) {
             pthread_mutex_unlock(&w->db_lock);
-            perror("realloc");
+            LOG_ERROR(LC_POOL, "[worker %d] db%d: out of memory growing the db group table", w->thread_id, db);
             return NULL;
         }
         w->db_groups = tmp;
@@ -477,10 +491,10 @@ static DbGroup *db_group_create(Worker *w, int db) {
      * ready to use instead of running off the end of this array. */
     NodePools *node_pools = calloc(MAX_NODES, sizeof(NodePools));
     if (!node_pools) {
-        perror("calloc");
+        LOG_ERROR(LC_POOL, "[worker %d] db%d: out of memory allocating its node pools", w->thread_id, db);
         return NULL;
     }
-    printf("  [worker %d] creating db%d group (%d node(s))\n", w->thread_id, db, w->topo.node_count);
+    LOG_INFO(LC_POOL, "[worker %d] creating db%d group (%d node(s))", w->thread_id, db, w->topo.node_count);
     int total = 0;
     for (int ni = 0; ni < MAX_NODES; ni++) {
         NodePools *np = &node_pools[ni];
@@ -490,14 +504,13 @@ static DbGroup *db_group_create(Worker *w, int db) {
             continue;
         }
         np->node_idx = ni;
-        printf("    node [%s:%d]\n", w->topo.nodes[ni].ip, w->topo.nodes[ni].port);
         for (int pt = 0; pt < POOL_TYPE_COUNT; pt++) {
             pool_init(w, &np->pools[pt], (PoolType)pt, ni, db);
             total += np->pools[pt].count;
         }
         np->gen = w->topo.node_gen[ni];
     }
-    printf("  [worker %d] db%d ready — %d connections established\n\n", w->thread_id, db, total);
+    LOG_INFO(LC_POOL, "[worker %d] db%d ready, %d connections established", w->thread_id, db, total);
     /* Capacity was reserved above, and only this worker appends. */
     pthread_mutex_lock(&w->db_lock);
     DbGroup *g = &w->db_groups[w->db_group_count];
@@ -617,15 +630,15 @@ void worker_sync_topology(Worker *w) {
         if (!w->replica_pool_gen[i]) {
             if (!alive) continue;
             const ClusterNode *n = &w->topo.replicas[i].node;
-            printf("  [worker %d] replica [r%d] %s:%d: opening its CONFIG connection\n", w->thread_id, i, n->ip,
-                   n->port);
+            LOG_INFO(LC_POOL, "[worker %d] replica [r%d] %s:%d: opening its CONFIG connection", w->thread_id, i, n->ip,
+                     n->port);
             p->replica = 1;
             pool_init_sized(w, p, POOL_NORMAL, i, 0, REPLICA_POOL_MAX, REPLICA_POOL_MIN);
             w->replica_pool_gen[i] = gen + 1;
         } else if (w->replica_pool_gen[i] - 1 != gen) {
             const ClusterNode *n = &w->topo.replicas[i].node;
-            printf("  [worker %d] replica [r%d] %s:%d %s, flushing its pool\n", w->thread_id, i, n->ip, n->port,
-                   alive ? "changed" : "gone");
+            LOG_INFO(LC_POOL, "[worker %d] replica [r%d] %s:%d %s, flushing its pool", w->thread_id, i, n->ip, n->port,
+                     alive ? "changed" : "gone");
             pool_flush_for_gen(w, p, alive, REPLICA_POOL_MIN);
             w->replica_pool_gen[i] = gen + 1;
         }
@@ -637,8 +650,8 @@ void worker_sync_topology(Worker *w) {
             NodePools *np = &grp->node_pools[idx];
             if (np->gen == -1) {
                 np->node_idx = idx;
-                printf("  [worker %d] db%d: new shard [%d] %s:%d discovered, warming pools\n", w->thread_id, grp->db,
-                       idx, w->topo.nodes[idx].ip, w->topo.nodes[idx].port);
+                LOG_INFO(LC_POOL, "[worker %d] db%d: new shard [%d] %s:%d discovered, warming pools", w->thread_id,
+                         grp->db, idx, w->topo.nodes[idx].ip, w->topo.nodes[idx].port);
                 for (int pt = 0; pt < POOL_TYPE_COUNT; pt++) pool_init(w, &np->pools[pt], (PoolType)pt, idx, grp->db);
                 np->gen = w->topo.node_gen[idx];
             } else if (np->gen != w->topo.node_gen[idx]) {
@@ -649,9 +662,9 @@ void worker_sync_topology(Worker *w) {
                  * nothing right now, reconnecting would just hammer a dead
                  * address) hinges entirely on node_has_slots[idx]. */
                 int still_owns_slots = w->topo.node_has_slots[idx];
-                printf("  [worker %d] db%d: shard [%d] identity changed (now %s:%d), flushing pools%s\n", w->thread_id,
-                       grp->db, idx, w->topo.nodes[idx].ip, w->topo.nodes[idx].port,
-                       still_owns_slots ? "" : " (no longer owns any slot, not reconnecting)");
+                LOG_INFO(LC_POOL, "[worker %d] db%d: shard [%d] identity changed (now %s:%d), flushing pools%s",
+                         w->thread_id, grp->db, idx, w->topo.nodes[idx].ip, w->topo.nodes[idx].port,
+                         still_owns_slots ? "" : " (no longer owns any slot, not reconnecting)");
                 for (int pt = 0; pt < POOL_TYPE_COUNT; pt++) {
                     ConnPool *p = &np->pools[pt];
                     if (pt == POOL_SHARED) {
@@ -735,8 +748,8 @@ void worker_apply_pool_config(Worker *w) {
                 if (!atomic_load_explicit(&p->stats.live, memory_order_relaxed)) continue;
                 int nmax = pool_max_load(pt), nmin = pool_min_load(pt);
                 if (p->conns && nmax > p->cap && pool_grow(w, p, nmax) < 0) {
-                    fprintf(stderr, "[worker %d] [pool:%s] can't grow to max=%d (out of memory); keeping %d\n",
-                            w->thread_id, POOL_NAME[pt], nmax, p->cap);
+                    LOG_ERROR(LC_POOL, "[worker %d] [pool:%s] can't grow to max=%d (out of memory); keeping %d",
+                              w->thread_id, POOL_NAME[pt], nmax, p->cap);
                     nmax = p->cap;
                 }
                 p->max = nmax;

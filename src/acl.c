@@ -593,6 +593,18 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
         conn->acl_is_login_probe = 0;
 
         if (!ok) {
+            {
+                /* The user name only, never the password. A failed login is
+                 * the client's business; a node refusing credentials that
+                 * already worked on another one is worth a warning. */
+                const ClusterNode *nd = pool_node(w, conn->pool);
+                if (is_login_probe)
+                    LOG_DEBUG(LC_PROXY, "[worker %d] client=%s: AUTH as user %.*s refused by %s:%d", w->thread_id,
+                              cl->addr, cl->acl_userlen, cl->acl_user, nd->ip, nd->port);
+                else
+                    LOG_WARN(LC_PROXY, "[worker %d] client=%s: user %.*s logged in, but %s:%d refused its credentials",
+                             w->thread_id, cl->addr, cl->acl_userlen, cl->acl_user, nd->ip, nd->port);
+            }
             /* Login probe: relay the real backend error (WRONGPASS/etc.)
              * verbatim so the client sees the authoritative reason. A lazy
              * per-node reconnect failure is NOT something the client asked
