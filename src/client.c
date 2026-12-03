@@ -101,7 +101,7 @@ static ssize_t client_read(ClientConn *client, char *buf, size_t len) {
 
 /* Push data[0..len) back in front of whatever is still queued, so the next
  * client_read() returns it first. Returns -1 on allocation failure. */
-static int client_unread(ClientConn *client, const char *data, int len) {
+int client_unread(ClientConn *client, const char *data, int len) {
     if (len <= 0) return 0;
     if (client->qbuf_off >= len) {
         client->qbuf_off -= len;
@@ -126,11 +126,11 @@ static int client_unread(ClientConn *client, const char *data, int len) {
  * command (or its reply) is still in flight, and reading the next one now
  * would clobber it. Fan-out is the exception that never leaves its input
  * state (nor unwatches EL_READABLE) while its sub-requests are out, so it
- * is told apart by fanout_ctx instead; likewise an unsubscribe waiting on
- * its fence (see handle_sub_conn_readable() in pubsub.c). */
+ * is told apart by fanout_ctx instead; likewise a subscribed client waiting
+ * on its fences (see pubsub.c). */
 static int client_wants_input(ClientConn *client) {
     if (client->fanout_ctx) return 0;
-    if (client->sub_fence_pending) return 0;
+    if (client->sub_fences_pending) return 0;
     /* Waiting for earlier multiplexed replies (see mux.c). */
     if (client->mux_barrier) return 0;
     if (mux_client_output_full(client)) {
@@ -219,12 +219,7 @@ void close_client(Worker *w, ClientConn *client) {
         fanout_ctx_free(ctx);
         client->fanout_ctx = NULL;
     }
-    if (client->sub_conn) {
-        PoolConn *sc = client->sub_conn;
-        sc->waiting_client = NULL;
-        client->sub_conn = NULL;
-        pool_destroy_conn(w, sc);
-    }
+    pubsub_release_all(w, client);
     client_list_forget(client);
     acl_teardown_all(w, client);
     mux_client_release(client);
@@ -454,7 +449,9 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
             return;
         }
         ClientConn *cl = conn->waiting_client;
-        if (cl)
+        if (cl && conn->pool->type == POOL_SUBSCRIPTION)
+            close_client(w, cl); /* the subscriptions on it are gone */
+        else if (cl)
             client_recover_after_backend_error(w, cl, conn, "backend connection error");
         else
             pool_destroy_conn(w, conn);
@@ -936,6 +933,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 handle_blocking_complete(w, client, cmd2);
             else if (pt2 == POOL_ACL)
                 handle_auth_cmd(w, client);
+            else if (!strcmp(cmd2, "PUBSUB"))
+                handle_pubsub_inspect_cmd(w, client);
             else
                 handle_multikey_complete(w, client, cmd2);
         }

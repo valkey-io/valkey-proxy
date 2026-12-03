@@ -340,7 +340,7 @@ static const char *MUX_SPECIAL_KEY_CMDS[] = {"MEMORY", "OBJECT", "XGROUP", "XINF
 int client_can_mux(const ClientConn *client, const char *cmd, int total_cmd_len) {
     if (!g_config.backend_multiplexing) return 0;
     if (client->acl_authenticated || client->in_transaction || client->in_subscribe || client->fanout_ctx ||
-        client->sub_fence_pending)
+        client->sub_fences_pending)
         return 0;
     if (!cmd_is_supported(cmd)) return 0;
     PoolType pt = cmd_get_pool_type(cmd);

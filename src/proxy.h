@@ -148,6 +148,9 @@ typedef struct {
     ConnPool *pool;
     ClientConn *waiting_client;
     FanoutSub *fanout_sub;
+    /* POOL_SUBSCRIPTION only: what the backend last confirmed for this
+     * connection -- channels + patterns, and shard channels (see pubsub.c). */
+    int sub_chan_count, sub_shard_count;
     /* Only meaningful when pool->type==POOL_ACL: set while this connection is
      * waiting on the reply to an internal AUTH handshake (either the top-level
      * AUTH command's own credential probe, or a transparent per-node
@@ -311,14 +314,15 @@ struct ClientConn {
     FanoutCtx *fanout_ctx;
     /* In-flight CLIENT LIST, waiting on other workers (see client_list.c). */
     struct ClientListReq *list_req;
-    PoolConn *sub_conn;
-    /* 1 = an unsubscribe's fence PING is in flight on sub_conn (see
-     * pubsub.c): client input is held until it comes back. */
-    int sub_fence_pending;
-    /* Error to send once that fence is back, "" = none: a subscribed
-     * CLIENT LIST, or a command a RESP2 subscriber may not run (see
-     * handle_pubsub_cmd()). */
-    char sub_fence_error[256];
+    /* Pub/sub (see pubsub.c): a subscription connection per primary the
+     * client subscribes through, indexed by node; sub_nconns of them set. */
+    PoolConn *sub_conns[MAX_NODES];
+    int sub_nconns;
+    /* The connection with commands sent and no fence behind them yet: the
+     * next command may only follow them on that same connection. */
+    PoolConn *sub_inflight;
+    /* Fence PINGs still out; client input is held until they're back. */
+    int sub_fences_pending;
     /* ── CLIENT ID / GETNAME / SETNAME (see handle_client_cmd in fanout.c) ── */
     long long id;
     char name[64];
@@ -868,10 +872,13 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd);
 
 /* ── pub/sub and blocking ───────────────────────────────────────────── */
 void handle_sub_conn_readable(Worker *w, PoolConn *conn);
+void pubsub_release_all(Worker *w, ClientConn *cl);
+void pubsub_conn_relocated(ClientConn *cl, const PoolConn *old, PoolConn *nw);
+int client_unread(ClientConn *client, const char *data, int len);
 void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd);
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen);
 void handle_subscribed_client_list(Worker *w, ClientConn *client);
-void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen);
+void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client);
 void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen);
 void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen);
 void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen);

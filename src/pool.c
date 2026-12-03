@@ -438,7 +438,7 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
              * lifetime of the dedicated connection, not just one in-flight
              * request -- see src/acl.c). */
             if (p->type == POOL_SUBSCRIPTION) {
-                moved->waiting_client->sub_conn = moved;
+                pubsub_conn_relocated(moved->waiting_client, &p->conns[p->count], moved);
             } else if (p->type == POOL_ACL) {
                 /* moved used to live at &p->conns[p->count]. A HELLO AUTH
                  * login probe is owned via hello_auth_conn, not acl_conns[]
@@ -713,7 +713,8 @@ static int pool_grow(Worker *w, ConnPool *p, int ncap) {
         ClientConn *cl = w->client_map[fd];
         if (!cl) continue;
         relocate_conn_ptr(&cl->pending_conn, lo, hi, nw);
-        relocate_conn_ptr(&cl->sub_conn, lo, hi, nw);
+        for (int ni = 0; ni < MAX_NODES; ni++) relocate_conn_ptr(&cl->sub_conns[ni], lo, hi, nw);
+        relocate_conn_ptr(&cl->sub_inflight, lo, hi, nw);
         relocate_conn_ptr(&cl->hello_auth_conn, lo, hi, nw);
         relocate_conn_ptr(&cl->txn_conn, lo, hi, nw);
         for (int ni = 0; ni < MAX_NODES; ni++) relocate_conn_ptr(&cl->acl_conns[ni], lo, hi, nw);
