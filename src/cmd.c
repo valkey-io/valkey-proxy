@@ -369,13 +369,14 @@ void str_toupper(char *s) {
  * even a SUBSCRIBE, which the transaction rejects. */
 PoolType route_command(ClientConn *client, const char *cmd) {
     if (client->in_transaction) return cmd_get_pool_type(cmd);
+    /* in_subscribe follows the backend's confirmations (see pubsub.c). A
+     * RESP3 subscriber may publish like any client; a RESP2 one is refused
+     * in handle_pubsub_cmd(), as on Valkey. */
     if (client->in_subscribe) {
-        if (!strcmp(cmd, "PUBLISH") || !strcmp(cmd, "SPUBLISH")) return cmd_get_pool_type(cmd);
+        if (client->resp == 3 && (!strcmp(cmd, "PUBLISH") || !strcmp(cmd, "SPUBLISH"))) return cmd_get_pool_type(cmd);
         return POOL_SUBSCRIPTION;
     }
-    PoolType pt = cmd_get_pool_type(cmd);
-    if (pt == POOL_SUBSCRIPTION) client->in_subscribe = 1;
-    return pt;
+    return cmd_get_pool_type(cmd);
 }
 
 static const char *MULTI_KEY_CMDS[] = {"BITOP",
