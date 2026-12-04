@@ -206,7 +206,6 @@ static const char *NON_TXN_CMDS[] = {"ACL",
                                      "SMISMEMBER",
                                      "SMOVE",
                                      "SPOP",
-                                     "SPUBLISH",
                                      "SRANDMEMBER",
                                      "SREM",
                                      "SSCAN",
@@ -282,8 +281,7 @@ static const char *NON_TXN_CMDS[] = {"ACL",
                                      "XTRIM",
                                      NULL};
 static const char *TXN_CMDS[] = {"DISCARD", "EXEC", "MULTI", "UNWATCH", "WATCH", NULL};
-static const char *PUBSUB_CMDS[] = {"PSUBSCRIBE",   "PUNSUBSCRIBE", "SSUBSCRIBE", "SUBSCRIBE",
-                                    "SUNSUBSCRIBE", "UNSUBSCRIBE",  NULL};
+static const char *PUBSUB_CMDS[] = {"PSUBSCRIBE", "PUNSUBSCRIBE", "SUBSCRIBE", "UNSUBSCRIBE", NULL};
 
 /* ── command routing ────────────────────────────────────────────────── */
 typedef struct {
@@ -306,9 +304,7 @@ static const CmdRoute CMD_ROUTE_TABLE[] = {
     {"MULTI", POOL_TRANSACTION},
     {"PSUBSCRIBE", POOL_SUBSCRIPTION},
     {"PUNSUBSCRIBE", POOL_SUBSCRIPTION},
-    {"SSUBSCRIBE", POOL_SUBSCRIPTION},
     {"SUBSCRIBE", POOL_SUBSCRIPTION},
-    {"SUNSUBSCRIBE", POOL_SUBSCRIPTION},
     {"UNSUBSCRIBE", POOL_SUBSCRIPTION},
     {"UNWATCH", POOL_TRANSACTION},
     {"WAIT", POOL_BLOCKING},
@@ -341,9 +337,10 @@ int cmd_is_supported(const char *cmd) {
  * has every subcommand listed. */
 static const struct {
     const char *cmd;
-    const char *subs[4];
+    const char *subs[5];
 } SUBCMD_ALLOW[] = {
     {"CONFIG", {"GET", "SET", NULL}},
+    {"PUBSUB", {"CHANNELS", "HELP", "NUMPAT", "NUMSUB", NULL}},
 };
 
 /* 1 if sub[0..sublen) of the (upper-case) supported command cmd is
@@ -373,7 +370,7 @@ PoolType route_command(ClientConn *client, const char *cmd) {
      * RESP3 subscriber may publish like any client; a RESP2 one is refused
      * in handle_pubsub_cmd(), as on Valkey. */
     if (client->in_subscribe) {
-        if (client->resp == 3 && (!strcmp(cmd, "PUBLISH") || !strcmp(cmd, "SPUBLISH"))) return cmd_get_pool_type(cmd);
+        if (client->resp == 3 && !strcmp(cmd, "PUBLISH")) return cmd_get_pool_type(cmd);
         return POOL_SUBSCRIPTION;
     }
     return cmd_get_pool_type(cmd);

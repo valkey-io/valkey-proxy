@@ -148,7 +148,7 @@
 
         <rect x="410" y="518" width="430" height="54" rx="10" class="box-fill box-line-accent"/>
         <text x="430" y="541" class="t-mono t-title">POOL_SUBSCRIPTION</text>
-        <text x="430" y="558" class="t-sans t-sub">(P|S)SUBSCRIBE · pinned per client</text>
+        <text x="430" y="558" class="t-sans t-sub">(P)SUBSCRIBE · pinned per client</text>
         <text x="822" y="550" class="t-mono t-sub t-end">0–10</text>
 
         <rect x="410" y="582" width="430" height="54" rx="10" class="box-fill box-line-accent"/>

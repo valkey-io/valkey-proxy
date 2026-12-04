@@ -1,13 +1,12 @@
 #include "proxy.h"
 
 /* ── Pub/Sub ────────────────────────────────────────────────────────────
- * A subscribed client owns one POOL_SUBSCRIPTION connection per primary it
- * subscribes through (sub_conns[], indexed by node): SSUBSCRIBE goes to the
- * primary that owns its channels' slot, as on a Valkey Cluster node, and
- * every global (P)(UN)SUBSCRIBE goes to one of them -- the "home" -- so
- * that one backend connection holds all of the client's channels and
- * patterns. Frames are relayed unchanged, except that a shard confirmation's
- * count is rewritten to the client's total over all its connections.
+ * A subscribed client owns POOL_SUBSCRIPTION connections in sub_conns[],
+ * indexed by node. Every (P)(UN)SUBSCRIBE goes to one of them -- the
+ * "home" -- so that one backend connection holds all of the client's
+ * channels and patterns; frames are relayed unchanged. (Sharded pub/sub --
+ * SSUBSCRIBE / SUNSUBSCRIBE / SPUBLISH -- is not supported, so today only
+ * the home connection is ever used.)
  *
  * Replies from different connections can overtake each other, so a command
  * only goes out without waiting when it goes to the same connection as the
@@ -23,88 +22,56 @@
 #define SUB_FENCE_TOKEN     "valkey-proxy-unsubscribe-fence"
 #define SUB_FENCE_TOKEN_LEN ((int)sizeof(SUB_FENCE_TOKEN) - 1)
 
-enum { SUB_FRAME_NONE = 0, SUB_FRAME_GLOBAL, SUB_FRAME_SHARD };
-
 /* Parse a (un)subscribe confirmation: *3\r\n$N\r\n(un)subscribe\r\n$M\r\n
  * channel\r\n:count\r\n, or with '>' and a '_' channel (none) from a RESP3
- * sub_conn. Returns SUB_FRAME_GLOBAL for the channel/pattern kinds,
- * SUB_FRAME_SHARD for (s|sun)subscribe, with the count in *count; or
- * SUB_FRAME_NONE if the message is not a confirmation. */
+ * sub_conn. Returns 1 for the channel/pattern kinds, with the count in
+ * *count; or 0 if the message is not a confirmation. */
 static int parse_sub_confirmation(const char *buf, int len, int *count) {
-    if (len < 10 || (buf[0] != '*' && buf[0] != '>')) return SUB_FRAME_NONE;
+    if (len < 10 || (buf[0] != '*' && buf[0] != '>')) return 0;
     const char *nl = memchr(buf + 1, '\n', len - 1);
-    if (!nl || atoi(buf + 1) != 3) return SUB_FRAME_NONE;
+    if (!nl || atoi(buf + 1) != 3) return 0;
     int off = (int)(nl - buf) + 1;
 
-    if (off >= len || buf[off] != '$') return SUB_FRAME_NONE;
+    if (off >= len || buf[off] != '$') return 0;
     const char *p2 = buf + off + 1;
     const char *nl2 = memchr(p2, '\n', len - off - 1);
-    if (!nl2) return SUB_FRAME_NONE;
+    if (!nl2) return 0;
     int namelen = atoi(p2);
-    if (namelen < 9 || namelen > 12) return SUB_FRAME_NONE;
+    if (namelen < 9 || namelen > 12) return 0;
     int ds = (int)(nl2 - buf) + 1;
-    if (ds + namelen + 2 > len) return SUB_FRAME_NONE;
+    if (ds + namelen + 2 > len) return 0;
     const char *name = buf + ds;
 
-    int kind = SUB_FRAME_NONE;
-    if ((namelen == 9 && strncasecmp(name, "subscribe", 9) == 0) ||
-        (namelen == 11 && strncasecmp(name, "unsubscribe", 11) == 0) ||
-        (namelen == 10 && strncasecmp(name, "psubscribe", 10) == 0) ||
-        (namelen == 12 && strncasecmp(name, "punsubscribe", 12) == 0))
-        kind = SUB_FRAME_GLOBAL;
-    else if ((namelen == 10 && strncasecmp(name, "ssubscribe", 10) == 0) ||
-             (namelen == 12 && strncasecmp(name, "sunsubscribe", 12) == 0))
-        kind = SUB_FRAME_SHARD;
-    if (kind == SUB_FRAME_NONE) return SUB_FRAME_NONE;
+    if (!((namelen == 9 && strncasecmp(name, "subscribe", 9) == 0) ||
+          (namelen == 11 && strncasecmp(name, "unsubscribe", 11) == 0) ||
+          (namelen == 10 && strncasecmp(name, "psubscribe", 10) == 0) ||
+          (namelen == 12 && strncasecmp(name, "punsubscribe", 12) == 0)))
+        return 0;
 
     off = ds + namelen + 2;
     if (off + 3 <= len && !memcmp(buf + off, "_\r\n", 3)) {
         off += 3;
     } else {
-        if (off >= len || buf[off] != '$') return SUB_FRAME_NONE;
+        if (off >= len || buf[off] != '$') return 0;
         const char *p3 = buf + off + 1;
         const char *nl3 = memchr(p3, '\n', len - off - 1);
-        if (!nl3) return SUB_FRAME_NONE;
+        if (!nl3) return 0;
         int chanlen = atoi(p3);
         int ds2 = (int)(nl3 - buf) + 1;
         off = ds2 + (chanlen >= 0 ? chanlen + 2 : 0);
     }
 
-    if (off >= len || buf[off] != ':') return SUB_FRAME_NONE;
+    if (off >= len || buf[off] != ':') return 0;
     *count = atoi(buf + off + 1);
-    return kind;
-}
-
-/* Rewrites the trailing ":count\r\n" of a confirmation frame (RESP2 or
- * RESP3 encoding: the count is always its last element) to count.
- * Returns 1 and a malloc'd *out, 0 if the frame has no such tail, -1 out of
- * memory. */
-static int sub_frame_set_count(const char *frame, int len, int count, char **out, int *out_len) {
-    int i = len - 3; /* last digit, before the final \r\n */
-    while (i > 0 && frame[i] >= '0' && frame[i] <= '9') i--;
-    if (i <= 0 || frame[i] != ':') return 0;
-    char num[24];
-    int nl = snprintf(num, sizeof(num), ":%d\r\n", count);
-    char *buf = malloc((size_t)(i + nl));
-    if (!buf) return -1;
-    memcpy(buf, frame, (size_t)i);
-    memcpy(buf + i, num, (size_t)nl);
-    *out = buf;
-    *out_len = i + nl;
     return 1;
 }
 
 /* The client's subscriptions as the backend confirmed them: channels +
- * patterns (all on one connection) and shard channels (summed). */
-static int client_sub_total(const ClientConn *cl, int *shard_total) {
-    int total = 0, shard = 0;
-    for (int i = 0; i < MAX_NODES; i++) {
-        const PoolConn *c = cl->sub_conns[i];
-        if (!c) continue;
-        total += c->sub_chan_count + c->sub_shard_count;
-        shard += c->sub_shard_count;
-    }
-    if (shard_total) *shard_total = shard;
+ * patterns (all on one connection). */
+static int client_sub_total(const ClientConn *cl) {
+    int total = 0;
+    for (int i = 0; i < MAX_NODES; i++)
+        if (cl->sub_conns[i]) total += cl->sub_conns[i]->sub_chan_count;
     return total;
 }
 
@@ -269,8 +236,7 @@ void handle_subscribed_client_list(Worker *w, ClientConn *client) {
 
 /* What a RESP2 subscriber may still run, as on Valkey (QUIT and RESET
  * aren't supported by the proxy at all). */
-static const char *SUB_RESP2_ALLOWED_CMDS[] = {"SUBSCRIBE",    "PSUBSCRIBE",   "SSUBSCRIBE", "UNSUBSCRIBE",
-                                               "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PING",       NULL};
+static const char *SUB_RESP2_ALLOWED_CMDS[] = {"SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "PING", NULL};
 /* Commands Valkey names "<cmd>|<subcommand>" in that refusal. */
 static const char *SUB_CONTAINER_CMDS[] = {"ACL",      "CLIENT",  "CLUSTER", "COMMAND", "COMMANDLOG", "CONFIG",
                                            "FUNCTION", "HOTKEYS", "LATENCY", "MEMORY",  "MODULE",     "OBJECT",
@@ -326,7 +292,7 @@ static int sub_ping_reply_to_resp2(const char *reply, int len, char **out, int *
 static void sub_fences_done(Worker *w, ClientConn *cl) {
     for (int i = 0; i < MAX_NODES && cl->sub_nconns > 0; i++) {
         PoolConn *c = cl->sub_conns[i];
-        if (c && c->sub_chan_count == 0 && c->sub_shard_count == 0) sub_conn_drop(w, cl, i);
+        if (c && c->sub_chan_count == 0) sub_conn_drop(w, cl, i);
     }
     cl->in_subscribe = cl->sub_nconns > 0;
 }
@@ -395,7 +361,7 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
         /* Once this sub_conn has been (lazily) upgraded to RESP3 -- which
          * can happen independently of what this particular client asked
          * for, see resp3_conn_needs_upgrade() in hello.c -- everything the
-         * backend sends on it (message/pmessage/smessage pushes, and the
+         * backend sends on it (message/pmessage pushes, and the
          * subscribe/unsubscribe/etc confirmations too) arrives as RESP3 push
          * type ('>') instead of a plain array, and needs downgrading before
          * relaying to a RESP2 subscriber. Keyed off the type marker alone, so
@@ -418,32 +384,12 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             if (converted) out = converted;
         }
 
-        /* A confirmation: record this connection's count. A shard count is
-         * this connection's alone; the client is told its total. */
+        /* A confirmation: record this connection's count. */
         int count;
-        int kind = parse_sub_confirmation(frame, rlen, &count);
-        if (kind == SUB_FRAME_GLOBAL) {
+        if (parse_sub_confirmation(frame, rlen, &count)) {
             conn->sub_chan_count = count;
-        } else if (kind == SUB_FRAME_SHARD) {
-            conn->sub_shard_count = count;
-            int shard_total;
-            client_sub_total(cl, &shard_total);
-            if (shard_total != count) {
-                char *rewritten = NULL;
-                int rc = sub_frame_set_count(out, out_len, shard_total, &rewritten, &out_len);
-                if (rc < 0) {
-                    free(converted);
-                    close_client(w, cl);
-                    return;
-                }
-                if (rc > 0) {
-                    free(converted);
-                    converted = rewritten;
-                    out = rewritten;
-                }
-            }
+            cl->in_subscribe = client_sub_total(cl) > 0;
         }
-        if (kind != SUB_FRAME_NONE) cl->in_subscribe = client_sub_total(cl, NULL) > 0;
 
         if (cl->wbuf_cap < cl->wbuf_len + out_len) {
             int nc = cl->wbuf_len + out_len + 4096;
@@ -555,7 +501,7 @@ static PoolConn *sub_conn_get(Worker *w, ClientConn *client, int ni) {
     PoolConn *conn = pool_acquire_nb(w, &grp->node_pools[ni].pools[POOL_SUBSCRIPTION]);
     if (!conn) return NULL;
     conn->waiting_client = client;
-    conn->sub_chan_count = conn->sub_shard_count = 0;
+    conn->sub_chan_count = 0;
     conn->rbuf_len = 0;
     if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
     client->sub_conns[ni] = conn;
@@ -579,53 +525,6 @@ static int sub_home_node(Worker *w, const ClientConn *cl) {
     return any >= 0 ? any : topo_first_master(w);
 }
 
-/* The (un)subscribe confirmation frame [type, channel (NULL = none), count]
- * in the client's protocol, appended to buf at off. Returns the new offset,
- * or -1 if it doesn't fit. */
-static int sub_put_frame(char *buf, int off, int cap, int resp, const char *type, const char *chan, int chanlen,
-                         int count) {
-    int n;
-    if (chan)
-        n = snprintf(buf + off, (size_t)(cap - off), "%c3\r\n$%d\r\n%s\r\n$%d\r\n%.*s\r\n:%d\r\n",
-                     resp == 3 ? '>' : '*', (int)strlen(type), type, chanlen, chanlen, chan, count);
-    else
-        n = snprintf(buf + off, (size_t)(cap - off), "%c3\r\n$%d\r\n%s\r\n%s:%d\r\n", resp == 3 ? '>' : '*',
-                     (int)strlen(type), type, resp == 3 ? "_\r\n" : "$-1\r\n", count);
-    return n < 0 || n >= cap - off ? -1 : off + n;
-}
-
-/* SUNSUBSCRIBE of shard channels on a primary the client holds no
- * subscription connection to (or a bare one with no shard channel at all):
- * none of them is subscribed, so Valkey would answer each with the client's
- * current shard count. Answered here, without a backend round trip. */
-static void sub_unsubscribe_absent(Worker *w, ClientConn *cl, int cmdlen, int nchan, const char **chans,
-                                   const int *chanlens) {
-    if (sub_hold_for_inflight(w, cl, cmdlen, NULL)) return;
-    int shard_total;
-    client_sub_total(cl, &shard_total);
-    int cap = 64 + cmdlen + nchan * 64, off = 0;
-    char *buf = malloc((size_t)cap);
-    if (!buf) {
-        close_client(w, cl);
-        return;
-    }
-    if (nchan == 0) {
-        off = sub_put_frame(buf, off, cap, cl->resp, "sunsubscribe", NULL, 0, shard_total);
-    } else {
-        for (int i = 0; i < nchan && off >= 0; i++)
-            off = sub_put_frame(buf, off, cap, cl->resp, "sunsubscribe", chans[i], chanlens[i], shard_total);
-    }
-    if (off < 0 || sub_client_append(w, cl, buf, off) < 0) {
-        free(buf);
-        close_client(w, cl);
-        return;
-    }
-    free(buf);
-    sub_cmd_done(w, cl);
-}
-
-#define SUB_MAX_CHANNELS 1024
-
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen) {
     (void)key;
     (void)keylen;
@@ -641,90 +540,26 @@ void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cm
         return;
     }
 
-    int is_ssub = !strcmp(cmd, "SSUBSCRIBE"), is_sunsub = !strcmp(cmd, "SUNSUBSCRIBE");
-    int is_unsub = is_sunsub || !strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE");
+    int is_unsub = !strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE");
+    int ni = sub_home_node(w, client);
 
-    /* Where it goes: targets[0..ntargets) are node indexes. */
-    int targets[MAX_NODES], ntargets = 0;
-    if (is_ssub || is_sunsub) {
-        const char *chans[SUB_MAX_CHANNELS];
-        int chanlens[SUB_MAX_CHANNELS];
-        int nchan = 0, slot = -1;
-        const char *ch;
-        int chl;
-        while (resp_get_nth_arg(client->hbuf, cmdlen, nchan + 1, &ch, &chl)) {
-            int s = key_slot(ch, chl);
-            if (slot >= 0 && s != slot) {
-                static const char CROSSSLOT[] = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
-                sub_reply_local(w, client, cmdlen, CROSSSLOT, (int)sizeof(CROSSSLOT) - 1);
-                return;
-            }
-            slot = s;
-            if (nchan < SUB_MAX_CHANNELS) {
-                chans[nchan] = ch;
-                chanlens[nchan] = chl;
-            }
-            nchan++;
-        }
-        if (nchan > SUB_MAX_CHANNELS) {
-            sub_reply_error(w, client, cmdlen, "too many channels");
-            return;
-        }
-        if (slot >= 0) {
-            int ni = w->topo.slot_map[slot];
-            if (ni < 0 || ni >= w->topo.node_count) {
-                sub_reply_error(w, client, cmdlen, "slot not mapped");
-                return;
-            }
-            if (is_sunsub && !client->sub_conns[ni]) {
-                sub_unsubscribe_absent(w, client, cmdlen, nchan, chans, chanlens);
-                return;
-            }
-            targets[ntargets++] = ni;
-        } else if (is_sunsub) {
-            /* Bare: every connection holding shard channels. With replies
-             * still owed the counts may be about to change, so decide once
-             * they're in. */
-            if (sub_hold_for_inflight(w, client, cmdlen, NULL)) return;
-            for (int i = 0; i < MAX_NODES; i++)
-                if (client->sub_conns[i] && client->sub_conns[i]->sub_shard_count > 0) targets[ntargets++] = i;
-            if (ntargets == 0) {
-                sub_unsubscribe_absent(w, client, cmdlen, 0, NULL, NULL);
-                return;
-            }
-        } else {
-            targets[ntargets++] = sub_home_node(w, client); /* no channel: the backend's arity error */
-        }
-    } else {
-        targets[ntargets++] = sub_home_node(w, client);
-    }
+    if (sub_hold_for_inflight(w, client, cmdlen, client->sub_conns[ni])) return;
 
-    const PoolConn *only = ntargets == 1 ? client->sub_conns[targets[0]] : NULL;
-    if (sub_hold_for_inflight(w, client, cmdlen, only)) return;
-
-    PoolConn *conns[MAX_NODES];
-    for (int i = 0; i < ntargets; i++) {
-        conns[i] = sub_conn_get(w, client, targets[i]);
-        if (!conns[i]) {
-            /* Only a single-target command can need a new connection. */
-            sub_reply_error(w, client, cmdlen, "subscription pool full");
-            return;
-        }
+    PoolConn *conn = sub_conn_get(w, client, ni);
+    if (!conn) {
+        sub_reply_error(w, client, cmdlen, "subscription pool full");
+        return;
     }
 
     /* Fenced: anything that may change whether the client is subscribed,
-     * so the next command is routed by the outcome, and anything sent to
-     * more than one connection. Otherwise later commands to the same
-     * connection may follow it right away. */
-    int fence = is_unsub || !client->in_subscribe || ntargets > 1;
-    for (int i = 0; i < ntargets; i++) {
-        if (sub_conn_send(w, conns[i], client->hbuf, cmdlen) < 0 ||
-            (fence && sub_conn_send_fence(w, client, conns[i]) < 0)) {
-            close_client(w, client);
-            return;
-        }
+     * so the next command is routed by the outcome. Otherwise later
+     * commands to the same connection may follow it right away. */
+    int fence = is_unsub || !client->in_subscribe;
+    if (sub_conn_send(w, conn, client->hbuf, cmdlen) < 0 || (fence && sub_conn_send_fence(w, client, conn) < 0)) {
+        close_client(w, client);
+        return;
     }
-    if (!fence) client->sub_inflight = conns[0];
+    if (!fence) client->sub_inflight = conn;
 
     client->hbuf_len = 0;
     client->state = CS_READING_HDR;

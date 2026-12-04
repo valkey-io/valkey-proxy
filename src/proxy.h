@@ -149,8 +149,8 @@ typedef struct {
     ClientConn *waiting_client;
     FanoutSub *fanout_sub;
     /* POOL_SUBSCRIPTION only: what the backend last confirmed for this
-     * connection -- channels + patterns, and shard channels (see pubsub.c). */
-    int sub_chan_count, sub_shard_count;
+     * connection -- channels + patterns (see pubsub.c). */
+    int sub_chan_count;
     /* Only meaningful when pool->type==POOL_ACL: set while this connection is
      * waiting on the reply to an internal AUTH handshake (either the top-level
      * AUTH command's own credential probe, or a transparent per-node
@@ -349,7 +349,7 @@ struct ClientConn {
     time_t connect_time;
     time_t last_interaction;
     char last_cmd[40]; /* lowercase "cmd" or "cmd|subcommand" */
-    int sub_count, psub_count, ssub_count;
+    int sub_count, psub_count;
     int multi_count; /* # cmds queued since MULTI; -1 when not in a transaction */
     int watch_count;
     /* ── transactions: MULTI / EXEC / DISCARD / WATCH / UNWATCH (see src/txn.c) ── */
@@ -894,7 +894,7 @@ void handle_cluster_cmd(Worker *w, ClientConn *client, int cmdlen);
  * LIST's FLAGS filter matches against it. */
 static inline const char *client_info_flags(const ClientConn *c) {
     if (c->in_transaction) return "x";
-    return c->sub_count + c->psub_count + c->ssub_count > 0 ? "P" : "N";
+    return c->sub_count + c->psub_count > 0 ? "P" : "N";
 }
 int format_client_info_line(Worker *w, ClientConn *client, char *out, int cap);
 int client_name_check(Worker *w, ClientConn *client, const char *name, int namelen);

@@ -1070,15 +1070,11 @@ static void client_process_input(Worker *w, ClientConn *client) {
         return;
     }
 
-    if (!strcmp(cmd, "SUBSCRIBE") || !strcmp(cmd, "PSUBSCRIBE") || !strcmp(cmd, "SSUBSCRIBE")) {
-        int *n = !strcmp(cmd, "SUBSCRIBE")    ? &client->sub_count
-                 : !strcmp(cmd, "PSUBSCRIBE") ? &client->psub_count
-                                              : &client->ssub_count;
+    if (!strcmp(cmd, "SUBSCRIBE") || !strcmp(cmd, "PSUBSCRIBE")) {
+        int *n = !strcmp(cmd, "SUBSCRIBE") ? &client->sub_count : &client->psub_count;
         *n += argc - 1;
-    } else if (!strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE") || !strcmp(cmd, "SUNSUBSCRIBE")) {
-        int *n = !strcmp(cmd, "UNSUBSCRIBE")    ? &client->sub_count
-                 : !strcmp(cmd, "PUNSUBSCRIBE") ? &client->psub_count
-                                                : &client->ssub_count;
+    } else if (!strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE")) {
+        int *n = !strcmp(cmd, "UNSUBSCRIBE") ? &client->sub_count : &client->psub_count;
         *n = (argc > 1 && *n > argc - 1) ? *n - (argc - 1) : 0;
     }
 
