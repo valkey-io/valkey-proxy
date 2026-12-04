@@ -1011,6 +1011,88 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     }
     proxy_cmd(fd, r, sizeof(r), 3, "CLUSTER", "KEYSLOT", "{}foo");
     CHECK(strcmp(r, ":9500") == 0, "CLUSTER KEYSLOT {}foo: empty hashtag hashes the whole key", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 3, "CLUSTER", "KEYSLOT", "foo{}{bar}");
+    CHECK(strcmp(r, ":8363") == 0, "CLUSTER KEYSLOT: an empty first tag hashes the whole key", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 3, "CLUSTER", "KEYSLOT", "foo{{bar}}zap");
+    CHECK(strcmp(r, ":4015") == 0, "CLUSTER KEYSLOT: nested braces match Valkey", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 3, "CLUSTER", "KEYSLOT", "foo{bar}{zap}");
+    CHECK(strcmp(r, ":5061") == 0, "CLUSTER KEYSLOT: only the first tag is hashed", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 3, "CLUSTER", "KEYSLOT", "foo{bar");
+    CHECK(strcmp(r, ":15278") == 0, "CLUSTER KEYSLOT: an unclosed tag hashes the whole key", pass, fail);
+    {
+        char keys[6][1024];
+        int keylens[] = {511, 512, 1024, 1024, 520, 1024};
+        memset(keys, 'x', sizeof(keys));
+        memcpy(keys[3] + 600, "{user1000}", 10);
+        memcpy(keys[4] + 508, "{user1000}", 10);
+        keys[5][100] = '\0';
+        memcpy(keys[5] + 600, "{user1000}", 10);
+        for (int i = 0; i < 6; i++) {
+            const char *mset[] = {"MSET", keys[i], "slot-value"};
+            int msetlens[] = {4, keylens[i], 10};
+            const char *get[] = {"GET", keys[i]};
+            int getlens[] = {3, keylens[i]};
+            const char *set[] = {"SET", keys[i], "updated"};
+            int setlens[] = {3, keylens[i], 7};
+            const char *mget[] = {"MGET", keys[i], keys[i]};
+            int mgetlens[] = {4, keylens[i], keylens[i]};
+            resp_send_raw(fd, 3, mset, msetlens);
+            resp_send_raw(fd, 2, get, getlens);
+            resp_send_raw(fd, 3, set, setlens);
+            resp_send_raw(fd, 3, mget, mgetlens);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(strcmp(r, "+OK") == 0, "slot routing: MSET accepts the complete key", pass, fail);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(strcmp(r, "slot-value") == 0, "slot routing: GET agrees with MSET in a pipeline", pass, fail);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(strcmp(r, "+OK") == 0, "slot routing: SET accepts the complete key", pass, fail);
+            read_raw_reply(fd, r, sizeof(r));
+            CHECK(strcmp(r, "*2\r\n$7\r\nupdated\r\n$7\r\nupdated\r\n") == 0,
+                  "slot routing: MGET agrees with SET in a pipeline", pass, fail);
+
+            const char *memory[] = {"MEMORY", "uSaGe", keys[i]};
+            int memorylens[] = {6, 5, keylens[i]};
+            resp_send_raw(fd, 3, memory, memorylens);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(r[0] == ':' && atoll(r + 1) > 0, "slot routing: MEMORY USAGE hashes the complete key", pass, fail);
+            const char *object[] = {"OBJECT", "ENCODING", keys[i]};
+            int objectlens[] = {6, 8, keylens[i]};
+            resp_send_raw(fd, 3, object, objectlens);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(strcmp(r, "embstr") == 0 || strcmp(r, "raw") == 0,
+                  "slot routing: OBJECT ENCODING hashes the complete key", pass, fail);
+
+            const char *del[] = {"DEL", keys[i]};
+            int dellens[] = {3, keylens[i]};
+            resp_send_raw(fd, 2, del, dellens);
+            resp_next_str(fd, r, sizeof(r));
+            const char *xadd[] = {"XADD", keys[i], "*", "field", "value"};
+            int xaddlens[] = {4, keylens[i], 1, 5, 5};
+            resp_send_raw(fd, 5, xadd, xaddlens);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(r[0] != '-' && strchr(r, '-') != NULL, "slot routing: XADD hashes the complete key", pass, fail);
+            const char *xgroup[] = {"XGROUP", "CREATE", keys[i], "tc-slot-group", "0"};
+            int xgrouplens[] = {6, 6, keylens[i], 13, 1};
+            resp_send_raw(fd, 5, xgroup, xgrouplens);
+            resp_next_str(fd, r, sizeof(r));
+            CHECK(strcmp(r, "+OK") == 0, "slot routing: XGROUP hashes the complete key", pass, fail);
+            const char *xinfo[] = {"XINFO", "GROUPS", keys[i]};
+            int xinfolens[] = {5, 6, keylens[i]};
+            resp_send_raw(fd, 3, xinfo, xinfolens);
+            read_raw_reply(fd, r, sizeof(r));
+            CHECK(strncmp(r, "*1\r\n", 4) == 0 && strstr(r, "tc-slot-group") != NULL,
+                  "slot routing: XINFO hashes the complete key", pass, fail);
+            resp_send_raw(fd, 2, del, dellens);
+            resp_next_str(fd, r, sizeof(r));
+        }
+        const char *help_commands[] = {"OBJECT", "XGROUP", "XINFO"};
+        char help[8192];
+        for (int i = 0; i < 3; i++) {
+            resp_send(fd, 2, help_commands[i], "hElP");
+            CHECK(read_raw_reply(fd, help, sizeof(help)) > 0 && help[0] == '*',
+                  "slot routing: HELP remains case-insensitive", pass, fail);
+        }
+    }
     proxy_cmd(fd, r, sizeof(r), 3, "cluster", "keyslot", "foo");
     CHECK(strcmp(r, ":12182") == 0, "CLUSTER KEYSLOT: case-insensitive", pass, fail);
     proxy_cmd(fd, r, sizeof(r), 2, "CLUSTER", "KEYSLOT");

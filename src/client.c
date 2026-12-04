@@ -925,9 +925,10 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 }
                 client->pbuf_len = rlen;
             }
-            char cmd2[64] = "", key2[512] = "";
+            char cmd2[64] = "";
+            const char *key2 = "";
             int cl2 = 0, kl2 = 0, ac2 = 0, tc2 = 0;
-            resp_parse_header(client->pbuf, client->pbuf_len, cmd2, &cl2, key2, &kl2, &ac2, &tc2);
+            resp_parse_header(client->pbuf, client->pbuf_len, cmd2, &cl2, &key2, &kl2, &ac2, &tc2);
             str_toupper(cmd2);
             PoolType pt2 = cmd_get_pool_type(cmd2);
             if (client->in_transaction || pt2 == POOL_TRANSACTION)
@@ -946,7 +947,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
     /* Drain everything already buffered for this client fd in one go
      * (edge-triggered epoll won't re-notify for a burst that already
      * arrived just because our per-call cap didn't fully consume it). */
-    char cmd[64] = "", key[512] = "";
+    char cmd[64] = "";
+    const char *key = "";
     int cmdlen = 0, keylen = 0, argc = 0, total_cmd_len = 0;
     int consumed;
     for (;;) {
@@ -974,7 +976,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
             if (r < 0) return;
             if (r == 0) continue; /* need the rest of the line, or nothing to run */
         }
-        consumed = resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, key, &keylen, &argc, &total_cmd_len);
+        consumed = resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, &key, &keylen, &argc, &total_cmd_len);
         if (consumed != 0) break;
         /* consumed==0: header incomplete, keep draining the socket */
     }
@@ -1120,18 +1122,13 @@ static void client_process_input(Worker *w, ClientConn *client) {
     }
 
     if (cls == CMD_CLASS_SINGLE_KEY) {
-        if (client->acl_authenticated) {
-            if (keylen == 0) {
-                client_send_error(w, client, "missing key");
-                client->hbuf_len = 0;
-                return;
-            }
-            acl_route_business_cmd(w, client, w->topo.slot_map[key_slot(key, keylen)]);
-            return;
-        }
         if (!strcmp(cmd, "OBJECT")) {
-            if (!strcmp(key, "HELP")) {
+            if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
                 int ni = topo_first_master(w);
+                if (client->acl_authenticated) {
+                    acl_route_business_cmd(w, client, ni);
+                    return;
+                }
                 DbGroup *grp = db_group_get(w, client->db);
                 if (!grp) {
                     client_send_error(w, client, "db group error");
@@ -1162,14 +1159,17 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 }
                 return;
             }
-            keylen = obj_keylen < 511 ? obj_keylen : 511;
-            memcpy(key, obj_key, keylen);
-            key[keylen] = '\0';
+            key = obj_key;
+            keylen = obj_keylen;
         }
 
         if (!strcmp(cmd, "XGROUP") || !strcmp(cmd, "XINFO")) {
-            if (!strcmp(key, "HELP")) {
+            if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
                 int ni = topo_first_master(w);
+                if (client->acl_authenticated) {
+                    acl_route_business_cmd(w, client, ni);
+                    return;
+                }
                 DbGroup *grp = db_group_get(w, client->db);
                 if (!grp) {
                     client_send_error(w, client, "db group error");
@@ -1200,13 +1200,12 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 }
                 return;
             }
-            keylen = xg_keylen < 511 ? xg_keylen : 511;
-            memcpy(key, xg_key, keylen);
-            key[keylen] = '\0';
+            key = xg_key;
+            keylen = xg_keylen;
         }
 
         if (!strcmp(cmd, "MEMORY")) {
-            if (!strcmp(key, "USAGE")) {
+            if (keylen == 5 && !strncasecmp(key, "USAGE", 5)) {
                 const char *mem_key;
                 int mem_keylen;
                 if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &mem_key, &mem_keylen)) {
@@ -1217,9 +1216,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
                     }
                     return;
                 }
-                keylen = mem_keylen < 511 ? mem_keylen : 511;
-                memcpy(key, mem_key, keylen);
-                key[keylen] = '\0';
+                key = mem_key;
+                keylen = mem_keylen;
             } else {
                 client_send_error(w, client, "unknown MEMORY subcommand");
                 client->hbuf_len = 0;
@@ -1233,6 +1231,10 @@ static void client_process_input(Worker *w, ClientConn *client) {
         }
         int slot = key_slot(key, keylen);
         int node_idx = w->topo.slot_map[slot];
+        if (client->acl_authenticated) {
+            acl_route_business_cmd(w, client, node_idx);
+            return;
+        }
         if (node_idx < 0 || node_idx >= w->topo.node_count) {
             /* Transient during a live topology change (slot briefly
              * unmapped between an old master dropping out and its

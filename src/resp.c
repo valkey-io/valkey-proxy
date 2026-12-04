@@ -8,11 +8,13 @@
  * Reads: *argc\r\n + arg[0] (cmd) fully + arg[1] (key) fully +
  *        only the $len\r\n headers (not data) for arg[2..argc-1].
  * Returns bytes consumed on success (>0), 0 if more data needed, -1 on error.
- * Sets cmd, key, argc_out, total_cmd_len_out (complete command byte count).
+ * key_out borrows a non-null-terminated slice of buf.
+ * Sets cmd, key_out, argc_out, total_cmd_len_out (complete command byte count).
  */
-int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, char *key, int *keylen_out, int *argc_out,
-                      int *total_cmd_len_out) {
+int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, const char **key_out, int *keylen_out,
+                      int *argc_out, int *total_cmd_len_out) {
     *cmdlen_out = 0;
+    *key_out = "";
     *keylen_out = 0;
     *argc_out = 0;
     *total_cmd_len_out = 0;
@@ -44,9 +46,8 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, char
             off = hdr_end + arglen + 2;
         } else if (i == 1) {
             if (hdr_end + arglen + 2 > len) return 0;
-            *keylen_out = arglen < 511 ? arglen : 511;
-            memcpy(key, buf + hdr_end, *keylen_out);
-            key[*keylen_out] = '\0';
+            *key_out = buf + hdr_end;
+            *keylen_out = arglen;
             off = hdr_end + arglen + 2;
         } else {
             off = hdr_end + arglen + 2;
