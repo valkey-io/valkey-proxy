@@ -182,7 +182,7 @@ syntax:
 static int filter_match(const ClientListFilter *f, ClientConn *c, time_t now) {
     if (c->id == f->skip_id) return 0;
     if (f->type != CL_TYPE_ANY) {
-        int pubsub = c->sub_count + c->psub_count + c->ssub_count > 0;
+        int pubsub = c->sub_count + c->psub_count > 0;
         if (f->type == CL_TYPE_NONE || pubsub != (f->type == CL_TYPE_PUBSUB)) return 0;
     }
     if (f->nids) {

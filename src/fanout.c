@@ -1780,10 +1780,8 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
         resp = fanout_agg_pubsub_channels(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "NUMPAT")) {
         resp = fanout_agg_sum(ctx, &resp_len);
-    } else if (!strcmp(ctx->cmd, "NUMSUB") || !strcmp(ctx->cmd, "SHARDNUMSUB")) {
+    } else if (!strcmp(ctx->cmd, "NUMSUB")) {
         resp = fanout_agg_pubsub_numsub(ctx, &resp_len);
-    } else if (!strcmp(ctx->cmd, "SHARDCHANNELS")) {
-        resp = fanout_agg_array(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CMDINFO_ALL")) {
         resp = fanout_agg_command_info_all(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CMDINFO_NAMED")) {
@@ -2369,7 +2367,7 @@ static char *fanout_agg_pubsub_channels(FanoutCtx *ctx, int *out_len) {
     return out;
 }
 
-/* Aggregate PUBSUB NUMSUB / SHARDNUMSUB responses across all nodes. Every
+/* Aggregate PUBSUB NUMSUB responses across all nodes. Every
  * node answers [channel, count, ...] in the order the channels were given,
  * so the replies are walked side by side and the counts at each position
  * summed -- no limit on the number of channels, and a channel given twice is
@@ -2679,7 +2677,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
     }
 
     /* PUBSUB CHANNELS [pattern] — fan-out to all masters, dedup merge */
-    if (!strcmp(subcmd, "CHANNELS") || !strcmp(subcmd, "SHARDCHANNELS")) {
+    if (!strcmp(subcmd, "CHANNELS")) {
         const char *pattern = NULL;
         int patlen = 0;
         resp_get_nth_arg(buf, len, 2, &pattern, &patlen);
@@ -2747,9 +2745,9 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         return;
     }
 
-    /* PUBSUB NUMSUB / SHARDNUMSUB [channel...]: the command goes to every
+    /* PUBSUB NUMSUB [channel...]: the command goes to every
      * master as it is, and the counts are summed per channel. */
-    if (!strcmp(subcmd, "NUMSUB") || !strcmp(subcmd, "SHARDNUMSUB")) {
+    if (!strcmp(subcmd, "NUMSUB")) {
         const char *ch;
         int chl;
         if (!resp_get_nth_arg(buf, len, 2, &ch, &chl)) {
@@ -2764,7 +2762,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
             return;
         }
         ctx->client = client;
-        snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", !strcmp(subcmd, "NUMSUB") ? "NUMSUB" : "SHARDNUMSUB");
+        snprintf(ctx->cmd, sizeof(ctx->cmd), "NUMSUB");
         client->fanout_ctx = ctx;
 
         pubsub_inspect_done(w, client); /* buf stays valid: fan-out copies it */
@@ -3223,11 +3221,11 @@ int format_client_info_line(Worker *w, ClientConn *client, char *out, int cap) {
 
     return snprintf(out, (size_t)cap,
                     "id=%lld addr=%s laddr=%s fd=%d name=%s age=%lld idle=%lld flags=%s db=%d "
-                    "sub=%d psub=%d ssub=%d multi=%d watch=%d events=%s cmd=%s user=%s resp=%d",
+                    "sub=%d psub=%d ssub=0 multi=%d watch=%d events=%s cmd=%s user=%s resp=%d",
                     client->id, client->addr, client->laddr, client->fd, client->name,
                     (long long)(now - client->connect_time), (long long)(now - client->last_interaction),
-                    client_info_flags(client), client->db, client->sub_count, client->psub_count, client->ssub_count,
-                    client->multi_count, client->watch_count, events, client->last_cmd, user, client->resp);
+                    client_info_flags(client), client->db, client->sub_count, client->psub_count, client->multi_count,
+                    client->watch_count, events, client->last_cmd, user, client->resp);
 }
 
 /* Validates a client name (CLIENT SETNAME / HELLO ... SETNAME) without

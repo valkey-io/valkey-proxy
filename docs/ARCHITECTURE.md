@@ -189,7 +189,7 @@ Transaction commands (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`) and every 
 `MULTI` are handed straight to `txn_dispatch()` in `txn.c` (see [Transactions](#transactions-txnc)
 below). For everything else, `route_command()` picks which kind of backend connection the command
 needs. A client that has subscribed to channels uses its subscription connection, except for
-`PUBLISH`/`SPUBLISH`.
+`PUBLISH`.
 
 `classify_command()` then sorts the command into one of six classes:
 

@@ -52,8 +52,8 @@ anything) if it isn't.
 ### 3.3 Broadcast to all masters, results merged
 `DBSIZE` (summed), `KEYS` (concatenated), `SCAN` (each node's cursor is encoded into the returned
 cursor value; scanning proceeds per node and results are reassembled), `FLUSHALL`/`FLUSHDB`
-(`+OK` only if every node succeeds), `PUBSUB CHANNELS`/`SHARDCHANNELS` (deduplicated and
-merged), `PUBSUB NUMSUB`/`SHARDNUMSUB` (per-channel counts summed), `PUBSUB NUMPAT` (summed),
+(`+OK` only if every node succeeds), `PUBSUB CHANNELS` (deduplicated and
+merged), `PUBSUB NUMSUB` (per-channel counts summed), `PUBSUB NUMPAT` (summed),
 `SLOWLOG GET [count]` (each node's entries merged newest first by timestamp and truncated to
 `count` — default 10, `-1` = all; entry ids are per-node and so not unique across the merged
 reply), `SLOWLOG LEN` (summed), `SLOWLOG RESET` (`+OK` only if every node succeeds), `COMMANDLOG GET <count> <type>`
@@ -212,12 +212,13 @@ mode) so they don't stall the non-blocking event loop.
 
 ## 5. Pub/Sub
 
-`(P|S)SUBSCRIBE` pins the client connection to a dedicated `POOL_SUBSCRIPTION` backend connection
+`(P)SUBSCRIBE` pins the client connection to a dedicated `POOL_SUBSCRIPTION` backend connection
 until it unsubscribes; subsequent subscribe/unsubscribe calls on the same client connection reuse
-that same pinned connection. `PUBLISH`/`SPUBLISH` need no dedicated connection — they're routed by
-channel like an ordinary single-key command.
+that same pinned connection. `PUBLISH` needs no dedicated connection — it's routed by channel like
+an ordinary single-key command. Sharded pub/sub (`SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`,
+`PUBSUB SHARDCHANNELS`, `PUBSUB SHARDNUMSUB`) is not supported.
 
-A RESP2 client in subscribe mode can only run `(P|S)SUBSCRIBE`, `(P|S)UNSUBSCRIBE` and `PING` (`PING`
+A RESP2 client in subscribe mode can only run `(P)SUBSCRIBE`, `(P)UNSUBSCRIBE` and `PING` (`PING`
 answers `["pong", arg]`), as on Valkey; anything else gets `-ERR Can't execute '<command>': ...`. This
 holds even after another client's `HELLO 3` has switched the backend subscription connections to
 RESP3, where Valkey itself would run any command. A command sent while subscribed must fit in 16KB.

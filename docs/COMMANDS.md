@@ -174,13 +174,8 @@ The list below covers every supported command.
 | `PUBSUB HELP` | |
 | `PUBSUB NUMPAT` | Broadcast to every primary node |
 | `PUBSUB NUMSUB` | Broadcast to every primary node |
-| `PUBSUB SHARDCHANNELS` | Broadcast to every primary node |
-| `PUBSUB SHARDNUMSUB` | Broadcast to every primary node |
 | `PUNSUBSCRIBE` | |
-| `SPUBLISH` | |
-| `SSUBSCRIBE` | |
 | `SUBSCRIBE` | |
-| `SUNSUBSCRIBE` | |
 | `UNSUBSCRIBE` | |
 
 ### Sorted Set
@@ -560,3 +555,8 @@ These commands require the Search module (valkey-search) to be loaded on every b
 | `SYNC` | |
 | `BF.LOAD` | |
 | `JSON.DEBUG` | |
+| `PUBSUB SHARDNUMSUB` | |
+| `PUBSUB SHARDCHANNELS` | |
+| `SPUBLISH` | |
+| `SSUBSCRIBE` | |
+| `SUNSUBSCRIBE` | |

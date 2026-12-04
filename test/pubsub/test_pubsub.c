@@ -50,19 +50,6 @@ typedef struct {
     pthread_cond_t cv;
 } PSubState;
 
-typedef struct {
-    const char *host;
-    int port;
-    const char *channel;
-    char recv_type[64];     /* "smessage" */
-    char recv_channel[128]; /* 频道名 */
-    char recv_payload[256]; /* 消息内容 */
-    int sub_done;
-    int msg_done;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-} SSubState;
-
 /* Read a full subscribe/unsubscribe *3 array from fd.
  * Populates type, channel, and count (as ":N" string). */
 static void read_sub_reply(int fd, char *type, int typesz, char *chan, int chansz, char *count, int countsz) {
@@ -214,50 +201,6 @@ static void *psubscriber_fn(void *arg) {
     read_line(fd, hdr, sizeof(hdr));
     resp_next_str(fd, s->recv_type, sizeof(s->recv_type));
     resp_next_str(fd, s->recv_pattern, sizeof(s->recv_pattern));
-    resp_next_str(fd, s->recv_channel, sizeof(s->recv_channel));
-    resp_next_str(fd, s->recv_payload, sizeof(s->recv_payload));
-
-    close(fd);
-
-    pthread_mutex_lock(&s->mu);
-    s->msg_done = 1;
-    pthread_cond_signal(&s->cv);
-    pthread_mutex_unlock(&s->mu);
-    return NULL;
-}
-
-/* 分片订阅线程：SSUBSCRIBE 一个频道，等待 smessage (*3) 推送，存储各字段后退出。 */
-static void *ssubscriber_fn(void *arg) {
-    SSubState *s = (SSubState *)arg;
-    int fd = proxy_connect(s->host, s->port);
-    if (fd < 0) {
-        pthread_mutex_lock(&s->mu);
-        s->sub_done = s->msg_done = 1;
-        pthread_cond_signal(&s->cv);
-        pthread_mutex_unlock(&s->mu);
-        return NULL;
-    }
-
-    /* 发送 SSUBSCRIBE <channel> */
-    {
-        const char *args[] = {"SSUBSCRIBE", s->channel};
-        int arglens[] = {10, (int)strlen(s->channel)};
-        resp_send_raw(fd, 2, args, arglens);
-    }
-
-    /* 读取 ssubscribe 确认帧：*3  ssubscribe  <channel>  :1 */
-    char type[64], chan[128], count[32];
-    read_sub_reply(fd, type, sizeof(type), chan, sizeof(chan), count, sizeof(count));
-
-    pthread_mutex_lock(&s->mu);
-    s->sub_done = 1;
-    pthread_cond_signal(&s->cv);
-    pthread_mutex_unlock(&s->mu);
-
-    /* 读取推送的 smessage：*3  smessage  <channel>  <payload> */
-    char hdr[64];
-    read_line(fd, hdr, sizeof(hdr));
-    resp_next_str(fd, s->recv_type, sizeof(s->recv_type));
     resp_next_str(fd, s->recv_channel, sizeof(s->recv_channel));
     resp_next_str(fd, s->recv_payload, sizeof(s->recv_payload));
 
@@ -557,97 +500,11 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     }
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 8: SSUBSCRIBE / SPUBLISH — 分片订阅者收到 smessage
-     * ══════════════════════════════════════════════════════════════════════ */
-    printf("\n--- SSUBSCRIBE / SPUBLISH ---\n");
-    {
-        SSubState s;
-        memset(&s, 0, sizeof(s));
-        s.host = host;
-        s.port = port;
-        s.channel = "ps:shard:ch";
-        pthread_mutex_init(&s.mu, NULL);
-        pthread_cond_init(&s.cv, NULL);
-
-        pthread_t tid;
-        pthread_create(&tid, NULL, ssubscriber_fn, &s);
-
-        /* 等待分片订阅确认 */
-        pthread_mutex_lock(&s.mu);
-        while (!s.sub_done) pthread_cond_wait(&s.cv, &s.mu);
-        pthread_mutex_unlock(&s.mu);
-
-        /* 从独立连接向该分片频道发布消息 */
-        int pub = proxy_connect(host, port);
-        char r[64];
-        if (pub >= 0) {
-            proxy_cmd(pub, r, sizeof(r), 3, "SPUBLISH", "ps:shard:ch", "hello-shard");
-            close(pub);
-        }
-
-        /* 等待 smessage 收到 */
-        pthread_mutex_lock(&s.mu);
-        while (!s.msg_done) pthread_cond_wait(&s.cv, &s.mu);
-        pthread_mutex_unlock(&s.mu);
-
-        pthread_join(tid, NULL);
-        pthread_mutex_destroy(&s.mu);
-        pthread_cond_destroy(&s.cv);
-
-        CHECK(strcmp(s.recv_type, "smessage") == 0, "SSUBSCRIBE/SPUBLISH: pushed type is smessage", pass, fail);
-        CHECK(strcmp(s.recv_channel, "ps:shard:ch") == 0, "SSUBSCRIBE/SPUBLISH: pushed channel matches subscription",
-              pass, fail);
-        CHECK(strcmp(s.recv_payload, "hello-shard") == 0, "SSUBSCRIBE/SPUBLISH: subscriber receives published message",
-              pass, fail);
-    }
-
-    /* ══════════════════════════════════════════════════════════════════════
-     * Test 9: SUNSUBSCRIBE 释放连接；客户端恢复普通模式
-     * ══════════════════════════════════════════════════════════════════════ */
-    printf("\n--- SUNSUBSCRIBE ---\n");
-    {
-        int fd = proxy_connect(host, port);
-        if (fd < 0) {
-            (*fail)++;
-            return;
-        }
-
-        /* 分片订阅 */
-        {
-            const char *args[] = {"SSUBSCRIBE", "ps:sun:ch"};
-            int arglens[] = {10, 9};
-            resp_send_raw(fd, 2, args, arglens);
-        }
-        char type[64], chan[128], count[32];
-        read_sub_reply(fd, type, sizeof(type), chan, sizeof(chan), count, sizeof(count));
-        CHECK(strcmp(type, "ssubscribe") == 0, "SSUBSCRIBE confirmation: type is 'ssubscribe'", pass, fail);
-        CHECK(strcmp(count, ":1") == 0, "SSUBSCRIBE confirmation: channel count is 1", pass, fail);
-
-        /* 分片取消订阅 */
-        {
-            const char *args[] = {"SUNSUBSCRIBE", "ps:sun:ch"};
-            int arglens[] = {12, 9};
-            resp_send_raw(fd, 2, args, arglens);
-        }
-        char utype[64], uchan[128], ucount[32];
-        read_sub_reply(fd, utype, sizeof(utype), uchan, sizeof(uchan), ucount, sizeof(ucount));
-        CHECK(strcmp(utype, "sunsubscribe") == 0, "SUNSUBSCRIBE confirmation: type is 'sunsubscribe'", pass, fail);
-        CHECK(strcmp(ucount, ":0") == 0, "SUNSUBSCRIBE confirmation: channel count reaches 0", pass, fail);
-
-        /* SUNSUBSCRIBE 后代理释放 sub_conn；普通命令应恢复正常 */
-        char r[64];
-        proxy_cmd(fd, r, sizeof(r), 1, "PING");
-        CHECK(strcmp(r, "+PONG") == 0, "After SUNSUBSCRIBE: normal commands work (PING)", pass, fail);
-
-        close(fd);
-    }
-
-    /* ══════════════════════════════════════════════════════════════════════
      * Helper state for introspection tests: subscriber that stays connected
      * ══════════════════════════════════════════════════════════════════════ */
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 10: PUBSUB HELP — returns array response from one node
+     * Test 8: PUBSUB HELP — returns array response from one node
      * ══════════════════════════════════════════════════════════════════════ */
     printf("\n--- PUBSUB HELP ---\n");
     {
@@ -666,7 +523,7 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     }
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 11: PUBSUB CHANNELS — fan-out to all nodes, deduplicated result
+     * Test 9: PUBSUB CHANNELS — fan-out to all nodes, deduplicated result
      * ══════════════════════════════════════════════════════════════════════ */
     printf("\n--- PUBSUB CHANNELS ---\n");
     {
@@ -712,7 +569,7 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     }
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 12: PUBSUB NUMPAT — fan-out to all nodes, sum pattern counts
+     * Test 10: PUBSUB NUMPAT — fan-out to all nodes, sum pattern counts
      * ══════════════════════════════════════════════════════════════════════ */
     printf("\n--- PUBSUB NUMPAT ---\n");
     {
@@ -754,7 +611,7 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     }
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 13: PUBSUB NUMSUB — no args returns empty; with args sums counts
+     * Test 11: PUBSUB NUMSUB — no args returns empty; with args sums counts
      * ══════════════════════════════════════════════════════════════════════ */
     printf("\n--- PUBSUB NUMSUB ---\n");
     {
@@ -805,110 +662,39 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     }
 
     /* ══════════════════════════════════════════════════════════════════════
-     * Test 14: PUBSUB SHARDCHANNELS — fan-out result from SSUBSCRIBE nodes
+     * Test 12: sharded pub/sub is not supported
      * ══════════════════════════════════════════════════════════════════════ */
-    printf("\n--- PUBSUB SHARDCHANNELS ---\n");
+    printf("\n--- sharded pub/sub unsupported ---\n");
     {
-        SSubState s;
-        memset(&s, 0, sizeof(s));
-        s.host = host;
-        s.port = port;
-        s.channel = "ps:shard:inspect";
-        pthread_mutex_init(&s.mu, NULL);
-        pthread_cond_init(&s.cv, NULL);
-
-        pthread_t tid;
-        pthread_create(&tid, NULL, ssubscriber_fn, &s);
-
-        pthread_mutex_lock(&s.mu);
-        while (!s.sub_done) pthread_cond_wait(&s.cv, &s.mu);
-        pthread_mutex_unlock(&s.mu);
-
         int fd = proxy_connect(host, port);
-        if (fd >= 0) {
-            char hdr[64];
-            proxy_cmd(fd, hdr, sizeof(hdr), 2, "PUBSUB", "SHARDCHANNELS");
-            CHECK(hdr[0] == '*', "PUBSUB SHARDCHANNELS: returns array header", pass, fail);
-            int cnt = atoi(hdr + 1);
-            CHECK(cnt >= 1, "PUBSUB SHARDCHANNELS: at least one shard channel listed", pass, fail);
-            int found = resp_array_contains(fd, cnt, "ps:shard:inspect");
-            CHECK(found, "PUBSUB SHARDCHANNELS: subscribed shard channel is present", pass, fail);
-            close(fd);
+        if (fd < 0) {
+            (*fail)++;
+            return;
         }
-
-        int pub = proxy_connect(host, port);
-        char r2[64];
-        if (pub >= 0) {
-            proxy_cmd(pub, r2, sizeof(r2), 3, "SPUBLISH", "ps:shard:inspect", "done");
-            close(pub);
-        }
-        pthread_join(tid, NULL);
-        pthread_mutex_destroy(&s.mu);
-        pthread_cond_destroy(&s.cv);
-    }
-
-    /* ══════════════════════════════════════════════════════════════════════
-     * Test 15: PUBSUB SHARDNUMSUB — no args returns empty; with args sums
-     * ══════════════════════════════════════════════════════════════════════ */
-    printf("\n--- PUBSUB SHARDNUMSUB ---\n");
-    {
-        SSubState s;
-        memset(&s, 0, sizeof(s));
-        s.host = host;
-        s.port = port;
-        s.channel = "ps:shard:numsub";
-        pthread_mutex_init(&s.mu, NULL);
-        pthread_cond_init(&s.cv, NULL);
-
-        pthread_t tid;
-        pthread_create(&tid, NULL, ssubscriber_fn, &s);
-
-        pthread_mutex_lock(&s.mu);
-        while (!s.sub_done) pthread_cond_wait(&s.cv, &s.mu);
-        pthread_mutex_unlock(&s.mu);
-
-        int fd = proxy_connect(host, port);
-        if (fd >= 0) {
-            /* No args → empty array */
-            char hdr[64];
-            proxy_cmd(fd, hdr, sizeof(hdr), 2, "PUBSUB", "SHARDNUMSUB");
-            CHECK(strcmp(hdr, "*0") == 0, "PUBSUB SHARDNUMSUB (no args): returns empty array", pass, fail);
-
-            /* With channel arg */
-            proxy_cmd(fd, hdr, sizeof(hdr), 3, "PUBSUB", "SHARDNUMSUB", "ps:shard:numsub");
-            CHECK(hdr[0] == '*' && atoi(hdr + 1) == 2, "PUBSUB SHARDNUMSUB ch: response has 2 elements", pass, fail);
-            char ch_name[128], count_str[32];
-            resp_next_str(fd, ch_name, sizeof(ch_name));
-            resp_next_str(fd, count_str, sizeof(count_str));
-            CHECK(strcmp(ch_name, "ps:shard:numsub") == 0, "PUBSUB SHARDNUMSUB ch: response includes channel name",
-                  pass, fail);
-            CHECK(count_str[0] == ':' && atoll(count_str + 1) >= 1, "PUBSUB SHARDNUMSUB ch: subscriber count >= 1",
-                  pass, fail);
-            close(fd);
-        }
-
-        int pub = proxy_connect(host, port);
-        char r2[64];
-        if (pub >= 0) {
-            proxy_cmd(pub, r2, sizeof(r2), 3, "SPUBLISH", "ps:shard:numsub", "done");
-            close(pub);
-        }
-        pthread_join(tid, NULL);
-        pthread_mutex_destroy(&s.mu);
-        pthread_cond_destroy(&s.cv);
+        char r[256];
+        proxy_cmd(fd, r, sizeof(r), 3, "SPUBLISH", "ps:shard:ch", "x");
+        CHECK(strcmp(r, "-ERR unsupport command") == 0, "SPUBLISH: unsupported", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "SSUBSCRIBE", "ps:shard:ch");
+        CHECK(strcmp(r, "-ERR unsupport command") == 0, "SSUBSCRIBE: unsupported", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "SUNSUBSCRIBE", "ps:shard:ch");
+        CHECK(strcmp(r, "-ERR unsupport command") == 0, "SUNSUBSCRIBE: unsupported", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "PUBSUB", "SHARDCHANNELS");
+        CHECK(r[0] == '-' && strstr(r, "unknown PUBSUB subcommand") != NULL, "PUBSUB SHARDCHANNELS: unsupported", pass,
+              fail);
+        proxy_cmd(fd, r, sizeof(r), 3, "PUBSUB", "SHARDNUMSUB", "ps:shard:ch");
+        CHECK(r[0] == '-' && strstr(r, "unknown PUBSUB subcommand") != NULL, "PUBSUB SHARDNUMSUB: unsupported", pass,
+              fail);
+        proxy_cmd(fd, r, sizeof(r), 1, "PING");
+        CHECK(strcmp(r, "+PONG") == 0, "sharded pub/sub refused: connection still in normal mode (PING)", pass, fail);
+        close(fd);
     }
 
     run_pubsub_semantics_tests(host, port, pass, fail);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
- * Subscribe-mode semantics: mixed global/shard subscriptions, RESP2 refusals,
- * failed subscribes, and shard channels on several primaries at once.
- *
- * Shard channels use hash tags {a} / {b} / {c} (slots 15495 / 3300 / 7365),
- * which land on three different primaries in a 3-shard cluster with the
- * default slot layout; on any other layout these tests still hold, they just
- * exercise fewer backend connections.
+ * Subscribe-mode semantics: RESP2 refusals, failed subscribes, and PUBSUB
+ * NUMSUB with many channels.
  * ══════════════════════════════════════════════════════════════════════════ */
 
 /* Connects with a 3s receive timeout, so a missing reply fails the check
@@ -977,40 +763,6 @@ static void ps_expect_prefix(int fd, const char *prefix, const char *label, int 
 #define PS_PONG_SUBSCRIBED "*2\r\n$4\r\npong\r\n$0\r\n\r\n"
 #define PS_PONG_NORMAL     "+PONG\r\n"
 
-/* Reads `n` pushed messages and checks each expected one arrived (in any
- * order: they may come from different primaries). */
-static void ps_expect_messages(int fd, const char *const *want, int n, const char *label, int *pass, int *fail) {
-    int seen[8] = {0};
-    int ok = 1;
-    for (int i = 0; i < n; i++) {
-        char got[1024];
-        if (read_raw_reply(fd, got, sizeof(got)) < 0) {
-            ok = 0;
-            printf("         got: (no reply) after %d messages\n", i);
-            break;
-        }
-        int hit = 0;
-        for (int j = 0; j < n; j++)
-            if (!seen[j] && !strcmp(got, want[j])) {
-                seen[j] = hit = 1;
-                break;
-            }
-        if (!hit) {
-            ok = 0;
-            printf("         unexpected: %s\n", got);
-        }
-    }
-    CHECK(ok, label, pass, fail);
-}
-
-static void ps_publish(const char *host, int port, const char *cmd, const char *chan, const char *msg) {
-    int pub = ps_connect(host, port);
-    if (pub < 0) return;
-    char r[64];
-    proxy_cmd(pub, r, sizeof(r), 3, cmd, chan, msg);
-    close(pub);
-}
-
 /* PUBSUB <sub> with n channels: "ps:big:<i>" for most, `hit` (which has one
  * subscriber) at positions 0, n/2 and n-1, so a channel given more than once
  * is answered each time. Checks the reply has n pairs, in order, with count
@@ -1070,38 +822,8 @@ static void ps_check_numsub(const char *host, int port, const char *sub, int n, 
 static void run_pubsub_semantics_tests(const char *host, int port, int *pass, int *fail) {
     char f[256];
 
-    /* ── a shard subscription keeps the client subscribed after its last
-     *    channel is gone (Valkey counts all three kinds before leaving) ── */
-    printf("\n--- mixed SUBSCRIBE / SSUBSCRIBE: unsubscribe one kind ---\n");
-    {
-        int fd = ps_connect(host, port);
-        if (fd < 0) {
-            (*fail)++;
-            return;
-        }
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:mix:{b}:s");
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:mix:{b}:s", 1), "mixed: SSUBSCRIBE count 1", pass, fail);
-        ps_send(fd, 2, "SUBSCRIBE", "ps:mix:g");
-        ps_expect(fd, ps_frame(f, sizeof(f), "subscribe", "ps:mix:g", 1), "mixed: SUBSCRIBE count 1", pass, fail);
-        ps_send(fd, 2, "UNSUBSCRIBE", "ps:mix:g");
-        ps_expect(fd, ps_frame(f, sizeof(f), "unsubscribe", "ps:mix:g", 0),
-                  "mixed: UNSUBSCRIBE count 0 (channels+patterns only)", pass, fail);
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_SUBSCRIBED, "mixed: still subscribed after UNSUBSCRIBE (PING -> [pong, \"\"])", pass,
-                  fail);
-        ps_publish(host, port, "SPUBLISH", "ps:mix:{b}:s", "still-here");
-        ps_expect(fd, "*3\r\n$8\r\nsmessage\r\n$12\r\nps:mix:{b}:s\r\n$10\r\nstill-here\r\n",
-                  "mixed: shard subscription survives UNSUBSCRIBE", pass, fail);
-        ps_send(fd, 1, "SUNSUBSCRIBE");
-        ps_expect(fd, ps_frame(f, sizeof(f), "sunsubscribe", "ps:mix:{b}:s", 0), "mixed: SUNSUBSCRIBE count 0", pass,
-                  fail);
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_NORMAL, "mixed: left subscribe mode once nothing is left (PING -> +PONG)", pass, fail);
-        close(fd);
-    }
-
-    /* ── RESP2 subscriber: PUBLISH / SPUBLISH refused like on Valkey ── */
-    printf("\n--- RESP2 subscriber: PUBLISH / SPUBLISH refused ---\n");
+    /* ── RESP2 subscriber: PUBLISH refused like on Valkey ── */
+    printf("\n--- RESP2 subscriber: PUBLISH refused ---\n");
     {
         int fd = ps_connect(host, port);
         if (fd < 0) {
@@ -1115,197 +837,38 @@ static void run_pubsub_semantics_tests(const char *host, int port, int *pass, in
                   "-ERR Can't execute 'publish': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are "
                   "allowed in this context\r\n",
                   "refuse: PUBLISH from a RESP2 subscriber", pass, fail);
-        ps_send(fd, 3, "SPUBLISH", "ps:rej:other", "x");
-        ps_expect(fd,
-                  "-ERR Can't execute 'spublish': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are "
-                  "allowed in this context\r\n",
-                  "refuse: SPUBLISH from a RESP2 subscriber", pass, fail);
         ps_send(fd, 1, "PING");
         ps_expect(fd, PS_PONG_SUBSCRIBED, "refuse: still subscribed afterwards", pass, fail);
         close(fd);
     }
 
     /* ── a subscribe the backend refuses must not enter subscribe mode ── */
-    printf("\n--- failed SSUBSCRIBE does not enter subscribe mode ---\n");
+    printf("\n--- failed SUBSCRIBE does not enter subscribe mode ---\n");
     {
         int fd = ps_connect(host, port);
         if (fd < 0) {
             (*fail)++;
             return;
         }
-        ps_send(fd, 3, "SSUBSCRIBE", "ps:fail:{a}", "ps:fail:{b}");
-        ps_expect_prefix(fd, "-CROSSSLOT", "failed: cross-slot SSUBSCRIBE -> CROSSSLOT", pass, fail);
+        ps_send(fd, 1, "SUBSCRIBE");
+        ps_expect_prefix(fd, "-ERR", "failed: SUBSCRIBE without a channel -> error", pass, fail);
         ps_send(fd, 1, "PING");
         ps_expect(fd, PS_PONG_NORMAL, "failed: not in subscribe mode afterwards (PING -> +PONG)", pass, fail);
         ps_send(fd, 2, "GET", "ps:fail:key");
         ps_expect(fd, "$-1\r\n", "failed: ordinary commands still work (GET)", pass, fail);
 
-        /* the same, pipelined: the PING behind it must see normal mode */
-        static const char *const c1[] = {"SSUBSCRIBE", "ps:fail:{a}", "ps:fail:{b}", NULL};
+        /* the same, pipelined: the GET behind it must see normal mode */
+        static const char *const c1[] = {"SUBSCRIBE", NULL};
         static const char *const c2[] = {"GET", "ps:fail:key", NULL};
         static const char *const *const pl[] = {c1, c2, NULL};
         ps_send_pipeline(fd, pl);
-        ps_expect_prefix(fd, "-CROSSSLOT", "failed (pipelined): CROSSSLOT", pass, fail);
+        ps_expect_prefix(fd, "-ERR", "failed (pipelined): error", pass, fail);
         ps_expect(fd, "$-1\r\n", "failed (pipelined): next command runs in normal mode (GET)", pass, fail);
-
-        ps_send(fd, 3, "SUNSUBSCRIBE", "ps:fail:{a}", "ps:fail:{b}");
-        ps_expect_prefix(fd, "-CROSSSLOT", "failed: cross-slot SUNSUBSCRIBE -> CROSSSLOT", pass, fail);
-        ps_send(fd, 2, "GET", "ps:fail:key");
-        ps_expect(fd, "$-1\r\n", "failed: still normal mode after SUNSUBSCRIBE error (GET)", pass, fail);
         close(fd);
     }
 
-    /* ── shard channels on several primaries from one client ── */
-    printf("\n--- SSUBSCRIBE on several primaries ---\n");
-    {
-        int fd = ps_connect(host, port);
-        if (fd < 0) {
-            (*fail)++;
-            return;
-        }
-        ps_send(fd, 2, "SUBSCRIBE", "ps:multi:g");
-        ps_expect(fd, ps_frame(f, sizeof(f), "subscribe", "ps:multi:g", 1), "multi: SUBSCRIBE count 1", pass, fail);
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:multi:{a}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:multi:{a}", 1), "multi: SSUBSCRIBE {a} count 1", pass,
-                  fail);
-        /* {b} and {c} pipelined: replies must keep command order and the
-         * counts must be the client's total shard count */
-        static const char *const c1[] = {"SSUBSCRIBE", "ps:multi:{b}", NULL};
-        static const char *const c2[] = {"SSUBSCRIBE", "ps:multi:{c}", NULL};
-        static const char *const c3[] = {"PING", NULL};
-        static const char *const *const pl[] = {c1, c2, c3, NULL};
-        ps_send_pipeline(fd, pl);
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:multi:{b}", 2), "multi: SSUBSCRIBE {b} count 2", pass,
-                  fail);
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:multi:{c}", 3), "multi: SSUBSCRIBE {c} count 3", pass,
-                  fail);
-        ps_expect(fd, PS_PONG_SUBSCRIBED, "multi: pipelined PING answered after both", pass, fail);
-
-        /* every subscription receives its messages */
-        ps_publish(host, port, "SPUBLISH", "ps:multi:{a}", "ma");
-        ps_publish(host, port, "SPUBLISH", "ps:multi:{b}", "mb");
-        ps_publish(host, port, "SPUBLISH", "ps:multi:{c}", "mc");
-        ps_publish(host, port, "PUBLISH", "ps:multi:g", "mg");
-        const char *want[] = {
-            "*3\r\n$8\r\nsmessage\r\n$12\r\nps:multi:{a}\r\n$2\r\nma\r\n",
-            "*3\r\n$8\r\nsmessage\r\n$12\r\nps:multi:{b}\r\n$2\r\nmb\r\n",
-            "*3\r\n$8\r\nsmessage\r\n$12\r\nps:multi:{c}\r\n$2\r\nmc\r\n",
-            "*3\r\n$7\r\nmessage\r\n$10\r\nps:multi:g\r\n$2\r\nmg\r\n",
-        };
-        ps_expect_messages(fd, want, 4, "multi: smessage from every primary + message", pass, fail);
-
-        {
-            int q = ps_connect(host, port);
-            char got[512];
-            int n = q < 0 ? -1
-                          : resp_send_raw_reply(q, got, sizeof(got), 5, "PUBSUB", "SHARDNUMSUB", "ps:multi:{a}",
-                                                "ps:multi:{b}", "ps:multi:{c}");
-            CHECK(n > 0 && !strcmp(got, "*6\r\n$12\r\nps:multi:{a}\r\n:1\r\n$12\r\nps:multi:{b}\r\n:1\r\n"
-                                        "$12\r\nps:multi:{c}\r\n:1\r\n"),
-                  "multi: PUBSUB SHARDNUMSUB sees all three", pass, fail);
-            if (q >= 0) close(q);
-        }
-
-        ps_send(fd, 2, "SUNSUBSCRIBE", "ps:multi:{b}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "sunsubscribe", "ps:multi:{b}", 2), "multi: SUNSUBSCRIBE {b} count 2",
-                  pass, fail);
-        /* a shard channel the client never subscribed, on a primary it has
-         * no subscription on: answered with the current total */
-        ps_send(fd, 2, "SUNSUBSCRIBE", "ps:multi:{b}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "sunsubscribe", "ps:multi:{b}", 2),
-                  "multi: SUNSUBSCRIBE of an absent channel count 2", pass, fail);
-
-        /* bare SUNSUBSCRIBE: one frame per channel, counting down */
-        ps_send(fd, 1, "SUNSUBSCRIBE");
-        {
-            char a[1024], b[1024];
-            int na = read_raw_reply(fd, a, sizeof(a));
-            int nb = na < 0 ? -1 : read_raw_reply(fd, b, sizeof(b));
-            char fa1[256], fc0[256], fc1[256], fa0[256];
-            ps_frame(fa1, sizeof(fa1), "sunsubscribe", "ps:multi:{a}", 1);
-            ps_frame(fa0, sizeof(fa0), "sunsubscribe", "ps:multi:{a}", 0);
-            ps_frame(fc1, sizeof(fc1), "sunsubscribe", "ps:multi:{c}", 1);
-            ps_frame(fc0, sizeof(fc0), "sunsubscribe", "ps:multi:{c}", 0);
-            int ok = na > 0 && nb > 0 && ((!strcmp(a, fa1) && !strcmp(b, fc0)) || (!strcmp(a, fc1) && !strcmp(b, fa0)));
-            CHECK(ok, "multi: bare SUNSUBSCRIBE counts 1 then 0", pass, fail);
-            if (!ok) printf("         got: %s | %s\n", na < 0 ? "(none)" : a, nb < 0 ? "(none)" : b);
-        }
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_SUBSCRIBED, "multi: SUBSCRIBE still active after bare SUNSUBSCRIBE", pass, fail);
-        ps_publish(host, port, "PUBLISH", "ps:multi:g", "mg2");
-        ps_expect(fd, "*3\r\n$7\r\nmessage\r\n$10\r\nps:multi:g\r\n$3\r\nmg2\r\n",
-                  "multi: global channel still receives", pass, fail);
-        ps_send(fd, 1, "UNSUBSCRIBE");
-        ps_expect(fd, ps_frame(f, sizeof(f), "unsubscribe", "ps:multi:g", 0), "multi: UNSUBSCRIBE count 0", pass, fail);
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_NORMAL, "multi: left subscribe mode", pass, fail);
-        close(fd);
-    }
-
-    /* ── SSUBSCRIBE first on a non-first primary, then SUBSCRIBE ── */
-    printf("\n--- SSUBSCRIBE then SUBSCRIBE / PSUBSCRIBE, then leave ---\n");
-    {
-        int fd = ps_connect(host, port);
-        if (fd < 0) {
-            (*fail)++;
-            return;
-        }
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:order:{c}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:order:{c}", 1), "order: SSUBSCRIBE count 1", pass, fail);
-        ps_send(fd, 2, "PSUBSCRIBE", "ps:order:p*");
-        ps_expect(fd, ps_frame(f, sizeof(f), "psubscribe", "ps:order:p*", 1), "order: PSUBSCRIBE count 1", pass, fail);
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:order:{a}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "ssubscribe", "ps:order:{a}", 2), "order: SSUBSCRIBE {a} count 2", pass,
-                  fail);
-        ps_send(fd, 1, "PUNSUBSCRIBE");
-        ps_expect(fd, ps_frame(f, sizeof(f), "punsubscribe", "ps:order:p*", 0), "order: PUNSUBSCRIBE count 0", pass,
-                  fail);
-        ps_send(fd, 2, "SUNSUBSCRIBE", "ps:order:{c}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "sunsubscribe", "ps:order:{c}", 1), "order: SUNSUBSCRIBE {c} count 1",
-                  pass, fail);
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_SUBSCRIBED, "order: still subscribed ({a} left)", pass, fail);
-        ps_send(fd, 2, "SUNSUBSCRIBE", "ps:order:{a}");
-        ps_expect(fd, ps_frame(f, sizeof(f), "sunsubscribe", "ps:order:{a}", 0), "order: SUNSUBSCRIBE {a} count 0",
-                  pass, fail);
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, PS_PONG_NORMAL, "order: left subscribe mode", pass, fail);
-        close(fd);
-    }
-
-    /* ── RESP3 subscriber: push frames, shard counts summed across primaries ── */
-    printf("\n--- RESP3 SSUBSCRIBE on several primaries ---\n");
-    {
-        int fd = ps_connect(host, port);
-        if (fd < 0) {
-            (*fail)++;
-            return;
-        }
-        char hello[2048];
-        resp_send_raw_reply(fd, hello, sizeof(hello), 2, "HELLO", "3");
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:r3:{a}");
-        ps_expect(fd, ">3\r\n$10\r\nssubscribe\r\n$9\r\nps:r3:{a}\r\n:1\r\n", "resp3: SSUBSCRIBE {a} count 1", pass,
-                  fail);
-        ps_send(fd, 2, "SSUBSCRIBE", "ps:r3:{b}");
-        ps_expect(fd, ">3\r\n$10\r\nssubscribe\r\n$9\r\nps:r3:{b}\r\n:2\r\n", "resp3: SSUBSCRIBE {b} count 2", pass,
-                  fail);
-        ps_publish(host, port, "SPUBLISH", "ps:r3:{b}", "r3");
-        ps_expect(fd, ">3\r\n$8\r\nsmessage\r\n$9\r\nps:r3:{b}\r\n$2\r\nr3\r\n", "resp3: smessage pushed", pass, fail);
-        ps_send(fd, 1, "SUNSUBSCRIBE");
-        {
-            char a[512], b[512];
-            int na = read_raw_reply(fd, a, sizeof(a));
-            int nb = na < 0 ? -1 : read_raw_reply(fd, b, sizeof(b));
-            int ok = na > 0 && nb > 0 && strstr(a, ":1\r\n") && strstr(b, ":0\r\n") && a[0] == '>' && b[0] == '>';
-            CHECK(ok, "resp3: bare SUNSUBSCRIBE counts 1 then 0", pass, fail);
-        }
-        ps_send(fd, 1, "PING");
-        ps_expect(fd, "+PONG\r\n", "resp3: left subscribe mode", pass, fail);
-        close(fd);
-    }
-
-    /* ── PUBSUB NUMSUB / SHARDNUMSUB: any number of channels ── */
-    printf("\n--- PUBSUB NUMSUB / SHARDNUMSUB with many channels ---\n");
+    /* ── PUBSUB NUMSUB: any number of channels ── */
+    printf("\n--- PUBSUB NUMSUB with many channels ---\n");
     {
         int sub = ps_connect(host, port);
         if (sub < 0) {
@@ -1314,14 +877,9 @@ static void run_pubsub_semantics_tests(const char *host, int port, int *pass, in
         }
         ps_send(sub, 2, "SUBSCRIBE", "ps:big:g");
         ps_expect(sub, ps_frame(f, sizeof(f), "subscribe", "ps:big:g", 1), "numsub: SUBSCRIBE", pass, fail);
-        ps_send(sub, 2, "SSUBSCRIBE", "ps:big:{c}");
-        ps_expect(sub, ps_frame(f, sizeof(f), "ssubscribe", "ps:big:{c}", 1), "numsub: SSUBSCRIBE", pass, fail);
         ps_check_numsub(host, port, "NUMSUB", 300, 0, "ps:big:g", "numsub: 300 channels", pass, fail);
         ps_check_numsub(host, port, "NUMSUB", 800, 1, "ps:big:g", "numsub: 800 channels, sent in two pieces", pass,
                         fail);
-        ps_check_numsub(host, port, "SHARDNUMSUB", 300, 0, "ps:big:{c}", "shardnumsub: 300 channels", pass, fail);
-        ps_check_numsub(host, port, "SHARDNUMSUB", 800, 1, "ps:big:{c}",
-                        "shardnumsub: 800 channels, sent in two pieces", pass, fail);
         close(sub);
     }
 }
