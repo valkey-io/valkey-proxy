@@ -115,6 +115,9 @@ typedef enum {
  * the first byte of its reply goes out. */
 typedef struct {
     int active;
+    /* 1 = sent down the subscription path: its reply goes out through
+     * obuf, not wbuf (see ClientConn). */
+    int sub_path;
     char name[40];
     char route[96];
     uint64_t start_us;
@@ -308,6 +311,15 @@ struct ClientConn {
     uint64_t wait_since_us; /* mono_us() when last parked in a wait_queue */
     char *wbuf;
     int wbuf_len, wbuf_off, wbuf_cap;
+    /* Everything the subscription path sends (see pubsub.c): sub_conn
+     * traffic, pushed messages included, and its local replies. Kept apart
+     * from wbuf, which holds only the replies of other commands, so a RESP3
+     * subscriber's message can arrive while such a command is in flight.
+     * Written out before wbuf, except that a part-written wbuf is finished
+     * first, and in batches ending at obuf_mark, so the two never interleave
+     * inside a frame. While obuf_len > 0 the fd is watched for writing. */
+    char *obuf;
+    int obuf_len, obuf_off, obuf_mark, obuf_cap;
     char *pbuf;
     int pbuf_len, pbuf_cap;
     int using_pbuf;
@@ -822,6 +834,9 @@ void client_send_crossslot(ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed
  * replies if any are still owed). */
 void client_send_raw(ClientConn *client, const char *reply, int len);
+/* Appends data[0..len) to the client's subscription output (obuf, see
+ * ClientConn) and arms it for writing. Returns -1 out of memory. */
+int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len);
 /* Answers the current command with reply[0..len) without running it: skips
  * whatever of its body is still unread so the next command parses cleanly,
  * and goes back to reading. */
@@ -877,7 +892,11 @@ void pubsub_conn_relocated(ClientConn *cl, const PoolConn *old, PoolConn *nw);
 int client_unread(ClientConn *client, const char *data, int len);
 void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd);
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen);
-void handle_subscribed_client_list(Worker *w, ClientConn *client);
+/* Before a command that doesn't go to a subscription connection: if replies
+ * are still owed on one, fences it and pushes the current command (hbuf)
+ * back into the input, to be read again once they are all relayed. Returns
+ * 1 if held (or the client closed), 0 to go on now. */
+int pubsub_hold_before_cmd(Worker *w, ClientConn *client);
 void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client);
 void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen);
 void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen);

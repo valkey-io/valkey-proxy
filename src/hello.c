@@ -363,9 +363,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
 
 static void hello_send_noproto(ClientConn *client) {
     static const char msg[] = "-NOPROTO unsupported protocol version\r\n";
-    cmdlog_on_write(client, msg, (int)sizeof(msg) - 1);
-    ssize_t wr = write(client->fd, msg, sizeof(msg) - 1);
-    (void)wr;
+    client_send_raw(client, msg, (int)sizeof(msg) - 1);
 }
 
 /* Same acceptance rules as Valkey's string2ll(): optional '-', no leading
