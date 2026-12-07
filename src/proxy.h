@@ -297,6 +297,9 @@ struct ClientConn {
     /* 1 = a non-multiplexed command is waiting (pushed back to qbuf) for
      * every multiplexed reply before it to be written out. */
     int mux_barrier;
+    /* 1 = QUIT was answered: close the connection once its +OK (and
+     * everything owed before it) is written out. */
+    int close_after_reply;
     /* 1 = input paused at max-pipeline-inflight or with too much reply
      * output queued; resumed once the backlog drains. */
     int mux_throttled;

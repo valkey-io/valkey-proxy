@@ -186,6 +186,7 @@ static const char *NON_TXN_CMDS[] = {"ACL",
                                      "PTTL",
                                      "PUBLISH",
                                      "PUBSUB",
+                                     "QUIT",
                                      "RANDOMKEY",
                                      "RENAME",
                                      "RENAMENX",
@@ -439,8 +440,8 @@ static const char *NO_SLOT_CMDS[] = {
     "CLIENT",    "CLUSTER", "COMMAND",   "COMMANDLOG",   "CONFIG",    "DBSIZE",    "ECHO",
     "FLUSHALL",  "FLUSHDB", "FT._LIST",  "FT.AGGREGATE", "FT.CREATE", "FT.CURSOR", "FT.DROPINDEX",
     "FT.HYBRID", "FT.INFO", "FT.SEARCH", "FUNCTION",     "HELLO",     "HOTKEYS",   "INFO",
-    "KEYS",      "LOLWUT",  "MODULE",    "PING",         "PROXY",     "PUBSUB",    "RANDOMKEY",
-    "SCAN",      "SCRIPT",  "SELECT",    "SLOWLOG",      "TIME",      NULL};
+    "KEYS",      "LOLWUT",  "MODULE",    "PING",         "PROXY",     "PUBSUB",    "QUIT",
+    "RANDOMKEY", "SCAN",    "SCRIPT",    "SELECT",       "SLOWLOG",   "TIME",      NULL};
 
 /* Commands whose RESP2 reply has a nil *array* rather than a nil bulk
  * string somewhere in it -- see resp3_downgrade()'s nil_array_depth

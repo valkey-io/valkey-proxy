@@ -672,6 +672,7 @@ static const char *ACL_CAT_FAST[] = {
     "phpathexists",
     "phmset",
     "phset",
+    "quit",
     NULL};
 
 static const char *ACL_CAT_SLOW[] = {
@@ -928,6 +929,7 @@ static const char *ACL_CAT_CONNECTION[] = {
     "client|info",
     "client|setname",
     "client|help",
+    "quit",
     NULL};
 
 static const char *ACL_CAT_TRANSACTION[] = {

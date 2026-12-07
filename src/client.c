@@ -313,8 +313,7 @@ void client_recover_after_backend_error(Worker *w, ClientConn *client, PoolConn 
  * immediately without touching cl or conn again (both may already be
  * freed) -- this mirrors what every one of these call sites already did
  * inline before this helper existed. */
-int resp3_downgrade_reply(const char *buf, int len, int nil_array_depth, int pair_transform, char **out,
-                          int *out_len) {
+int resp3_downgrade_reply(const char *buf, int len, int nil_array_depth, int pair_transform, char **out, int *out_len) {
     if (resp3_downgrade(buf, len, nil_array_depth, out, out_len) < 0) return -1;
 
     /* Marker-level downgrade is done; some commands additionally need a
@@ -688,6 +687,11 @@ static void client_write_wbuf(Worker *w, ClientConn *client) {
     }
     client->wbuf_off += (int)n;
     if (client->wbuf_off >= client->wbuf_len) {
+        /* QUIT's +OK, written out after everything owed before it. */
+        if (client->close_after_reply) {
+            close_client(w, client);
+            return;
+        }
         client->wbuf_len = 0;
         client->wbuf_off = 0;
         if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
@@ -697,6 +701,43 @@ static void client_write_wbuf(Worker *w, ClientConn *client) {
         client->using_pbuf = 0;
         client->pbuf_len = 0;
     }
+}
+
+/* QUIT: answers +OK and closes this client's connection once the reply is
+ * written out. Only the client side closes: the backend connections it was
+ * using go back to their pools or are torn down by close_client() as on any
+ * disconnect. Run as soon as it's read, like Valkey: never queued inside
+ * MULTI, and allowed to a RESP2 subscriber. Anything pipelined after it is
+ * never read. Every reply owed for earlier commands is written first: the
+ * multiplexed ones by the mux barrier (QUIT never multiplexes), those still
+ * owed on a subscription connection by holding QUIT back until they're in
+ * obuf, and obuf itself goes out before wbuf (handle_client_writable()). */
+static void client_quit(Worker *w, ClientConn *client, int argc, int total_cmd_len) {
+    static const char OK[] = "+OK\r\n";
+    if (client->sub_inflight && pubsub_hold_before_cmd(w, client)) return;
+    client->total_cmd_len = total_cmd_len;
+    cmdlog_begin(w, client, "QUIT", CMD_CLASS_NO_SLOT, POOL_NORMAL, argc);
+    client->last_interaction = time(NULL);
+    record_last_cmd(client, "QUIT", "", 0);
+    if (client->wbuf_cap < (int)sizeof(OK) - 1) {
+        char *tmp = realloc(client->wbuf, sizeof(OK));
+        if (!tmp) {
+            close_client(w, client);
+            return;
+        }
+        client->wbuf = tmp;
+        client->wbuf_cap = (int)sizeof(OK);
+    }
+    memcpy(client->wbuf, OK, sizeof(OK) - 1);
+    client->wbuf_len = (int)sizeof(OK) - 1;
+    client->wbuf_off = 0;
+    client->hbuf_len = 0;
+    client->pbuf_len = 0;
+    client->using_pbuf = 0;
+    client->close_after_reply = 1;
+    client->state = CS_WRITING_RESP;
+    fd_unwatch(w, client->fd, EL_READABLE);
+    fd_watch(w, client->fd, EL_WRITABLE);
 }
 
 /* ── inline protocol ────────────────────────────────────────────────── */
@@ -1037,7 +1078,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
             if (r < 0) return;
             if (r == 0) continue; /* need the rest of the line, or nothing to run */
         }
-        consumed = resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, &key, &keylen, &argc, &total_cmd_len);
+        consumed =
+            resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, &key, &keylen, &argc, &total_cmd_len);
         if (consumed != 0) break;
         /* consumed==0: header incomplete, keep draining the socket */
     }
@@ -1067,6 +1109,11 @@ static void client_process_input(Worker *w, ClientConn *client) {
         return;
     }
     client->mux_cmd = mux_ok;
+
+    if (!strcmp(cmd, "QUIT")) {
+        client_quit(w, client, argc, total_cmd_len);
+        return;
+    }
 
     PoolType pt = route_command(client, cmd);
     /* A RESP3 subscriber's command taking the usual route: the replies it
