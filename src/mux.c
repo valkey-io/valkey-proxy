@@ -339,8 +339,10 @@ static const char *MUX_SPECIAL_KEY_CMDS[] = {"MEMORY", "OBJECT", "XGROUP", "XINF
  * before route_command(), since a barrier re-parses the command later. */
 int client_can_mux(const ClientConn *client, const char *cmd, int total_cmd_len) {
     if (!g_config.backend_multiplexing) return 0;
+    /* Unsent subscription output (obuf) must go before this command's
+     * reply, which the one-at-a-time path makes sure of. */
     if (client->acl_authenticated || client->in_transaction || client->in_subscribe || client->fanout_ctx ||
-        client->sub_fences_pending)
+        client->sub_fences_pending || client->obuf_len > 0)
         return 0;
     if (!cmd_is_supported(cmd)) return 0;
     PoolType pt = cmd_get_pool_type(cmd);
@@ -553,7 +555,7 @@ void mux_client_flush(Worker *w, ClientConn *client) {
         client->wbuf_off += (int)n;
     }
     client->wbuf_off = client->wbuf_len = 0;
-    fd_unwatch(w, client->fd, EL_WRITABLE);
+    if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
     mux_client_resume(w, client);
 }
 

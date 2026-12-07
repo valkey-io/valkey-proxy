@@ -32,6 +32,7 @@ void cmdlog_begin(Worker *w, ClientConn *client, const char *cmd, CmdClass cls, 
     (void)w;
     CmdLog *l = &client->cmdlog;
     l->active = 0;
+    l->sub_path = pt == POOL_SUBSCRIPTION;
     if (!log_enabled(LOG_LVL_DEBUG)) return;
     l->active = 1;
     l->start_us = mono_us();

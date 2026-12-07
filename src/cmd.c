@@ -361,16 +361,21 @@ void str_toupper(char *s) {
     for (; *s; s++) *s = (char)toupper((unsigned char)*s);
 }
 
+/* What a RESP3 subscriber still sends to its subscription connection. */
+static const char *SUB_PATH_CMDS[] = {"SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "PING", NULL};
+
 /* Inside MULTI every command goes to txn_dispatch() (see client.c), which
  * owns all transaction state, so nothing here may change state then -- not
  * even a SUBSCRIBE, which the transaction rejects. */
 PoolType route_command(ClientConn *client, const char *cmd) {
     if (client->in_transaction) return cmd_get_pool_type(cmd);
     /* in_subscribe follows the backend's confirmations (see pubsub.c). A
-     * RESP3 subscriber may publish like any client; a RESP2 one is refused
-     * in handle_pubsub_cmd(), as on Valkey. */
+     * RESP3 subscriber may run any command, as on Valkey: only the
+     * subscription commands and PING go to its subscription connection,
+     * everything else is routed like any client's. A RESP2 subscriber's
+     * other commands are refused in handle_pubsub_cmd(). */
     if (client->in_subscribe) {
-        if (client->resp == 3 && !strcmp(cmd, "PUBLISH")) return cmd_get_pool_type(cmd);
+        if (client->resp == 3 && !cmd_in_list(cmd, SUB_PATH_CMDS)) return cmd_get_pool_type(cmd);
         return POOL_SUBSCRIPTION;
     }
     return cmd_get_pool_type(cmd);

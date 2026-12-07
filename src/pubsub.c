@@ -156,34 +156,12 @@ static int is_sub_fence_reply(const char *buf, int len) {
     return len == n && (buf[0] == '*' || buf[0] == '>') && !memcmp(buf + 1, exp + 1, (size_t)n - 1);
 }
 
-/* Appends data to the client's output behind any relayed message still
- * unsent, and arms it for writing. Returns -1 out of memory. */
-static int sub_client_append(Worker *w, ClientConn *cl, const char *data, int len) {
-    if (cl->wbuf_off > 0) {
-        int pending = cl->wbuf_len - cl->wbuf_off;
-        if (pending > 0) memmove(cl->wbuf, cl->wbuf + cl->wbuf_off, (size_t)pending);
-        cl->wbuf_len = pending > 0 ? pending : 0;
-        cl->wbuf_off = 0;
-    }
-    if (cl->wbuf_cap < cl->wbuf_len + len) {
-        int nc = cl->wbuf_len + len + 4096;
-        char *tmp = realloc(cl->wbuf, (size_t)nc);
-        if (!tmp) return -1;
-        cl->wbuf = tmp;
-        cl->wbuf_cap = nc;
-    }
-    memcpy(cl->wbuf + cl->wbuf_len, data, (size_t)len);
-    cl->wbuf_len += len;
-    cl->state = CS_WRITING_RESP;
-    fd_watch(w, cl->fd, EL_WRITABLE);
-    return 0;
-}
-
 /* The current command (whole in hbuf[0..cmdlen), see need_whole in
- * client.c) is done with: get ready for the next one. */
+ * client.c) is done with: get ready for the next one. Its reply, like
+ * everything else of the subscription path, goes out through obuf. */
 static void sub_cmd_done(Worker *w, ClientConn *cl) {
     cl->hbuf_len = 0;
-    if (cl->state != CS_WRITING_RESP) cl->state = CS_READING_HDR;
+    cl->state = CS_READING_HDR;
     fd_watch(w, cl->fd, EL_READABLE);
 }
 
@@ -207,7 +185,7 @@ static int sub_hold_for_inflight(Worker *w, ClientConn *cl, int cmdlen, const Po
  * after every reply still owed to the client. */
 static void sub_reply_local(Worker *w, ClientConn *cl, int cmdlen, const char *reply, int len) {
     if (sub_hold_for_inflight(w, cl, cmdlen, NULL)) return;
-    if (sub_client_append(w, cl, reply, len) < 0) {
+    if (client_obuf_append(w, cl, reply, len) < 0) {
         close_client(w, cl);
         return;
     }
@@ -224,14 +202,8 @@ static void sub_reply_error(Worker *w, ClientConn *cl, int cmdlen, const char *e
 #define SUB_RESP2_ONLY_ALLOWED \
     "only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
 
-/* CLIENT LIST from a subscribed client. Valkey refuses it in RESP2; the
- * proxy refuses it in RESP3 too, since its own list can't be sent from
- * subscribe mode. Going to the backend instead would list the backend's
- * clients once the sub_conn speaks RESP3. */
-void handle_subscribed_client_list(Worker *w, ClientConn *client) {
-    const char *err = client->resp == 3 ? "CLIENT LIST is not supported while subscribed"
-                                        : "Can't execute 'client|list': " SUB_RESP2_ONLY_ALLOWED;
-    sub_reply_error(w, client, client->hbuf_len, err);
+int pubsub_hold_before_cmd(Worker *w, ClientConn *client) {
+    return sub_hold_for_inflight(w, client, client->hbuf_len, NULL);
 }
 
 /* What a RESP2 subscriber may still run, as on Valkey (QUIT and RESET
@@ -351,13 +323,6 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             continue;
         }
 
-        int pending = cl->wbuf_len - cl->wbuf_off;
-        if (cl->wbuf_off > 0) {
-            if (pending > 0) memmove(cl->wbuf, cl->wbuf + cl->wbuf_off, (size_t)pending);
-            cl->wbuf_len = pending > 0 ? pending : 0;
-            cl->wbuf_off = 0;
-        }
-
         /* Once this sub_conn has been (lazily) upgraded to RESP3 -- which
          * can happen independently of what this particular client asked
          * for, see resp3_conn_needs_upgrade() in hello.c -- everything the
@@ -368,8 +333,9 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
          * it's correct regardless of which of these Valkey push-encodes. A
          * RESP3 subscriber (cl->resp==3) gets it straight through.
          * Anything else that isn't an error is the reply to a PING (the only
-         * other command a RESP2 subscriber can send, see handle_pubsub_cmd()),
-         * which a RESP3 sub_conn sends in its RESP3-client form. */
+         * other command a subscriber sends here, see route_command() and
+         * handle_pubsub_cmd()), which a RESP3 sub_conn sends in its
+         * RESP3-client form. */
         const char *frame = conn->rbuf + off;
         const char *out = frame;
         int out_len = rlen;
@@ -391,20 +357,14 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             cl->in_subscribe = client_sub_total(cl) > 0;
         }
 
-        if (cl->wbuf_cap < cl->wbuf_len + out_len) {
-            int nc = cl->wbuf_len + out_len + 4096;
-            char *tmp = realloc(cl->wbuf, (size_t)nc);
-            if (!tmp) {
-                free(converted);
-                close_client(w, cl);
-                return;
-            }
-            cl->wbuf = tmp;
-            cl->wbuf_cap = nc;
-        }
-        memcpy(cl->wbuf + cl->wbuf_len, out, (size_t)out_len);
-        cl->wbuf_len += out_len;
+        /* Into obuf, not wbuf: a RESP3 subscriber may have another command
+         * in flight, whose reply wbuf is kept for (see ClientConn). */
+        int rc = client_obuf_append(w, cl, out, out_len);
         free(converted);
+        if (rc < 0) {
+            close_client(w, cl);
+            return;
+        }
         off += rlen;
     }
 
@@ -415,13 +375,11 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
     }
 
     /* May destroy conn. Input was held while the fences were out (see
-     * client_wants_input() in client.c); either path below resumes it. */
-    if (fences_done) sub_fences_done(w, cl);
-
-    if (cl->wbuf_len > 0) {
-        cl->state = CS_WRITING_RESP;
-        fd_watch(w, cl->fd, EL_WRITABLE);
-    } else if (fences_done) {
+     * client_wants_input() in client.c): resume it. Nothing else of the
+     * client's is in flight then, so it is reading. Otherwise the client's
+     * state is left alone: it may be waiting on another command's reply. */
+    if (fences_done) {
+        sub_fences_done(w, cl);
         cl->state = CS_READING_HDR;
         fd_watch(w, cl->fd, EL_READABLE);
     }
@@ -509,7 +467,8 @@ static PoolConn *sub_conn_get(Worker *w, ClientConn *client, int ni) {
     return conn;
 }
 
-/* Where global (P)(UN)SUBSCRIBE, PING and (RESP3) other commands go: the
+/* Where global (P)(UN)SUBSCRIBE, PING and a RESP2 subscriber's refused
+ * commands go: the
  * connection holding the client's channels and patterns, else the one with
  * replies still owed, else any, else a new one on the first primary. */
 static int sub_home_node(Worker *w, const ClientConn *cl) {
@@ -528,11 +487,12 @@ static int sub_home_node(Worker *w, const ClientConn *cl) {
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen) {
     (void)key;
     (void)keylen;
-    /* Every command a subscribed client sends comes here (see
-     * route_command()). A RESP2 sub_conn would refuse the ones a RESP2
-     * subscriber may not run, but a RESP3 one runs them all, and the proxy
-     * upgrades sub_conns to RESP3 as soon as any client uses HELLO 3 -- so
-     * the refusal is made here, whichever the sub_conn speaks. */
+    /* Every command a RESP2 subscriber sends comes here, but only the
+     * subscription commands and PING of a RESP3 one (see route_command()).
+     * A RESP2 sub_conn would refuse the ones a RESP2 subscriber may not run,
+     * but a RESP3 one runs them all, and the proxy upgrades sub_conns to
+     * RESP3 as soon as any client uses HELLO 3 -- so the refusal is made
+     * here, whichever the sub_conn speaks. */
     if (client->in_subscribe && client->resp == 2 && !cmd_in_list(cmd, SUB_RESP2_ALLOWED_CMDS)) {
         char err[300];
         sub_resp2_refusal(client, cmdlen, cmd, err, (int)sizeof(err));

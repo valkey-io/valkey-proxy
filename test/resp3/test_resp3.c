@@ -1,4 +1,5 @@
 #include "test_common.h"
+#include <sys/time.h>
 
 /*
  * RESP3 support integration tests.
@@ -32,6 +33,255 @@
  * triggered RESP2 first. Within this file itself, the "before" checks all
  * happen on a connection opened before the probe.
  */
+
+/* ── a RESP3 subscriber runs any command, as on Valkey ───────────────────
+ * Only (P)(UN)SUBSCRIBE and PING go to its subscription connection; every
+ * other command is routed like any client's (single-key by slot, multi-key
+ * split, fan-out aggregated, answered locally), with replies in command
+ * order and pushed messages kept whole between them. */
+
+/* One key per hash tag: slots 15495 / 3300 / 7365, i.e. one per primary
+ * of a three-primary cluster, so most can't be on the first one. */
+static const char *ANY_KEYS[] = {"tc:resp3:any:{a}", "tc:resp3:any:{b}", "tc:resp3:any:{c}"};
+#define ANY_NKEYS 3
+#define ANY_CHAN "tc:resp3:any"
+
+/* So a missing reply fails the check instead of hanging the suite. */
+static void any_set_timeout(int fd) {
+    struct timeval tv = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+static int any_write(int fd, const char *s) {
+    return fd >= 0 && write(fd, s, strlen(s)) == (ssize_t)strlen(s);
+}
+
+/* A RESP3 connection subscribed to ANY_CHAN, or -1. */
+static int any_subscriber(const char *host, int port) {
+    char raw[4096];
+    int fd = proxy_connect(host, port);
+    if (fd < 0) return -1;
+    any_set_timeout(fd);
+    int n = resp_send_raw_reply(fd, raw, sizeof(raw), 2, "HELLO", "3");
+    if (n <= 0 || raw[0] != '%') goto bad;
+    n = resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SUBSCRIBE", ANY_CHAN);
+    if (n <= 0 || raw[0] != '>' || !strstr(raw, "subscribe")) goto bad;
+    return fd;
+bad:
+    close(fd);
+    return -1;
+}
+
+static void any_publish(const char *host, int port, const char *chan, const char *msg) {
+    char r[256];
+    int fd = proxy_connect(host, port);
+    if (fd < 0) return;
+    any_set_timeout(fd);
+    proxy_cmd(fd, r, sizeof(r), 3, "PUBLISH", chan, msg);
+    close(fd);
+}
+
+static void run_resp3_subscriber_any_cmd_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n--- RESP3 subscriber: any command ---\n");
+    char raw[65536];
+    char r[1024];
+    int n;
+
+    int s = any_subscriber(host, port);
+    CHECK(s >= 0, "RESP3 subscriber: HELLO 3 + SUBSCRIBE", pass, fail);
+    if (s < 0) return;
+
+    /* ── single-key commands go to the key's node, not the subscription
+     * connection's: no -MOVED whichever node owns the key ── */
+    int ok = 1;
+    for (int i = 0; i < ANY_NKEYS; i++) {
+        n = resp_send_raw_reply(s, raw, sizeof(raw), 3, "SET", ANY_KEYS[i], ANY_KEYS[i]);
+        ok = ok && n > 0 && !strcmp(raw, "+OK\r\n");
+    }
+    CHECK(ok, "RESP3 subscriber: SET on keys of every primary: +OK", pass, fail);
+    ok = 1;
+    for (int i = 0; i < ANY_NKEYS; i++) {
+        char want[128];
+        snprintf(want, sizeof(want), "$%zu\r\n%s\r\n", strlen(ANY_KEYS[i]), ANY_KEYS[i]);
+        n = resp_send_raw_reply(s, raw, sizeof(raw), 2, "GET", ANY_KEYS[i]);
+        ok = ok && n > 0 && !strcmp(raw, want);
+    }
+    CHECK(ok, "RESP3 subscriber: GET on keys of every primary: the value, no -MOVED", pass, fail);
+
+    /* ── multi-key commands are split across nodes again ── */
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 7, "MSET", ANY_KEYS[0], "m0", ANY_KEYS[1], "m1", ANY_KEYS[2], "m2");
+    CHECK(n > 0 && !strcmp(raw, "+OK\r\n"), "RESP3 subscriber: cross-node MSET: +OK", pass, fail);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 4, "MGET", ANY_KEYS[0], ANY_KEYS[1], ANY_KEYS[2]);
+    CHECK(n > 0 && !strcmp(raw, "*3\r\n$2\r\nm0\r\n$2\r\nm1\r\n$2\r\nm2\r\n"),
+          "RESP3 subscriber: cross-node MGET: every value, in order", pass, fail);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 4, "EXISTS", ANY_KEYS[0], ANY_KEYS[1], ANY_KEYS[2]);
+    CHECK(n > 0 && !strcmp(raw, ":3\r\n"), "RESP3 subscriber: cross-node EXISTS: :3", pass, fail);
+
+    /* ── fan-out commands are aggregated over every primary: the same
+     * answer a client that isn't subscribed gets ── */
+    {
+        /* With --cluster, one more subscriber on every primary, straight to
+         * the node: only the aggregate over all of them counts them all. */
+        int direct[16], ndirect = 0;
+        for (int i = 0; i < test_cluster_node_count() && ndirect < 16; i++) {
+            int nport, replica;
+            const char *nh = test_cluster_node(i, &nport, &replica);
+            if (replica) continue;
+            int fd = proxy_connect(nh, nport);
+            if (fd < 0) continue;
+            any_set_timeout(fd);
+            n = resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SUBSCRIBE", ANY_CHAN);
+            if (n > 0)
+                direct[ndirect++] = fd;
+            else
+                close(fd);
+        }
+        int plain = proxy_connect(host, port);
+        any_set_timeout(plain);
+        resp_send_raw_reply(plain, raw, sizeof(raw), 2, "HELLO", "3");
+        char want[4096];
+        n = resp_send_raw_reply(plain, want, sizeof(want), 3, "PUBSUB", "NUMSUB", ANY_CHAN);
+        int got = resp_send_raw_reply(s, raw, sizeof(raw), 3, "PUBSUB", "NUMSUB", ANY_CHAN);
+        CHECK(n > 0 && got == n && !memcmp(raw, want, (size_t)n),
+              "RESP3 subscriber: PUBSUB NUMSUB is the aggregate a plain client gets", pass, fail);
+        if (ndirect > 0) {
+            char cnt[32];
+            snprintf(cnt, sizeof(cnt), ":%d\r\n", ndirect + 1);
+            CHECK(got > 0 && strstr(raw, cnt), "RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary",
+                  pass, fail);
+        } else {
+            SKIP("RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary");
+        }
+        n = resp_send_raw_reply(plain, want, sizeof(want), 1, "DBSIZE");
+        got = resp_send_raw_reply(s, raw, sizeof(raw), 1, "DBSIZE");
+        CHECK(n > 0 && raw[0] == ':' && got == n && !memcmp(raw, want, (size_t)n),
+              "RESP3 subscriber: DBSIZE is the cluster-wide sum", pass, fail);
+        for (int i = 0; i < ndirect; i++) close(direct[i]);
+        if (plain >= 0) close(plain);
+    }
+
+    /* ── local answers and errors ── */
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 2, "CLIENT", "INFO");
+    CHECK(n > 0 && (raw[0] == '=' || raw[0] == '$') && strstr(raw, " sub=1 ") && strstr(raw, " resp=3"),
+          "RESP3 subscriber: CLIENT INFO answered by the proxy (sub=1, resp=3)", pass, fail);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 1, "TC-NO-SUCH-CMD");
+    CHECK(n > 0 && raw[0] == '-', "RESP3 subscriber: unsupported command gets an error", pass, fail);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 1, "PING");
+    CHECK(n > 0 && !strcmp(raw, "+PONG\r\n"), "RESP3 subscriber: PING after the error still +PONG", pass, fail);
+
+    /* ── a transaction ── */
+    resp_send_raw_reply(s, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(s, raw, sizeof(raw), 3, "SET", ANY_KEYS[1], "tx");
+    resp_send_raw_reply(s, raw, sizeof(raw), 2, "GET", ANY_KEYS[1]);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 1, "EXEC");
+    CHECK(n > 0 && !strcmp(raw, "*2\r\n+OK\r\n$2\r\ntx\r\n"), "RESP3 subscriber: MULTI / SET / GET / EXEC", pass, fail);
+
+    /* ── a message pushed while another command is in flight arrives whole,
+     * and that command's reply still follows: BLPOP blocks, a message is
+     * published, then the list is pushed to ── */
+    {
+        char list[64];
+        snprintf(list, sizeof(list), "%s:list", ANY_KEYS[2]);
+        proxy_cmd(s, r, sizeof(r), 2, "DEL", list);
+        const char *args[] = {"BLPOP", list, "5"};
+        int lens[] = {5, (int)strlen(list), 1};
+        ok = resp_send_raw(s, 3, args, lens) == 0;
+        usleep(200 * 1000); /* BLPOP is blocked by now */
+        any_publish(host, port, ANY_CHAN, "during-blpop");
+        usleep(100 * 1000);
+        int other = proxy_connect(host, port);
+        any_set_timeout(other);
+        proxy_cmd(other, r, sizeof(r), 3, "LPUSH", list, "popped");
+        n = ok ? read_raw_reply(s, raw, sizeof(raw)) : -1;
+        CHECK(n > 0 && raw[0] == '>' && strstr(raw, "$7\r\nmessage\r\n") && strstr(raw, "during-blpop"),
+              "RESP3 subscriber: message published during BLPOP is pushed whole", pass, fail);
+        n = ok ? read_raw_reply(s, raw, sizeof(raw)) : -1;
+        char want[160];
+        snprintf(want, sizeof(want), "*2\r\n$%zu\r\n%s\r\n$6\r\npopped\r\n", strlen(list), list);
+        CHECK(n > 0 && !strcmp(raw, want), "RESP3 subscriber: then BLPOP's own reply", pass, fail);
+        proxy_cmd(other, r, sizeof(r), 2, "DEL", list);
+        if (other >= 0) close(other);
+    }
+
+    /* ── pipelined: subscription-path and routed commands interleaved,
+     * every reply in command order ── */
+    {
+        char p[1024];
+        int len = snprintf(p, sizeof(p),
+                           "*1\r\n$4\r\nPING\r\n"
+                           "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n"
+                           "*2\r\n$9\r\nSUBSCRIBE\r\n$15\r\ntc:resp3:any:p2\r\n"
+                           "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n"
+                           "*2\r\n$11\r\nUNSUBSCRIBE\r\n$15\r\ntc:resp3:any:p2\r\n"
+                           "*3\r\n$4\r\nMGET\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n"
+                           "*2\r\n$4\r\nPING\r\n$4\r\nlast\r\n",
+                           strlen(ANY_KEYS[1]), ANY_KEYS[1], strlen(ANY_KEYS[2]), ANY_KEYS[2], strlen(ANY_KEYS[0]),
+                           ANY_KEYS[0], strlen(ANY_KEYS[2]), ANY_KEYS[2]);
+        ok = len > 0 && len < (int)sizeof(p) && any_write(s, p);
+        const char *want[] = {"+PONG\r\n",
+                              "$2\r\ntx\r\n",
+                              ">3\r\n$9\r\nsubscribe\r\n$15\r\ntc:resp3:any:p2\r\n:2\r\n",
+                              "$2\r\nm2\r\n",
+                              ">3\r\n$11\r\nunsubscribe\r\n$15\r\ntc:resp3:any:p2\r\n:1\r\n",
+                              "*2\r\n$2\r\nm0\r\n$2\r\nm2\r\n",
+                              "$4\r\nlast\r\n"};
+        int in_order = ok;
+        for (int i = 0; i < 7 && in_order; i++) {
+            n = read_raw_reply(s, raw, sizeof(raw));
+            if (n <= 0 || strcmp(raw, want[i])) {
+                printf("    reply %d: got %.80s\n", i, n > 0 ? raw : "(none)");
+                in_order = 0;
+            }
+        }
+        CHECK(in_order, "RESP3 subscriber: pipelined PING/GET/SUBSCRIBE/GET/UNSUBSCRIBE/MGET/PING in order", pass,
+              fail);
+    }
+
+    /* ── still subscribed after all that ── */
+    any_publish(host, port, ANY_CHAN, "after-all");
+    n = read_raw_reply(s, raw, sizeof(raw));
+    CHECK(n > 0 && raw[0] == '>' && strstr(raw, "after-all"), "RESP3 subscriber: still receives messages afterwards",
+          pass, fail);
+
+    /* ── many messages while routed commands run: every one arrives, and
+     * every reply is the right one ── */
+    {
+        const int NMSG = 200;
+        int pub = proxy_connect(host, port);
+        any_set_timeout(pub);
+        char p[256];
+        int plen = snprintf(p, sizeof(p), "*3\r\n$7\r\nPUBLISH\r\n$%zu\r\n%s\r\n$5\r\nburst\r\n", strlen(ANY_CHAN),
+                            ANY_CHAN);
+        int okw = 1;
+        for (int i = 0; i < NMSG && okw; i++) okw = write(pub, p, (size_t)plen) == plen;
+        char g[128];
+        int glen = snprintf(g, sizeof(g), "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n", strlen(ANY_KEYS[0]), ANY_KEYS[0]);
+        for (int i = 0; i < 20 && okw; i++) okw = write(s, g, (size_t)glen) == glen;
+        int msgs = 0, gets = 0, bad = 0;
+        while (okw && (msgs < NMSG || gets < 20)) {
+            n = read_raw_reply(s, raw, sizeof(raw));
+            if (n <= 0) break;
+            if (raw[0] == '>' && strstr(raw, "burst"))
+                msgs++;
+            else if (!strcmp(raw, "$2\r\nm0\r\n"))
+                gets++;
+            else
+                bad++;
+        }
+        for (int i = 0; i < NMSG; i++) resp_skip_reply(pub);
+        if (pub >= 0) close(pub);
+        printf("    messages %d/%d, GET replies %d/20, other %d\n", msgs, NMSG, gets, bad);
+        CHECK(okw && msgs == NMSG && gets == 20 && bad == 0,
+              "RESP3 subscriber: messages and GET replies interleave whole", pass, fail);
+    }
+
+    /* ── once unsubscribed, the same connection works as before ── */
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 2, "UNSUBSCRIBE", ANY_CHAN);
+    CHECK(n > 0 && raw[0] == '>' && strstr(raw, ":0\r\n"), "RESP3 subscriber: UNSUBSCRIBE to zero", pass, fail);
+    n = resp_send_raw_reply(s, raw, sizeof(raw), 4, "DEL", ANY_KEYS[0], ANY_KEYS[1], ANY_KEYS[2]);
+    CHECK(n > 0 && !strcmp(raw, ":3\r\n"), "RESP3 client after UNSUBSCRIBE: cross-node DEL :3", pass, fail);
+    close(s);
+}
 
 void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== RESP3 Support Tests ===\n");
@@ -519,11 +769,20 @@ void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
 
         int s3 = proxy_connect(host, port);
         if (s3 >= 0) {
+            any_set_timeout(s3);
             resp_send_raw_reply(s3, raw, sizeof(raw), 2, "HELLO", "3");
             resp_send_raw_reply(s3, raw, sizeof(raw), 2, "SUBSCRIBE", "tc:resp3:cl");
-            n = resp_send_raw_reply(s3, raw, sizeof(raw), 2, "CLIENT", "LIST");
-            CHECK(n > 0 && strstr(raw, "-ERR CLIENT LIST is not supported while subscribed"),
-                  "RESP3 subscriber: CLIENT LIST refused, not the backend's list", pass, fail);
+            /* The proxy's own list, not the backend's: it shows this
+             * client, under its proxy id, subscribed to one channel. */
+            n = resp_send_raw_reply(s3, raw, sizeof(raw), 2, "CLIENT", "ID");
+            long long id = (n > 0 && raw[0] == ':') ? atoll(raw + 1) : -1;
+            char idbuf[32];
+            snprintf(idbuf, sizeof(idbuf), "%lld", id);
+            char want[64];
+            snprintf(want, sizeof(want), "id=%lld ", id);
+            n = resp_send_raw_reply(s3, raw, sizeof(raw), 4, "CLIENT", "LIST", "ID", idbuf);
+            CHECK(id > 0 && n > 0 && raw[0] == '=' && strstr(raw, want) && strstr(raw, " sub=1 "),
+                  "RESP3 subscriber: CLIENT LIST answered by the proxy", pass, fail);
             n = resp_send_raw_reply(s3, raw, sizeof(raw), 1, "PING");
             CHECK(n > 0 && !strcmp(raw, "+PONG\r\n"), "RESP3 subscriber: PING answers +PONG", pass, fail);
             close(s3);
@@ -560,6 +819,8 @@ void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
               "RESP2 subscriber on a RESP3 sub_conn: pipelined refusal comes in order", pass, fail);
         if (s2 >= 0) close(s2);
     }
+
+    run_resp3_subscriber_any_cmd_tests(host, port, pass, fail);
 
     /* CLIENT LIST is a verbatim string over RESP3, like Valkey */
     n = resp_send_raw_reply(fd3, raw, sizeof(raw), 4, "CLIENT", "LIST", "ID", "999999999");

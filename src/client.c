@@ -10,30 +10,50 @@ static void log_if_oom(const ClientConn *client, const char *msg) {
               (unsigned long long)client->id, client->cmdlog.active ? client->cmdlog.name : "?");
 }
 
-void client_send_error(Worker *w, ClientConn *client, const char *msg) {
-    log_if_oom(client, msg);
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
-    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    /* Replies to earlier multiplexed commands still owed: get in line. */
-    if (client_mux_busy(client)) {
-        mux_queue_error(client, buf, n);
-        return;
+/* Stores data[0..len) at the end of obuf. -1 out of memory. */
+static int client_obuf_put(ClientConn *client, const char *data, int len) {
+    if (client->obuf_cap < client->obuf_len + len) {
+        int nc = client->obuf_len + len + 4096;
+        char *tmp = realloc(client->obuf, (size_t)nc);
+        if (!tmp) return -1;
+        client->obuf = tmp;
+        client->obuf_cap = nc;
     }
-    cmdlog_on_write(client, buf, n);
-    ssize_t wr = write(client->fd, buf, (size_t)n);
-    (void)wr;
-    (void)w;
+    memcpy(client->obuf + client->obuf_len, data, (size_t)len);
+    client->obuf_len += len;
+    return 0;
+}
+
+int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len) {
+    if (client_obuf_put(client, data, len) < 0) return -1;
+    fd_watch(w, client->fd, EL_WRITABLE);
+    return 0;
 }
 
 void client_send_raw(ClientConn *client, const char *reply, int len) {
+    /* Replies to earlier multiplexed commands still owed: get in line. */
     if (client_mux_busy(client)) {
         mux_queue_error(client, reply, len);
         return;
     }
     cmdlog_on_write(client, reply, len);
+    /* Subscription output still unsent: go behind it, never inside one of
+     * its frames. obuf is already watched for writing. */
+    if (client->obuf_len > 0) {
+        (void)client_obuf_put(client, reply, len);
+        return;
+    }
     ssize_t wr = write(client->fd, reply, (size_t)len);
     (void)wr;
+}
+
+void client_send_error(Worker *w, ClientConn *client, const char *msg) {
+    (void)w;
+    log_if_oom(client, msg);
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    client_send_raw(client, buf, n);
 }
 
 void client_send_crossslot(ClientConn *client) {
@@ -226,6 +246,7 @@ void close_client(Worker *w, ClientConn *client) {
     client_unqueue_buffered_input(w, client);
     atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
     free(client->wbuf);
+    free(client->obuf);
     free(client->pbuf);
     free(client->qbuf);
 #ifdef USE_TLS
@@ -604,19 +625,60 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
 }
 
 /* ── client writable: flush response buffer ─────────────────────────── */
+/* Writes obuf out one batch at a time (each the whole of obuf when it
+ * starts, so it ends on a frame boundary), letting a reply waiting in wbuf
+ * go between batches. Returns 1 when obuf is empty or yields to wbuf, 0 if
+ * the socket is full, -1 if the client was closed. */
+static int client_obuf_flush(Worker *w, ClientConn *client) {
+    while (client->obuf_len > 0) {
+        if (client->obuf_off == 0) client->obuf_mark = client->obuf_len;
+        while (client->obuf_off < client->obuf_mark) {
+            const char *p = client->obuf + client->obuf_off;
+            int left = client->obuf_mark - client->obuf_off;
+            /* Pushed messages aren't the reply of a command logged as
+             * going elsewhere. */
+            if (client->cmdlog.sub_path) cmdlog_on_write(client, p, left);
+            ssize_t n = write(client->fd, p, (size_t)left);
+            if (n < 0) {
+                if (errno == EAGAIN) return 0;
+                close_client(w, client);
+                return -1;
+            }
+            client->obuf_off += (int)n;
+        }
+        int rest = client->obuf_len - client->obuf_mark;
+        if (rest > 0) memmove(client->obuf, client->obuf + client->obuf_mark, (size_t)rest);
+        client->obuf_len = rest;
+        client->obuf_off = client->obuf_mark = 0;
+        if (client->wbuf_off < client->wbuf_len) return 1;
+    }
+    return 1;
+}
+
+static void client_write_wbuf(Worker *w, ClientConn *client);
+
 void handle_client_writable(Worker *w, ClientConn *client) {
+    int fd = client->fd;
+    /* Subscription output goes first: it holds nothing owed for a later
+     * command than wbuf's (see pubsub_hold_before_cmd()). */
+    if (client->obuf_len > 0 && client->wbuf_off == 0 && client_obuf_flush(w, client) <= 0) return;
     /* Every one-command-at-a-time reply is written in CS_WRITING_RESP;
      * anything else is multiplexed replies, written while input continues. */
     if (client->state != CS_WRITING_RESP) {
         mux_client_flush(w, client);
-        return;
-    }
-    if (!client->wbuf || client->wbuf_len == 0) {
-        fd_unwatch(w, client->fd, EL_WRITABLE);
+    } else if (!client->wbuf || client->wbuf_len == 0) {
+        if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
         fd_watch(w, client->fd, EL_READABLE);
         client->state = CS_READING_HDR;
-        return;
+    } else {
+        client_write_wbuf(w, client);
     }
+    /* What's left of obuf after a batch yielded to wbuf: re-arming makes
+     * edge-triggered epoll report the socket writable again. */
+    if (w->client_map[fd] == client && client->obuf_len > 0) fd_watch(w, fd, EL_WRITABLE);
+}
+
+static void client_write_wbuf(Worker *w, ClientConn *client) {
     cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
     ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
     if (n < 0) {
@@ -628,7 +690,7 @@ void handle_client_writable(Worker *w, ClientConn *client) {
     if (client->wbuf_off >= client->wbuf_len) {
         client->wbuf_len = 0;
         client->wbuf_off = 0;
-        fd_unwatch(w, client->fd, EL_WRITABLE);
+        if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
         fd_watch(w, client->fd, EL_READABLE);
         client->state = CS_READING_HDR;
         client->hbuf_len = 0;
@@ -1007,6 +1069,9 @@ static void client_process_input(Worker *w, ClientConn *client) {
     client->mux_cmd = mux_ok;
 
     PoolType pt = route_command(client, cmd);
+    /* A RESP3 subscriber's command taking the usual route: the replies it
+     * still owes on its subscription connection come first. */
+    if (pt != POOL_SUBSCRIPTION && client->sub_inflight && pubsub_hold_before_cmd(w, client)) return;
     CmdClass cls = classify_command(cmd, pt);
     client->total_cmd_len = total_cmd_len;
     cmdlog_begin(w, client, cmd, cls, pt, argc);
@@ -1078,16 +1143,6 @@ static void client_process_input(Worker *w, ClientConn *client) {
     } else if (!strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE")) {
         int *n = !strcmp(cmd, "UNSUBSCRIBE") ? &client->sub_count : &client->psub_count;
         *n = (argc > 1 && *n > argc - 1) ? *n - (argc - 1) : 0;
-    }
-
-    if (client->in_subscribe && !strcmp(cmd, "CLIENT")) {
-        const char *sub;
-        int sublen;
-        if (resp_get_nth_arg(client->hbuf, client->hbuf_len, 1, &sub, &sublen) && sublen == 4 &&
-            !strncasecmp(sub, "LIST", 4)) {
-            handle_subscribed_client_list(w, client);
-            return;
-        }
     }
 
     if (!strcmp(cmd, "AUTH")) {
