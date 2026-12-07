@@ -695,8 +695,8 @@ static inline int backend_resp3_active_load(void) {
 }
 
 /* ── RESP protocol ──────────────────────────────────────────────────── */
-int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, char *key, int *keylen_out, int *argc_out,
-                      int *total_cmd_len_out);
+int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, const char **key_out, int *keylen_out,
+                      int *argc_out, int *total_cmd_len_out);
 int resp_response_len(const char *buf, int len);
 int resp_get_nth_arg(const char *buf, int len, int n, const char **out, int *out_len);
 int resp_extract_keys(const char *buf, int len, const char *cmd, const char **key_ptrs, int *key_lens, int max_keys);
