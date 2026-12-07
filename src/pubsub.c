@@ -206,8 +206,8 @@ int pubsub_hold_before_cmd(Worker *w, ClientConn *client) {
     return sub_hold_for_inflight(w, client, client->hbuf_len, NULL);
 }
 
-/* What a RESP2 subscriber may still run, as on Valkey (QUIT and RESET
- * aren't supported by the proxy at all). */
+/* What a RESP2 subscriber may still run, as on Valkey (QUIT never gets
+ * here, see client_quit() in client.c; RESET isn't supported). */
 static const char *SUB_RESP2_ALLOWED_CMDS[] = {"SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "PING", NULL};
 /* Commands Valkey names "<cmd>|<subcommand>" in that refusal. */
 static const char *SUB_CONTAINER_CMDS[] = {"ACL",      "CLIENT",  "CLUSTER", "COMMAND", "COMMANDLOG", "CONFIG",

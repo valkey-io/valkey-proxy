@@ -28,6 +28,7 @@ The list below covers every supported command.
 | `ECHO` | Answered by proxy |
 | `HELLO` | Answered by proxy, except the first HELLO 3 (RESP3 probe) and AUTH with a non-default user, which go to the backend. Reports mode standalone. |
 | `PING` | Answered by proxy |
+| `QUIT` | Answered by proxy: replies `+OK`, then closes the client's connection to the proxy once every earlier reply is written. Backend connections are not closed: pooled ones go back to their pools. Runs at once inside MULTI and for a RESP2 subscriber, as on Valkey |
 | `RESET` | Planned |
 
 ### Generic
@@ -502,7 +503,6 @@ These commands require the Search module (valkey-search) to be loaded on every b
 | `CLIENT TRACKINGINFO` | |
 | `CLIENT UNBLOCK` | |
 | `CLIENT UNPAUSE` | |
-| `QUIT` | |
 | `SELECT` | |
 | `MIGRATE` | |
 | `MOVE` | |

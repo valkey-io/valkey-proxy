@@ -162,6 +162,34 @@ static unsigned long long sum_pool_field(const char *s, const char *field) {
     return total;
 }
 
+/* Sends raw[0..len) on a new connection and reads until the proxy closes
+ * it, into out (NUL-terminated). Returns the bytes read, or -1 if the
+ * connection was still open after 3 seconds (or on any other error). */
+static int send_read_to_eof(const char *host, int port, const char *raw, char *out, int cap) {
+    int fd = proxy_connect(host, port);
+    if (fd < 0) return -1;
+    struct timeval tv = {3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int len = (int)strlen(raw), n = 0;
+    if (write(fd, raw, (size_t)len) != len) {
+        close(fd);
+        return -1;
+    }
+    for (;;) {
+        if (n >= cap - 1) break;
+        ssize_t got = read(fd, out + n, (size_t)(cap - 1 - n));
+        if (got == 0) {
+            out[n] = '\0';
+            close(fd);
+            return n;
+        }
+        if (got < 0) break;
+        n += (int)got;
+    }
+    close(fd);
+    return -1;
+}
+
 void run_general_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== General Tests ===\n");
 
@@ -1103,8 +1131,8 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     {
         static char slots[65536];
         int n = resp_send_raw_reply(fd, slots, sizeof(slots), 2, "CLUSTER", "SLOTS");
-        CHECK(n > 0 && slots[0] == '*' && strncmp(slots, "*0\r\n", 4) != 0,
-              "CLUSTER SLOTS: returns a non-empty array", pass, fail);
+        CHECK(n > 0 && slots[0] == '*' && strncmp(slots, "*0\r\n", 4) != 0, "CLUSTER SLOTS: returns a non-empty array",
+              pass, fail);
         CHECK(n > 0 && strstr(slots, ":0\r\n") && strstr(slots, ":16383\r\n"),
               "CLUSTER SLOTS: covers slot 0 and slot 16383", pass, fail);
         n = resp_send_raw_reply(fd, slots, sizeof(slots), 2, "cluster", "slots");
@@ -1622,6 +1650,58 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     if (mods_ok && compared == 0) mods_ok = strstr(info, "$7\r\nmodules\r\n*0\r\n") != NULL;
     CHECK(mods_ok, "HELLO: modules are the ones the backends have loaded", pass, fail);
     free(pools);
+
+    /* ── QUIT ────────────────────────────────────────────────────────── */
+    /* Answered by the proxy: +OK, then the client's connection to the proxy
+     * is closed after every earlier reply; anything pipelined after QUIT is
+     * never run. Backend connections stay up. */
+    {
+        char out[4096];
+        int n = send_read_to_eof(host, port, "*1\r\n$4\r\nQUIT\r\n", out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "+OK\r\n"), "QUIT: replies +OK and closes the connection", pass, fail);
+
+        n = send_read_to_eof(host, port, "*3\r\n$4\r\nquit\r\n$1\r\na\r\n$1\r\nb\r\n", out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "+OK\r\n"), "QUIT: extra arguments are ignored", pass, fail);
+
+        n = send_read_to_eof(host, port, "PING\r\nquit\r\nPING\r\n", out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "+PONG\r\n+OK\r\n"), "QUIT: inline, nothing after it runs", pass, fail);
+
+        n = send_read_to_eof(host, port,
+                             "*3\r\n$3\r\nSET\r\n$11\r\ntc:gn:quit1\r\n$1\r\nv\r\n"
+                             "*2\r\n$3\r\nGET\r\n$11\r\ntc:gn:quit1\r\n"
+                             "*1\r\n$4\r\nQUIT\r\n"
+                             "*3\r\n$3\r\nSET\r\n$11\r\ntc:gn:quit1\r\n$1\r\nw\r\n",
+                             out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "+OK\r\n$1\r\nv\r\n+OK\r\n"),
+              "QUIT: pipelined, earlier replies first, nothing after it runs", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "GET", "tc:gn:quit1");
+        CHECK(!strcmp(r, "v"), "QUIT: command pipelined after QUIT did not run", pass, fail);
+
+        /* Not queued inside MULTI: runs at once, and the transaction is
+         * discarded with the connection. */
+        n = send_read_to_eof(host, port,
+                             "*1\r\n$5\r\nMULTI\r\n"
+                             "*3\r\n$3\r\nSET\r\n$11\r\ntc:gn:quit1\r\n$1\r\nx\r\n"
+                             "*1\r\n$4\r\nQUIT\r\n",
+                             out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "+OK\r\n+QUEUED\r\n+OK\r\n"), "QUIT: inside MULTI runs at once", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "GET", "tc:gn:quit1");
+        CHECK(!strcmp(r, "v"), "QUIT: inside MULTI discards the transaction", pass, fail);
+
+        /* A RESP2 subscriber may QUIT; the SUBSCRIBE confirmation comes
+         * first. */
+        n = send_read_to_eof(host, port,
+                             "*2\r\n$9\r\nSUBSCRIBE\r\n$10\r\ntc:gn:quit\r\n"
+                             "*1\r\n$4\r\nQUIT\r\n",
+                             out, sizeof(out));
+        CHECK(n >= 0 && !strcmp(out, "*3\r\n$9\r\nsubscribe\r\n$10\r\ntc:gn:quit\r\n:1\r\n+OK\r\n"),
+              "QUIT: RESP2 subscriber gets +OK after the confirmation", pass, fail);
+
+        /* The proxy and its backend connections are unaffected. */
+        proxy_cmd(fd, r, sizeof(r), 1, "PING");
+        CHECK(!strcmp(r, "+PONG"), "QUIT: other clients keep working", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:quit1");
+    }
 
     for (int i = 0; i < _ntr; i++) printf("  [%s] %s\n", _tr[i].ok ? "PASS" : "FAIL", _tr[i].label);
 
