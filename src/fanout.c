@@ -1716,6 +1716,7 @@ void fanout_send_response(Worker *w, ClientConn *client, char *resp, int resp_le
 
 static char *fanout_agg_pubsub_channels(FanoutCtx *ctx, int *out_len);
 static char *fanout_agg_pubsub_numsub(FanoutCtx *ctx, int *out_len);
+static void pubsub_inspect_begin(Worker *w, ClientConn *client);
 
 void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     ClientConn *client = ctx->client;
@@ -1779,10 +1780,8 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
         resp = fanout_agg_pubsub_channels(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "NUMPAT")) {
         resp = fanout_agg_sum(ctx, &resp_len);
-    } else if (!strcmp(ctx->cmd, "NUMSUB") || !strcmp(ctx->cmd, "SHARDNUMSUB")) {
+    } else if (!strcmp(ctx->cmd, "NUMSUB")) {
         resp = fanout_agg_pubsub_numsub(ctx, &resp_len);
-    } else if (!strcmp(ctx->cmd, "SHARDCHANNELS")) {
-        resp = fanout_agg_array(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CMDINFO_ALL")) {
         resp = fanout_agg_command_info_all(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "CMDINFO_NAMED")) {
@@ -2368,85 +2367,90 @@ static char *fanout_agg_pubsub_channels(FanoutCtx *ctx, int *out_len) {
     return out;
 }
 
-/* Look up a channel name in a PUBSUB NUMSUB node response (alternating str/int pairs).
- * Returns the subscriber count for the channel, or 0 if not found. */
-static long long numsub_lookup(const char *resp, int rlen, const char *ch, int chlen) {
-    if (!resp || rlen < 4 || resp[0] != '*') return 0;
-    const char *nl = memchr(resp + 1, '\n', rlen - 1);
-    if (!nl) return 0;
-    int cnt = atoi(resp + 1);
-    int off = (int)(nl - resp) + 1;
-    for (int i = 0; i + 1 < cnt; i += 2) {
-        int nel = resp_response_len(resp + off, rlen - off);
-        if (nel <= 0) break;
-        int vl = 0;
-        const char *v = resp_parse_bulk_str(resp + off, nel, &vl);
-        off += nel;
-        int cel = resp_response_len(resp + off, rlen - off);
-        if (cel <= 0) break;
-        long long count = 0;
-        if (resp[off] == ':') count = atoll(resp + off + 1);
-        off += cel;
-        if (v && vl == chlen && memcmp(v, ch, (size_t)chlen) == 0) return count;
-    }
-    return 0;
-}
-
-/* Aggregate PUBSUB NUMSUB / SHARDNUMSUB responses across all nodes.
- * Reads the original requested channel names from ctx->client->hbuf (args[2+]).
- * Sums per-channel counts across all nodes. */
+/* Aggregate PUBSUB NUMSUB responses across all nodes. Every
+ * node answers [channel, count, ...] in the order the channels were given,
+ * so the replies are walked side by side and the counts at each position
+ * summed -- no limit on the number of channels, and a channel given twice is
+ * answered twice, as on Valkey. */
 static char *fanout_agg_pubsub_numsub(FanoutCtx *ctx, int *out_len) {
-    ClientConn *client = ctx->client;
-    const char *ch_ptrs[256];
-    int ch_lens[256];
-    int nchans = 0;
-    for (int i = 2; nchans < 256; i++) {
-        const char *ch;
-        int chl;
-        if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, i, &ch, &chl)) break;
-        ch_ptrs[nchans] = ch;
-        ch_lens[nchans] = chl;
-        nchans++;
+    const char *err = NULL;
+    int errlen = 0, n = -1, base = -1;
+    int offs[MAX_NODES];
+    for (int si = 0; si < ctx->nsubs; si++) {
+        FanoutSub *s = &ctx->subs[si];
+        if (s->error || !s->rbuf || s->rbuf_len < 4) {
+            err = "-ERR fan-out backend error\r\n";
+            errlen = (int)strlen(err);
+            break;
+        }
+        if (s->rbuf[0] == '-') {
+            err = s->rbuf;
+            errlen = s->rbuf_len;
+            break;
+        }
+        const char *nl = s->rbuf[0] == '*' ? memchr(s->rbuf, '\n', (size_t)s->rbuf_len) : NULL;
+        int cnt = nl ? atoi(s->rbuf + 1) : -1;
+        if (cnt < 0 || (n >= 0 && cnt != n)) {
+            err = "-ERR inconsistent PUBSUB reply from the cluster nodes\r\n";
+            errlen = (int)strlen(err);
+            break;
+        }
+        n = cnt;
+        offs[si] = (int)(nl - s->rbuf) + 1;
+        if (base < 0) base = si;
     }
-    if (nchans == 0) {
-        char *r = strdup("*0\r\n");
-        if (r) *out_len = 4;
+    if (err || base < 0) {
+        if (!err) err = "*0\r\n";
+        if (!errlen) errlen = (int)strlen(err);
+        char *r = malloc((size_t)errlen);
+        if (!r) return NULL;
+        memcpy(r, err, (size_t)errlen);
+        *out_len = errlen;
         return r;
     }
 
-    /* Calculate output size */
-    int data_bytes = 0;
-    for (int ci = 0; ci < nchans; ci++)
-        data_bytes += 1 + 20 + 2 + ch_lens[ci] + 2 + 1 + 20 + 2; /* $len\r\nch\r\n:count\r\n */
-
-    char hdr[32];
-    int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", nchans * 2);
-    char *out = malloc((size_t)(hdr_len + data_bytes + 1));
+    /* The base reply's names, plus room for each count to grow. */
+    const FanoutSub *bs = &ctx->subs[base];
+    int cap = bs->rbuf_len + (n / 2 + 1) * 24;
+    char *out = malloc((size_t)cap);
     if (!out) return NULL;
-    int off = 0;
-    memcpy(out, hdr, (size_t)hdr_len);
-    off += hdr_len;
+    int off = offs[base];
+    memcpy(out, bs->rbuf, (size_t)off); /* "*n\r\n" */
 
-    for (int ci = 0; ci < nchans; ci++) {
+    for (int i = 0; i + 1 < n; i += 2) {
         long long total = 0;
+        int nlen = 0;
         for (int si = 0; si < ctx->nsubs; si++) {
             FanoutSub *s = &ctx->subs[si];
-            if (!s->error && s->rbuf) total += numsub_lookup(s->rbuf, s->rbuf_len, ch_ptrs[ci], ch_lens[ci]);
+            int el = resp_response_len(s->rbuf + offs[si], s->rbuf_len - offs[si]);
+            if (el <= 0) goto bad;
+            if (si == base) nlen = el;
+            int name_off = offs[si];
+            offs[si] += el;
+            int cl = resp_response_len(s->rbuf + offs[si], s->rbuf_len - offs[si]);
+            if (cl <= 0 || s->rbuf[offs[si]] != ':') goto bad;
+            total += atoll(s->rbuf + offs[si] + 1);
+            offs[si] += cl;
+            if (si == base) {
+                memcpy(out + off, s->rbuf + name_off, (size_t)nlen);
+                off += nlen;
+            }
         }
-        char elem_hdr[32];
-        int ehlen = snprintf(elem_hdr, sizeof(elem_hdr), "$%d\r\n", ch_lens[ci]);
-        memcpy(out + off, elem_hdr, (size_t)ehlen);
-        off += ehlen;
-        memcpy(out + off, ch_ptrs[ci], (size_t)ch_lens[ci]);
-        off += ch_lens[ci];
-        out[off++] = '\r';
-        out[off++] = '\n';
-        int clen = snprintf(elem_hdr, sizeof(elem_hdr), ":%lld\r\n", total);
-        memcpy(out + off, elem_hdr, (size_t)clen);
-        off += clen;
+        off += snprintf(out + off, (size_t)(cap - off), ":%lld\r\n", total);
     }
     *out_len = off;
     return out;
+
+bad:
+    free(out);
+    {
+        static const char BAD[] = "-ERR malformed PUBSUB reply from a cluster node\r\n";
+        char *r = malloc(sizeof(BAD) - 1);
+        if (!r) return NULL;
+        memcpy(r, BAD, sizeof(BAD) - 1);
+        *out_len = (int)sizeof(BAD) - 1;
+        return r;
+    }
 }
 
 /* Fan-out a pre-built RESP command to a single arbitrary master node (same
@@ -2596,13 +2600,49 @@ void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
 }
 
-void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
-    (void)cmdlen;
+/* The PUBSUB command, whole in pbuf, is done with here: back to reading
+ * the next one. The bytes stay in pbuf until it is next used, so callers
+ * may still forward them. */
+static void pubsub_inspect_done(Worker *w, ClientConn *client) {
+    client->hbuf_len = 0;
+    client->pbuf_len = 0;
+    client->using_pbuf = 0;
+    client->state = CS_READING_HDR;
+    fd_watch(w, client->fd, EL_READABLE);
+}
+
+static void pubsub_inspect_error(Worker *w, ClientConn *client, const char *msg) {
+    client_send_error(w, client, msg);
+    pubsub_inspect_done(w, client);
+}
+
+/* PUBSUB reads all of its arguments (NUMSUB's channel list can be long and
+ * arrive in pieces), so the whole command is buffered in pbuf first; the
+ * buffered-command path in client.c calls handle_pubsub_inspect_cmd() once
+ * it is complete. */
+static void pubsub_inspect_begin(Worker *w, ClientConn *client) {
+    client->state = CS_BUFFERING_CMD;
+    if (client->pbuf_cap < client->hbuf_len) {
+        char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+        if (!tmp) {
+            close_client(w, client);
+            return;
+        }
+        client->pbuf = tmp;
+        client->pbuf_cap = client->hbuf_len + 4096;
+    }
+    memcpy(client->pbuf, client->hbuf, (size_t)client->hbuf_len);
+    client->pbuf_len = client->hbuf_len;
+    if (resp_response_len(client->pbuf, client->pbuf_len) > 0) handle_pubsub_inspect_cmd(w, client);
+}
+
+void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
+    const char *buf = client->pbuf;
+    int len = client->pbuf_len;
     const char *sub;
     int sublen;
-    if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 1, &sub, &sublen)) {
-        client_send_error(w, client, "missing PUBSUB subcommand");
-        client->hbuf_len = 0;
+    if (!resp_get_nth_arg(buf, len, 1, &sub, &sublen)) {
+        pubsub_inspect_error(w, client, "missing PUBSUB subcommand");
         return;
     }
     char subcmd[32];
@@ -2613,6 +2653,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
     /* PUBSUB HELP — route to one master, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
+        client->using_pbuf = 1;
         int ni = topo_first_master(w);
         DbGroup *grp = db_group_get(w, client->db);
         if (!grp) {
@@ -2636,10 +2677,10 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
     }
 
     /* PUBSUB CHANNELS [pattern] — fan-out to all masters, dedup merge */
-    if (!strcmp(subcmd, "CHANNELS") || !strcmp(subcmd, "SHARDCHANNELS")) {
+    if (!strcmp(subcmd, "CHANNELS")) {
         const char *pattern = NULL;
         int patlen = 0;
-        resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &pattern, &patlen);
+        resp_get_nth_arg(buf, len, 2, &pattern, &patlen);
 
         const char *args[2];
         int arglens[2];
@@ -2655,8 +2696,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("PUBSUB", 6, args, arglens, nargs, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            pubsub_inspect_error(w, client, "out of memory");
             return;
         }
 
@@ -2671,6 +2711,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", subcmd);
         client->fanout_ctx = ctx;
 
+        pubsub_inspect_done(w, client);
         fanout_all_masters(w, client, ctx, built, built_len);
         free(built);
         return;
@@ -2683,8 +2724,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("PUBSUB", 6, args, arglens, 1, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            pubsub_inspect_error(w, client, "out of memory");
             return;
         }
 
@@ -2699,83 +2739,38 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "NUMPAT");
         client->fanout_ctx = ctx;
 
+        pubsub_inspect_done(w, client);
         fanout_all_masters(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* PUBSUB NUMSUB / SHARDNUMSUB [channel...] */
-    if (!strcmp(subcmd, "NUMSUB") || !strcmp(subcmd, "SHARDNUMSUB")) {
-        /* Parse channel args */
-        const char *ch_ptrs[256];
-        int ch_lens[256];
-        int nchans = 0;
-        for (int i = 2; nchans < 256; i++) {
-            const char *ch;
-            int chl;
-            if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, i, &ch, &chl)) break;
-            ch_ptrs[nchans] = ch;
-            ch_lens[nchans] = chl;
-            nchans++;
-        }
-
-        /* No channels → return empty array immediately */
-        if (nchans == 0) {
-            const char *empty = "*0\r\n";
-            if (client->wbuf_cap < 4) {
-                char *tmp = realloc(client->wbuf, 8);
-                if (!tmp) {
-                    client_send_error(w, client, "oom");
-                    client->hbuf_len = 0;
-                    return;
-                }
-                client->wbuf = tmp;
-                client->wbuf_cap = 8;
-            }
-            memcpy(client->wbuf, empty, 4);
-            client->wbuf_len = 4;
-            client->wbuf_off = 0;
-            client->hbuf_len = 0;
-            client->state = CS_WRITING_RESP;
-            fd_watch(w, client->fd, EL_WRITABLE);
+    /* PUBSUB NUMSUB [channel...]: the command goes to every
+     * master as it is, and the counts are summed per channel. */
+    if (!strcmp(subcmd, "NUMSUB")) {
+        const char *ch;
+        int chl;
+        if (!resp_get_nth_arg(buf, len, 2, &ch, &chl)) {
+            client_send_raw(client, "*0\r\n", 4);
+            pubsub_inspect_done(w, client);
             return;
         }
-
-        /* Build RESP command with channels */
-        const char *args[257];
-        int arglens[257];
-        args[0] = subcmd;
-        arglens[0] = (int)strlen(subcmd);
-        for (int i = 0; i < nchans; i++) {
-            args[i + 1] = ch_ptrs[i];
-            arglens[i + 1] = ch_lens[i];
-        }
-        int built_len;
-        char *built = build_resp_cmd("PUBSUB", 6, args, arglens, nchans + 1, &built_len);
-        if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
-            return;
-        }
-
         FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
         }
         ctx->client = client;
-        snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", subcmd);
+        snprintf(ctx->cmd, sizeof(ctx->cmd), "NUMSUB");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
-        free(built);
+        pubsub_inspect_done(w, client); /* buf stays valid: fan-out copies it */
+        fanout_all_masters(w, client, ctx, buf, len);
         return;
     }
 
-    client_send_error(w, client, "unknown PUBSUB subcommand");
-    client->hbuf_len = 0;
+    pubsub_inspect_error(w, client, "unknown PUBSUB subcommand");
 }
 
 void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
@@ -3226,11 +3221,11 @@ int format_client_info_line(Worker *w, ClientConn *client, char *out, int cap) {
 
     return snprintf(out, (size_t)cap,
                     "id=%lld addr=%s laddr=%s fd=%d name=%s age=%lld idle=%lld flags=%s db=%d "
-                    "sub=%d psub=%d ssub=%d multi=%d watch=%d events=%s cmd=%s user=%s resp=%d",
+                    "sub=%d psub=%d ssub=0 multi=%d watch=%d events=%s cmd=%s user=%s resp=%d",
                     client->id, client->addr, client->laddr, client->fd, client->name,
                     (long long)(now - client->connect_time), (long long)(now - client->last_interaction),
-                    client_info_flags(client), client->db, client->sub_count, client->psub_count, client->ssub_count,
-                    client->multi_count, client->watch_count, events, client->last_cmd, user, client->resp);
+                    client_info_flags(client), client->db, client->sub_count, client->psub_count, client->multi_count,
+                    client->watch_count, events, client->last_cmd, user, client->resp);
 }
 
 /* Validates a client name (CLIENT SETNAME / HELLO ... SETNAME) without
@@ -4220,7 +4215,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         return;
     }
     if (!strcmp(cmd, "PUBSUB")) {
-        handle_pubsub_inspect_cmd(w, client, cmdlen);
+        pubsub_inspect_begin(w, client);
         return;
     }
     if (!strcmp(cmd, "SLOWLOG")) {
