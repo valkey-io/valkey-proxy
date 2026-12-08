@@ -431,10 +431,10 @@ struct FanoutCtx {
     Req *req;
     char cmd[16];
     int nsubs, ndone, had_error;
-    FanoutSub subs[MAX_FANOUT_SUBS];
+    FanoutSub *subs;
     int total_keys;
-    int mget_sub[MAX_FANOUT_KEYS];
-    int mget_pos[MAX_FANOUT_KEYS];
+    int *mget_sub;
+    int *mget_pos;
     uint64_t scan_node_cursors[MAX_NODES];
     int scan_ntargets;
     int scan_target_nodes[MAX_NODES];

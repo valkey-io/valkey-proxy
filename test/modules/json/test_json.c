@@ -530,6 +530,67 @@ void run_json_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 7, "JSON.MSET", "{src}:doc", "$", "1", "{dst}:doc", "$", "2");
     CHECK(strcmp(r, "+OK") == 0, "JSON.MSET cross-slot: fan-out returns +OK", pass, fail);
 
+    for (int cross_slot = 0; cross_slot < 2; cross_slot++) {
+        enum { key_count = 257 };
+        char keys[key_count][16], values[key_count][4], label[128];
+        const char *args[1 + 3 * key_count];
+        int arglens[1 + 3 * key_count];
+        const char *slot = cross_slot ? "cross-slot" : "same-slot";
+        int argc = 1 + 3 * key_count;
+        args[0] = "JSON.MSET";
+        arglens[0] = (int)strlen(args[0]);
+        for (int i = 0; i < key_count; i++) {
+            snprintf(keys[i], sizeof(keys[i]), cross_slot ? "j:%d" : "{j}:%d", i);
+            snprintf(values[i], sizeof(values[i]), "%d", i);
+            args[1 + 3 * i] = keys[i];
+            args[2 + 3 * i] = "$";
+            args[3 + 3 * i] = values[i];
+            arglens[1 + 3 * i] = (int)strlen(keys[i]);
+            arglens[2 + 3 * i] = 1;
+            arglens[3 + 3 * i] = (int)strlen(values[i]);
+        }
+        int request_len = snprintf(r, sizeof(r), "*%d\r\n", argc);
+        for (int i = 0; i < argc; i++)
+            request_len += snprintf(r, sizeof(r), "$%d\r\n", arglens[i]) + arglens[i] + 2;
+        snprintf(label, sizeof(label), "JSON.MSET %s 257 keys: request is below 16KB", slot);
+        CHECK(request_len < 16384, label, pass, fail);
+        snprintf(label, sizeof(label), "JSON.MSET %s 257 keys: returns +OK", slot);
+        CHECK(resp_send_raw(fd, argc, args, arglens) == 0 &&
+              resp_next_str(fd, r, sizeof(r)) != NULL && strcmp(r, "+OK") == 0,
+              label, pass, fail);
+
+        proxy_cmd(fd, r, sizeof(r), 3, "JSON.GET", keys[key_count - 1], ".");
+        snprintf(label, sizeof(label), "JSON.MSET %s 257 keys: 257th key is written", slot);
+        CHECK(strcmp(r, values[key_count - 1]) == 0, label, pass, fail);
+
+        argc = key_count + 2;
+        args[0] = "JSON.MGET";
+        arglens[0] = (int)strlen(args[0]);
+        for (int i = 0; i < key_count; i++) {
+            args[i + 1] = keys[i];
+            arglens[i + 1] = (int)strlen(keys[i]);
+        }
+        args[key_count + 1] = ".";
+        arglens[key_count + 1] = 1;
+        int received = resp_send_raw(fd, argc, args, arglens) == 0 &&
+                       resp_next_str(fd, r, sizeof(r)) != NULL;
+        int n = (received && r[0] == '*') ? atoi(r + 1) : 0;
+        snprintf(label, sizeof(label), "JSON.MGET %s 257 keys: returns *257 array", slot);
+        CHECK(received && r[0] == '*' && n == key_count, label, pass, fail);
+        int values_ok = (n == key_count);
+        for (int i = 0; i < n; i++) {
+            char value[16];
+            if (resp_next_str(fd, value, sizeof(value)) == NULL ||
+                i >= key_count || strcmp(value, values[i]) != 0)
+                values_ok = 0;
+        }
+        snprintf(label, sizeof(label), "JSON.MGET %s 257 keys: all values match in order", slot);
+        CHECK(values_ok, label, pass, fail);
+
+        for (int i = 0; i < key_count; i++)
+            proxy_cmd(fd, r, sizeof(r), 2, "DEL", keys[i]);
+    }
+
     /* ── JSON.MERGE (valkey-json >= 1.1) ─────────────────────────────────── */
 
     /* missing key + root path: creates the key */

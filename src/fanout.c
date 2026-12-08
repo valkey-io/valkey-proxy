@@ -14,7 +14,23 @@
 void fanout_ctx_free(FanoutCtx *ctx) {
     if (!ctx) return;
     for (int i = 0; i < ctx->nsubs; i++) free(ctx->subs[i].rbuf);
+    free(ctx->subs);
+    free(ctx->mget_sub);
+    free(ctx->mget_pos);
     free(ctx);
+}
+
+static int fanout_init_subs(Worker *w, ClientConn *client, FanoutCtx *ctx, int nsubs) {
+    ctx->subs = calloc((size_t)nsubs, sizeof(*ctx->subs));
+    if (nsubs && !ctx->subs) {
+        fanout_ctx_free(ctx);
+        client->fanout_ctx = NULL;
+        client_send_error(w, client, "out of memory");
+        close_client(w, client);
+        return -1;
+    }
+    ctx->nsubs = nsubs;
+    return 0;
 }
 
 /* First master in this worker's current topology snapshot, or 0 if the
@@ -1945,7 +1961,8 @@ static void fanout_mux_dispatched(Worker *w, ClientConn *client, int fd) {
     if (w->client_map[fd] == client && client->mux_cmd) mux_input_done(w, client);
 }
 
-void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
+static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd, const char **ap, int *al,
+                                 int nargs, const char **sub_args, int *scratch) {
     int fd = client->fd;
     int is_mset = (!strcmp(cmd, "MSET") || !strcmp(cmd, "MSETNX"));
     int is_msetex = !strcmp(cmd, "MSETEX");
@@ -1953,14 +1970,12 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     int is_json_mget = !strcmp(cmd, "JSON.MGET");
     int is_lcs = !strcmp(cmd, "LCS");
 
-    const char *ap[MAX_FANOUT_KEYS * 3 + 4];
-    int al[MAX_FANOUT_KEYS * 3 + 4];
-    int nargs = resp_extract_all_args(client->pbuf, client->pbuf_len, ap, al, MAX_FANOUT_KEYS * 3 + 4);
-    if (nargs < 0) {
-        client_send_error(w, client, "protocol error");
-        FANOUT_RESET_CLIENT(client);
-        return;
-    }
+    int *key_node = scratch;
+    int *sub_for_key = key_node + nargs;
+    int *sub_slot_val = sub_for_key + nargs;
+    int *sub_node_val = sub_slot_val + nargs;
+    int *pos_counter = sub_node_val + nargs;
+    int *sub_arglens = pos_counter + nargs;
 
     int nkeys;
     if (is_mset)
@@ -1978,13 +1993,9 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         FANOUT_RESET_CLIENT(client);
         return;
     }
-    if (nkeys > MAX_FANOUT_KEYS) {
-        LOG_WARN(LC_PROXY, "[worker %d] cmd=%s client=%s: %d+ keys, only the first %d are handled", w->thread_id, cmd,
-                 client->addr, nkeys, MAX_FANOUT_KEYS);
-        nkeys = MAX_FANOUT_KEYS;
-    }
+    if (nkeys > MAX_FANOUT_KEYS)
+        LOG_WARN(LC_PROXY, "[worker %d] cmd=%s client=%s: handling %d keys", w->thread_id, cmd, client->addr, nkeys);
 
-    int key_node[MAX_FANOUT_KEYS];
     for (int i = 0; i < nkeys; i++) {
         int ki = is_mset ? i * 2 : (is_msetex || is_json_mset) ? i * 3 : i;
         int slot = key_slot(ap[ki], al[ki]);
@@ -2034,7 +2045,7 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         }
         ctx->client = client;
         snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-        ctx->nsubs = 2;
+        if (fanout_init_subs(w, client, ctx, 2) < 0) return;
         ctx->ndone = 0;
         ctx->had_error = 0;
         ctx->lcs_mode = lcs_mode;
@@ -2069,11 +2080,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     }
 
     if (is_msetex) {
-        if (nkeys > MAX_FANOUT_SUBS) {
-            LOG_WARN(LC_PROXY, "[worker %d] cmd=%s client=%s: %d keys, only the first %d are handled", w->thread_id,
-                     cmd, client->addr, nkeys, MAX_FANOUT_SUBS);
-            nkeys = MAX_FANOUT_SUBS;
-        }
         FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
@@ -2082,7 +2088,7 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         }
         ctx->client = client;
         snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-        ctx->nsubs = nkeys;
+        if (fanout_init_subs(w, client, ctx, nkeys) < 0) return;
         ctx->ndone = 0;
         ctx->had_error = 0;
         if (fanout_ctx_attach(w, client, ctx) < 0) return;
@@ -2120,9 +2126,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
 
     if (is_mset || is_json_mset) {
         int stride = is_mset ? 2 : 3;
-        int sub_for_key[MAX_FANOUT_KEYS];
-        int sub_slot_val[MAX_FANOUT_SUBS];
-        int sub_node_val[MAX_FANOUT_SUBS];
         int nsubs = 0;
 
         for (int i = 0; i < nkeys; i++) {
@@ -2135,11 +2138,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
                     break;
                 }
             if (found < 0) {
-                if (nsubs >= MAX_FANOUT_SUBS) {
-                    client_send_error(w, client, "too many slot groups");
-                    FANOUT_RESET_CLIENT(client);
-                    return;
-                }
                 sub_slot_val[nsubs] = slt;
                 sub_node_val[nsubs] = key_node[i];
                 found = nsubs++;
@@ -2155,7 +2153,7 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         }
         ctx->client = client;
         snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-        ctx->nsubs = nsubs;
+        if (fanout_init_subs(w, client, ctx, nsubs) < 0) return;
         ctx->ndone = 0;
         ctx->had_error = 0;
         if (fanout_ctx_attach(w, client, ctx) < 0) return;
@@ -2173,8 +2171,8 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         }
 
         for (int s = 0; s < nsubs; s++) {
-            const char *sa[MAX_FANOUT_KEYS * 3];
-            int sl[MAX_FANOUT_KEYS * 3];
+            const char **sa = sub_args;
+            int *sl = sub_arglens;
             int sn = 0;
             for (int i = 0; i < nkeys; i++) {
                 if (sub_for_key[i] != s) continue;
@@ -2203,9 +2201,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         return;
     }
 
-    int sub_for_key[MAX_FANOUT_KEYS];
-    int sub_slot_val[MAX_FANOUT_SUBS];
-    int sub_node_val[MAX_FANOUT_SUBS];
     int nsubs = 0;
 
     for (int i = 0; i < nkeys; i++) {
@@ -2217,11 +2212,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
                 break;
             }
         if (found < 0) {
-            if (nsubs >= MAX_FANOUT_SUBS) {
-                client_send_error(w, client, "too many slot groups");
-                FANOUT_RESET_CLIENT(client);
-                return;
-            }
             sub_slot_val[nsubs] = slt;
             sub_node_val[nsubs] = key_node[i];
             found = nsubs++;
@@ -2237,15 +2227,22 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     }
     ctx->client = client;
     snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-    ctx->nsubs = nsubs;
+    if (fanout_init_subs(w, client, ctx, nsubs) < 0) return;
+    ctx->mget_sub = malloc((size_t)nkeys * sizeof(*ctx->mget_sub));
+    ctx->mget_pos = malloc((size_t)nkeys * sizeof(*ctx->mget_pos));
+    if (!ctx->mget_sub || !ctx->mget_pos) {
+        fanout_ctx_free(ctx);
+        client_send_error(w, client, "out of memory");
+        close_client(w, client);
+        return;
+    }
     ctx->ndone = 0;
     ctx->had_error = 0;
     ctx->total_keys = nkeys;
     if (fanout_ctx_attach(w, client, ctx) < 0) return;
 
     {
-        int pos_counter[MAX_FANOUT_SUBS];
-        memset(pos_counter, 0, sizeof(pos_counter));
+        memset(pos_counter, 0, (size_t)nsubs * sizeof(*pos_counter));
         for (int i = 0; i < nkeys; i++) {
             int si = sub_for_key[i];
             ctx->mget_sub[i] = si;
@@ -2266,8 +2263,6 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     }
 
     for (int s = 0; s < nsubs; s++) {
-        const char *sub_args[MAX_FANOUT_KEYS];
-        int sub_arglens[MAX_FANOUT_KEYS];
         int sub_nargs = 0;
         for (int i = 0; i < nkeys; i++) {
             if (sub_for_key[i] != s) continue;
@@ -2295,6 +2290,33 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
 
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
     fanout_mux_dispatched(w, client, fd);
+}
+
+void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
+    int argc = atoi(client->pbuf + 1);
+    if (argc <= 0 || argc > client->pbuf_len / 6) {
+        client_send_error(w, client, "protocol error");
+        FANOUT_RESET_CLIENT(client);
+        return;
+    }
+    const char **args = malloc((size_t)argc * 2 * sizeof(*args));
+    int *scratch = malloc((size_t)argc * 7 * sizeof(*scratch));
+    if (!args || !scratch) {
+        free(args);
+        free(scratch);
+        client_send_error(w, client, "out of memory");
+        close_client(w, client);
+        return;
+    }
+    int nargs = resp_extract_all_args(client->pbuf, client->pbuf_len, args, scratch, argc);
+    if (nargs < 0) {
+        client_send_error(w, client, "protocol error");
+        FANOUT_RESET_CLIENT(client);
+    } else {
+        fanout_dispatch_args(w, client, cmd, args, scratch, nargs, args + argc, scratch + argc);
+    }
+    free(args);
+    free(scratch);
 }
 
 /* ── PUBSUB inspect aggregation helpers ─────────────────────────────── */
@@ -2462,7 +2484,7 @@ bad:
 static void fanout_one_master(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len) {
     int ni = topo_first_master(w);
 
-    ctx->nsubs = 1;
+    if (fanout_init_subs(w, client, ctx, 1) < 0) return;
     ctx->ndone = 0;
     ctx->had_error = 0;
 
@@ -2536,7 +2558,7 @@ static void fanout_all_masters(Worker *w, ClientConn *client, FanoutCtx *ctx, co
  * SCRIPT FLUSH / LOAD only, see fanout_primary_replica_targets()). */
 void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len,
                      const int *target_nodes, int ntargets) {
-    ctx->nsubs = ntargets;
+    if (fanout_init_subs(w, client, ctx, ntargets) < 0) return;
     ctx->ndone = 0;
     ctx->had_error = 0;
 
@@ -4448,7 +4470,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
     }
     ctx->client = client;
     snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-    ctx->nsubs = ntargets;
+    if (fanout_init_subs(w, client, ctx, ntargets) < 0) return;
     ctx->ndone = 0;
     ctx->had_error = 0;
     client->fanout_ctx = ctx;
@@ -4579,7 +4601,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
     }
     ctx->client = client;
     strcpy(ctx->cmd, "SCAN");
-    ctx->nsubs = nactive;
+    if (fanout_init_subs(w, client, ctx, nactive) < 0) return;
     ctx->ndone = 0;
     ctx->had_error = 0;
     ctx->scan_ntargets = ntargets;

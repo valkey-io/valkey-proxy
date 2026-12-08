@@ -1021,6 +1021,135 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 1, "LOLWUT");
     CHECK(r[0] != '-', "LOLWUT: returns a reply (not an error)", pass, fail);
 
+    {
+        char keys[512][24], values[512][16];
+        const char *args[1025];
+        int arglens[1025];
+        const int counts[] = {1, 256, 257, 512};
+        for (int same_slot = 0; same_slot < 2; same_slot++) {
+            for (int c = 0; c < 4; c++) {
+                int nkeys = counts[c];
+                args[0] = "MSET";
+                arglens[0] = 4;
+                for (int i = 0; i < nkeys; i++) {
+                    snprintf(keys[i], sizeof(keys[i]), same_slot ? "{fk}:%d" : "fk:%d", i);
+                    snprintf(values[i], sizeof(values[i]), "v%d", i);
+                    args[i * 2 + 1] = keys[i];
+                    arglens[i * 2 + 1] = (int)strlen(keys[i]);
+                    args[i * 2 + 2] = values[i];
+                    arglens[i * 2 + 2] = (int)strlen(values[i]);
+                }
+                resp_send_raw(fd, nkeys * 2 + 1, args, arglens);
+                resp_next_str(fd, r, sizeof(r));
+                CHECK(strcmp(r, "+OK") == 0, "MSET key counts 1/256/257/512: succeeds without truncation", pass, fail);
+
+                args[0] = "MGET";
+                arglens[0] = 4;
+                for (int i = 0; i < nkeys; i++) {
+                    args[i + 1] = keys[i];
+                    arglens[i + 1] = (int)strlen(keys[i]);
+                }
+                resp_send_raw(fd, nkeys + 1, args, arglens);
+                resp_send(fd, 2, "GET", keys[nkeys - 1]);
+                resp_next_str(fd, r, sizeof(r));
+                int returned = r[0] == '*' ? atoi(r + 1) : 0;
+                int ordered = returned == nkeys;
+                for (int i = 0; i < returned; i++) {
+                    resp_next_str(fd, r, sizeof(r));
+                    if (i >= nkeys || strcmp(r, values[i]) != 0) ordered = 0;
+                }
+                CHECK(ordered, "MGET key counts 1/256/257/512: all values retain request order", pass, fail);
+                resp_next_str(fd, r, sizeof(r));
+                CHECK(strcmp(r, values[nkeys - 1]) == 0, "MSET key counts 1/256/257/512: last key is stored", pass, fail);
+
+                if (nkeys == 512) {
+                    args[0] = "MGET";
+                    arglens[0] = 4;
+                    for (int i = 0; i < 1024; i++) {
+                        args[i + 1] = keys[i % nkeys];
+                        arglens[i + 1] = (int)strlen(keys[i % nkeys]);
+                    }
+                    resp_send_raw(fd, 1025, args, arglens);
+                    resp_next_str(fd, r, sizeof(r));
+                    returned = r[0] == '*' ? atoi(r + 1) : 0;
+                    ordered = returned == 1024;
+                    for (int i = 0; i < returned; i++) {
+                        resp_next_str(fd, r, sizeof(r));
+                        if (strcmp(r, values[i % nkeys]) != 0) ordered = 0;
+                    }
+                    CHECK(ordered, "MGET 1024 keys: duplicate keys retain every result and position", pass, fail);
+                }
+
+                for (int i = 0; i < nkeys; i++) {
+                    args[i + 1] = keys[i];
+                    arglens[i + 1] = (int)strlen(keys[i]);
+                }
+                const char *commands[] = {"EXISTS", "TOUCH", "DEL"};
+                for (int i = 0; i < 3; i++) {
+                    args[0] = commands[i];
+                    arglens[0] = (int)strlen(commands[i]);
+                    resp_send_raw(fd, nkeys + 1, args, arglens);
+                    resp_next_str(fd, r, sizeof(r));
+                    CHECK(r[0] == ':' && atoi(r + 1) == nkeys,
+                          "EXISTS/TOUCH/DEL key counts 1/256/257/512: include every key", pass, fail);
+                }
+                args[0] = "MSET";
+                arglens[0] = 4;
+                for (int i = 0; i < nkeys; i++) {
+                    args[i * 2 + 1] = keys[i];
+                    arglens[i * 2 + 1] = (int)strlen(keys[i]);
+                    args[i * 2 + 2] = values[i];
+                    arglens[i * 2 + 2] = (int)strlen(values[i]);
+                }
+                resp_send_raw(fd, nkeys * 2 + 1, args, arglens);
+                resp_next_str(fd, r, sizeof(r));
+                CHECK(strcmp(r, "+OK") == 0, "MSET key counts 1/256/257/512: recreates every key", pass, fail);
+                args[0] = "UNLINK";
+                arglens[0] = 6;
+                for (int i = 0; i < nkeys; i++) {
+                    args[i + 1] = keys[i];
+                    arglens[i + 1] = (int)strlen(keys[i]);
+                }
+                resp_send_raw(fd, nkeys + 1, args, arglens);
+                resp_next_str(fd, r, sizeof(r));
+                CHECK(r[0] == ':' && atoi(r + 1) == nkeys,
+                      "UNLINK key counts 1/256/257/512: removes every key", pass, fail);
+            }
+        }
+        args[0] = "MSETEX";
+        arglens[0] = 6;
+        for (int i = 0; i < 257; i++) {
+            snprintf(keys[i], sizeof(keys[i]), "fe:%d", i);
+            args[i * 3 + 1] = keys[i];
+            arglens[i * 3 + 1] = (int)strlen(keys[i]);
+            args[i * 3 + 2] = "60";
+            arglens[i * 3 + 2] = 2;
+            args[i * 3 + 3] = "value";
+            arglens[i * 3 + 3] = 5;
+        }
+        resp_send_raw(fd, 772, args, arglens);
+        resp_next_str(fd, r, sizeof(r));
+        CHECK(strcmp(r, "+OK") == 0, "MSETEX 257 keys: succeeds without truncation", pass, fail);
+        int all_stored = 1;
+        for (int i = 0; i < 257; i++) {
+            proxy_cmd(fd, r, sizeof(r), 2, "GET", keys[i]);
+            if (strcmp(r, "value") != 0) all_stored = 0;
+        }
+        CHECK(all_stored, "MSETEX 257 keys: every key is stored", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "TTL", keys[256]);
+        CHECK(r[0] == ':' && atoi(r + 1) > 0 && atoi(r + 1) <= 60,
+              "MSETEX 257 keys: last key receives its TTL", pass, fail);
+        args[0] = "DEL";
+        arglens[0] = 3;
+        for (int i = 0; i < 257; i++) {
+            args[i + 1] = keys[i];
+            arglens[i + 1] = (int)strlen(keys[i]);
+        }
+        resp_send_raw(fd, 258, args, arglens);
+        resp_next_str(fd, r, sizeof(r));
+        CHECK(strcmp(r, ":257") == 0, "MSETEX 257 keys: cleanup removes every key", pass, fail);
+    }
+
     /* ── CLUSTER KEYSLOT ─────────────────────────────────────────────── */
     /* Answered by the proxy with the same CRC16/hashtag rule as Valkey;
      * every other CLUSTER subcommand is still unsupported */
