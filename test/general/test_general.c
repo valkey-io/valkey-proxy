@@ -1561,6 +1561,9 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
               strstr(info, "proxy_version:") &&
               (strstr(info, "\nserver_name:valkey\r\n") != NULL) == (strstr(info, "\nvalkey_version:") != NULL),
           "INFO: server section reports a standalone server and versions", pass, fail);
+    CHECK(ilen > 0 && strstr(info, "proxy_release_stage:") && strstr(info, "proxy_git_sha1:") &&
+              strstr(info, "proxy_git_dirty:") && strstr(info, "proxy_build_id:"),
+          "INFO: server section reports the proxy build (stage, git sha1/dirty, build id)", pass, fail);
 
     for (int i = 0; i < 12; i++) {
         char key[32];

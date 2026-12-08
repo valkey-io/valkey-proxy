@@ -88,8 +88,11 @@ void mux_pool_init(Worker *w, ConnPool *p) {
     for (int i = 0; i < p->count; i++)
         if (mux_conn_connect(w, &p->conns[i]) == 0) ok++;
     const ClusterNode *nd = pool_node(w, p);
-    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id,
-             POOL_NAME[POOL_SHARED], nd->ip, nd->port, p->db, ok, p->max);
+    /* Debug unless a connection failed: mux_conn_connect() doesn't log that
+     * itself, so a short shared pool is reported here. */
+    LOG(LC_POOL, ok < p->count ? LOG_LVL_WARN : LOG_LVL_DEBUG,
+        "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id, POOL_NAME[POOL_SHARED], nd->ip,
+        nd->port, p->db, ok, p->max);
 }
 
 /* NULL if the connection is down and can't be reconnected right now. */

@@ -15,8 +15,15 @@ POOL_TARGET = valkey-proxy
 POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
-              src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c
+              src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c \
+              src/release.c
 BUILD_DIR   = build
+
+# build/release.h: git commit, dirty marker and build id (see src/release.c).
+# Regenerated on every make, rewritten only when the commit or dirty marker
+# changed, so only release.c recompiles.
+release_hdr := $(shell sh tools/mkreleasehdr.sh $(BUILD_DIR))
+POOL_CFLAGS += -I$(BUILD_DIR)
 POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 
 # Print a short "CC <file>" line per step; run "make V=1" to see full commands
