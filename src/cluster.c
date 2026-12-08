@@ -258,7 +258,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
             }
         }
         if (!is_master || is_failed) {
-            if (verbose) LOG_INFO(LC_CLUSTER, "skipping node %s %s (flags=%s)", id, addr, flags);
+            if (verbose) LOG_DEBUG(LC_CLUSTER, "skipping node %s %s (flags=%s)", id, addr, flags);
             if (eol) *eol = saved;
             p = eol ? eol + 1 : p + strlen(p);
             continue;

@@ -18,6 +18,7 @@
 #include <time.h>
 #include "event_loop.h"
 #include "log.h"
+#include "version.h"
 
 #ifdef USE_TLS
 #include <openssl/ssl.h>
@@ -32,7 +33,6 @@
 #define REPLICA_POOL_MIN 1
 #define REPLICA_POOL_MAX 4
 #define MAX_WORKERS      64
-#define PROXY_VERSION    "0.1.0"
 /* Fallback for the "max-connection" proxy.conf setting (g_config.max_connection)
  * when the config file doesn't set it. This is the shared fd budget for the
  * whole process: client sockets + backend pool connections + listener(s). */

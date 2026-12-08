@@ -185,13 +185,15 @@ void pool_init_sized(Worker *w, ConnPool *p, PoolType type, int node_idx, int db
     int want = min;
     const ClusterNode *node = pool_node(w, p);
     if (want == 0) {
-        LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: 0/%d (on-demand)", w->thread_id, POOL_NAME[type],
-                 node->ip, node->port, db, p->max);
+        LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: 0/%d (on-demand)", w->thread_id, POOL_NAME[type],
+                  node->ip, node->port, db, p->max);
         return;
     }
     pool_fill_to(w, p, want);
-    LOG_INFO(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id, POOL_NAME[type],
-             node->ip, node->port, db, p->count, p->max);
+    /* Per pool detail is debug: a connection pool_fill_to() couldn't open
+     * was already logged there as a warning. */
+    LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] node=%s:%d db=%d: %d/%d connections ready", w->thread_id, POOL_NAME[type],
+              node->ip, node->port, db, p->count, p->max);
 }
 
 /* Non-blocking acquire: returns NULL if pool is full (caller must enqueue). */
@@ -494,7 +496,7 @@ static DbGroup *db_group_create(Worker *w, int db) {
         LOG_ERROR(LC_POOL, "[worker %d] db%d: out of memory allocating its node pools", w->thread_id, db);
         return NULL;
     }
-    LOG_INFO(LC_POOL, "[worker %d] creating db%d group (%d node(s))", w->thread_id, db, w->topo.node_count);
+    LOG_DEBUG(LC_POOL, "[worker %d] creating db%d group (%d node(s))", w->thread_id, db, w->topo.node_count);
     int total = 0;
     for (int ni = 0; ni < MAX_NODES; ni++) {
         NodePools *np = &node_pools[ni];
@@ -510,7 +512,8 @@ static DbGroup *db_group_create(Worker *w, int db) {
         }
         np->gen = w->topo.node_gen[ni];
     }
-    LOG_INFO(LC_POOL, "[worker %d] db%d ready, %d connections established", w->thread_id, db, total);
+    LOG_INFO(LC_POOL, "[worker %d] db%d ready: %d node(s), %d connection(s)", w->thread_id, db, w->topo.node_count,
+             total);
     /* Capacity was reserved above, and only this worker appends. */
     pthread_mutex_lock(&w->db_lock);
     DbGroup *g = &w->db_groups[w->db_group_count];
@@ -630,8 +633,8 @@ void worker_sync_topology(Worker *w) {
         if (!w->replica_pool_gen[i]) {
             if (!alive) continue;
             const ClusterNode *n = &w->topo.replicas[i].node;
-            LOG_INFO(LC_POOL, "[worker %d] replica [r%d] %s:%d: opening its CONFIG connection", w->thread_id, i, n->ip,
-                     n->port);
+            LOG_DEBUG(LC_POOL, "[worker %d] replica [r%d] %s:%d: opening its CONFIG connection", w->thread_id, i, n->ip,
+                      n->port);
             p->replica = 1;
             pool_init_sized(w, p, POOL_NORMAL, i, 0, REPLICA_POOL_MAX, REPLICA_POOL_MIN);
             w->replica_pool_gen[i] = gen + 1;

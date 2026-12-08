@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "asciilogo.h"
 #include <sys/resource.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -384,7 +385,65 @@ static void *worker_thread(void *arg) {
 }
 
 /* ── main ───────────────────────────────────────────────────────────── */
+static void usage(void) {
+    fprintf(stderr, "Usage: ./valkey-proxy [/path/to/proxy.conf]\n"
+                    "       ./valkey-proxy -v or --version\n"
+                    "       ./valkey-proxy -h or --help\n");
+    exit(1);
+}
+
+/* Draws the startup logo (asciilogo.h) with the version, listener, pid and
+ * backend in the proxy's box. Only on a terminal: with log-path set, or
+ * stderr redirected, the version line logged right after it says the same
+ * and the log file keeps only leveled log lines. */
+static void show_banner(void) {
+    if (g_config.log_path[0] || !isatty(STDERR_FILENO)) return;
+
+    /* Wider than the box: an over-long value is cut where the box ends. */
+    char text[LOGO_ROWS][320] = {{0}};
+    snprintf(text[2], sizeof(text[2]), "valkey-proxy %s (%s)  %d bit", PROXY_VERSION, PROXY_RELEASE_STAGE,
+             (int)(sizeof(long) * 8));
+    snprintf(text[3], sizeof(text[3]), "sha=%s  build=%.8s", proxy_git_sha1(), proxy_build_id());
+    snprintf(text[5], sizeof(text[5]), "Listen: %s:%d  TLS: %s", g_config.bind_ip, g_config.proxy_port,
+             g_config.tls_enabled ? "yes" : "no");
+    snprintf(text[6], sizeof(text[6]), "PID: %-12ld Workers: %d", (long)getpid(), g_config.worker_thread_no);
+    snprintf(text[7], sizeof(text[7]), "Backend: %s:%d", g_config.server_ip, g_config.server_port);
+
+    char dashes[LOGO_BOX_INNER + 1];
+    memset(dashes, '-', LOGO_BOX_INNER);
+    dashes[LOGO_BOX_INNER] = '\0';
+
+    char out[4096];
+    int len = snprintf(out, sizeof(out), "\n");
+    for (int r = 0; r < LOGO_ROWS && len < (int)sizeof(out); r++) {
+        const char *link = r == LOGO_LINK_ROW ? "  <---->" : "";
+        char box[LOGO_BOX_INNER + 3];
+        if (r == 0 || r == LOGO_ROWS - 1)
+            snprintf(box, sizeof(box), "%c%s%c", r == 0 ? '.' : '\'', dashes, r == 0 ? '.' : '\'');
+        else
+            snprintf(box, sizeof(box), "|   %-*.*s|", LOGO_BOX_INNER - 3, LOGO_BOX_INNER - 3, text[r]);
+        int n = snprintf(out + len, sizeof(out) - len, "%-*s%-*s%s%-*s%s", LOGO_LEFT_WIDTH, logo_client[r],
+                         LOGO_LINK_WIDTH, link, box, LOGO_LINK_WIDTH, link, logo_server[r]);
+        if (n < 0 || len + n >= (int)sizeof(out) - 1) break;
+        len += n;
+        while (out[len - 1] == ' ') len--; /* no trailing blanks where the server art is empty */
+        out[len++] = '\n';
+    }
+    /* One write(), so the logo can't interleave with anything else. */
+    ssize_t written = write(STDERR_FILENO, out, (size_t)len);
+    (void)written;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1) {
+        if (!strcmp(argv[1], "-v") || !strcmp(argv[1], "--version")) {
+            char version[256];
+            proxy_version_string(version, sizeof(version));
+            printf("valkey-proxy %s\n", version);
+            exit(0);
+        }
+        if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) usage();
+    }
     const char *conf_path = argc > 1 ? argv[1] : "proxy.conf";
     setbuf(stdout, NULL);
 
@@ -401,6 +460,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "can't open the log file for log-path %s: %s\n", g_config.log_path, strerror(errno));
         exit(1);
     }
+    /* Compute the cached build id while still single-threaded: INFO reads it
+     * from the worker threads later. */
+    (void)proxy_build_id();
+    show_banner();
+    LOG_INFO(LC_MAIN,
+             "valkey-proxy version=%s (%s), commit=%s, modified=%d, bits=%d, build=%s, pid=%ld, port=%d, "
+             "workers=%d, starting",
+             PROXY_VERSION, PROXY_RELEASE_STAGE, proxy_git_sha1(), atoi(proxy_git_dirty()) > 0, (int)(sizeof(long) * 8),
+             proxy_build_id(), (long)getpid(), g_config.proxy_port, g_config.worker_thread_no);
     {
         char desc[512];
         log_describe(desc, sizeof(desc));

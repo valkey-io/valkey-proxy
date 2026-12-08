@@ -242,7 +242,14 @@ static int append_server(GrowBuf *g) {
     if (g_config.unix_socket_path[0] &&
         gb_append_fmt(g, "listener1:name=unix,bind=%s\r\n", g_config.unix_socket_path) < 0)
         return -1;
-    return gb_append_fmt(g, "proxy_version:%s\r\n", PROXY_VERSION);
+    return gb_append_fmt(g,
+                         "proxy_version:%s\r\n"
+                         "proxy_release_stage:%s\r\n"
+                         "proxy_git_sha1:%s\r\n"
+                         "proxy_git_dirty:%d\r\n"
+                         "proxy_build_id:%s\r\n",
+                         PROXY_VERSION, PROXY_RELEASE_STAGE, proxy_git_sha1(), atoi(proxy_git_dirty()) > 0,
+                         proxy_build_id());
 }
 
 #ifdef USE_TLS

@@ -83,7 +83,11 @@ tls-enabled  no
 
 ```bash
 ./valkey-proxy proxy.conf
+./valkey-proxy --version   # v=<version> stage=<stage> sha=<commit> tls=... bits=... build=...
 ```
+
+The version lives in `src/version.h` (edit it when cutting a release); the git commit and
+build id are generated into `build/release.h` by `tools/mkreleasehdr.sh` on every `make`.
 
 ## Integration Tests
 

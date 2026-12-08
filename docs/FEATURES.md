@@ -88,7 +88,7 @@ Each section comes from one of three sources:
 
 | Section | Source |
 |---|---|
-| `server` | Proxy. `redis_version`/`valkey_version` are the lowest seen across the shards (probed at startup and after each topology change, so an in-place upgrade that leaves the topology unchanged shows up only after the next change or a restart. A master that doesn't answer a probe is left out until the next one); `server_mode:standalone`; uptime, `process_id`, `run_id`, `tcp_port`, `executable`, `config_file` and listeners are the proxy's own; adds `proxy_version` |
+| `server` | Proxy. `redis_version`/`valkey_version` are the lowest seen across the shards (probed at startup and after each topology change, so an in-place upgrade that leaves the topology unchanged shows up only after the next change or a restart. A master that doesn't answer a probe is left out until the next one); `server_mode:standalone`; uptime, `process_id`, `run_id`, `tcp_port`, `executable`, `config_file` and listeners are the proxy's own; adds `proxy_version`, `proxy_release_stage`, `proxy_git_sha1`, `proxy_git_dirty` (0/1) and `proxy_build_id` |
 | `tls` | Proxy. Serial and seconds to expiry of the proxy's server certificate; the client and CA fields stay `none`/`0` |
 | `clients` | Proxy. `connected_clients` across all workers, `maxclients` = `max-connection` |
 | `replication` | Proxy. `role` is the one `HELLO` reports, `connected_slaves:0`. The backends' own replication is in `PROXY INFO replication` |
@@ -122,6 +122,7 @@ connection.
 tools read `server_name` to tell Valkey from Redis, so it stays as on a direct connection: present
 for a Valkey backend, left out for a Redis one.
 `proxy_version` in `INFO server` shows that the server is the proxy.
+The `proxy_*` build fields are the same ones `valkey-proxy --version` prints.
 
 `PROXY INFO [section ...] [SHARD <idx>|<ip:port>]` sends `INFO [section ...]` to every master (or
 just the given one) and returns each reply unmerged: an array of label/reply pairs (a map for a
@@ -308,8 +309,12 @@ Known limitations:
 
 ## 9. Logging
 
-All of the proxy's output is leveled log lines. The one exception is a `log-path` that can't be
-opened at startup, which is reported as plain text on stderr before the proxy exits.
+All of the proxy's output is leveled log lines, with two exceptions. A `log-path` that can't be
+opened at startup is reported as plain text on stderr before the proxy exits. And when the proxy
+logs to a terminal (no `log-path`, stderr is a tty), it first draws its startup logo: a client,
+the proxy and a three-shard valkey-cluster, with the version, commit, listener, pid, worker count
+and seed node in the proxy's box. The logo is never written to a log file or to a redirected stderr; the startup
+line below carries the same facts there.
 
 **Format.** Each line uses the valkey-proxy log format, `[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v`:
 
@@ -336,7 +341,8 @@ The logger name says which part of the proxy wrote the line:
 **Levels.** `trace`, `debug`, `info`, `warning`, `error`, `critical` (as logged), plus `off`.
 `log-level` (default `info`) sets the lowest level logged; it is written `warn` or `warning` in
 `proxy.conf`, and `PROXY CONFIG SET log-level <level>` changes it at runtime. The first line logged
-at startup (at `info`) states the level and the output.
+at startup (at `info`) gives the version, commit, whether the tree had local changes, build id,
+pid, port and worker count; the second states the level and the output.
 
 What each level carries:
 
@@ -345,8 +351,8 @@ What each level carries:
 | `critical` | The proxy, or one of its worker threads, can't go on: a bad `proxy.conf`, a listener that can't bind, an unreachable seed node at startup, a worker thread that fails to start or whose event loop fails |
 | `error` | An operation failed and was given up: out of memory (the client's command gets `-ERR out of memory`), `accept()` errors (logged once per run of the same error), `PROXY CONFIG SAVE` failures |
 | `warning` | Something was dropped, cut short or retried: a backend that can't be reached or that drops a connection, a command failed by a backend error, topology refresh failing (once when it starts failing, then `info` when it recovers), a `CLUSTER NODES` reply over 64 KB, more keys than a multi-key command handles, `MAX_NODES` / `MAX_REPLICAS` reached, settings that fall back to their default |
-| `info` | Startup settings, topology changes, pool sizes as they are set up, backend connections destroyed or reconnected, clients connecting and disconnecting, `PROXY CONFIG SET` / `SAVE` |
-| `debug` | Per command: the command log line (below), each pool connection taken and given back, each new on-demand backend connection, clients waiting for a full pool, refreshes that found no change, refused logins (user name only) |
+| `info` | Startup settings, topology changes, one line per worker and db when its pools are ready (node and connection count), backend connections destroyed or reconnected, clients connecting and disconnecting, `PROXY CONFIG SET` / `SAVE` |
+| `debug` | Each pool as it is set up (per worker, node and pool type), replica `CONFIG` pools opened, non-master nodes skipped while reading `CLUSTER NODES`; per command: the command log line (below), each pool connection taken and given back, each new on-demand backend connection, clients waiting for a full pool, refreshes that found no change, refused logins (user name only) |
 | `trace` | The command log's arguments (below) |
 
 **Command log.** At `debug`, every client command gets one line when the first byte of its reply
