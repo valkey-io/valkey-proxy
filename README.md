@@ -104,7 +104,7 @@ Before the first release, add a repository tag ruleset for `v*` that restricts t
 deletion to the maintainers team. Release tags can publish `:latest`, so the tag ref must be protected
 independently of this workflow.
 
-1. Set `PROXY_VERSION` in `src/proxy.h` to the new version and merge it to `main`.
+1. Set `PROXY_VERSION` in `src/version.h` to the new version and merge it to `main`.
 2. Tag that commit and push the tag:
 
    ```bash

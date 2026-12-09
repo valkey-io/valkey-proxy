@@ -49,9 +49,9 @@ jobs:
             gsub(/"/, "", $3)
             print $3
             exit
-          }' src/proxy.h)"
+          }' src/version.h)"
           if [[ "$proxy_version" != "${version%%-*}" ]]; then
-            echo "::error file=src/proxy.h::PROXY_VERSION is '${proxy_version}' but the tag is '${GITHUB_REF_NAME}'. Bump PROXY_VERSION before tagging."
+            echo "::error file=src/version.h::PROXY_VERSION is '${proxy_version}' but the tag is '${GITHUB_REF_NAME}'. Bump PROXY_VERSION before tagging."
             exit 1
           fi
 
