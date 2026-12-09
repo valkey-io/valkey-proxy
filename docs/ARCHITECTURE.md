@@ -82,6 +82,15 @@ The main thread also adds 1 to the worker's client count right away, before the 
 seen the new client. Otherwise, during a burst of new connections, every one of them would go to
 whichever worker happened to be least busy when the burst started.
 
+The main thread is also the one that stops the proxy. Before any other thread starts, `main()`
+installs a handler for `SIGTERM` and `SIGINT` and blocks both signals; every thread created after
+that inherits the blocked mask, and the main thread unblocks them only when it enters
+`accept_loop()`. So the handler always runs on the main thread, and no worker or refresh-thread
+system call is interrupted by it. Like valkey-server's, the handler does almost nothing: it notes the
+signal and writes one byte into a **shutdown pipe** that `accept_loop()` watches next to the listen
+sockets. `accept_loop()` then logs the signal, closes the listen sockets, removes the Unix socket
+file and exits with code 0 (see FEATURES.md §10).
+
 ### Workers: each one works on its own
 
 Each worker runs an **event loop**: it waits until one of its sockets has something to do (data to
