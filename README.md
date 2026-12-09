@@ -100,6 +100,10 @@ docker run --rm -v "$PWD/proxy.conf:/proxy.conf:ro" -p 7777:7777 ghcr.io/valkey-
 
 ## Releasing
 
+Before the first release, add a repository tag ruleset for `v*` that restricts tag creation, updates, and
+deletion to the maintainers team. Release tags can publish `:latest`, so the tag ref must be protected
+independently of this workflow.
+
 1. Set `PROXY_VERSION` in `src/proxy.h` to the new version and merge it to `main`.
 2. Tag that commit and push the tag:
 

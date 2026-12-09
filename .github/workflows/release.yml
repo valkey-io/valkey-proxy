@@ -29,6 +29,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       image: ${{ steps.version.outputs.image }}
+      latest: ${{ steps.version.outputs.latest }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,7 +45,11 @@ jobs:
 
           # The binary reports PROXY_VERSION (INFO proxy_version), so it must
           # match the tag. A pre-release reports its final version.
-          proxy_version="$(sed -n 's/^#define PROXY_VERSION "\(.*\)"$/\1/p' src/proxy.h)"
+          proxy_version="$(awk '$1 == "#define" && $2 == "PROXY_VERSION" {
+            gsub(/"/, "", $3)
+            print $3
+            exit
+          }' src/proxy.h)"
           if [[ "$proxy_version" != "${version%%-*}" ]]; then
             echo "::error file=src/proxy.h::PROXY_VERSION is '${proxy_version}' but the tag is '${GITHUB_REF_NAME}'. Bump PROXY_VERSION before tagging."
             exit 1
@@ -53,6 +58,7 @@ jobs:
           {
             echo "version=${version}"
             echo "prerelease=$([[ "$version" == *-* ]] && echo true || echo false)"
+            echo "latest=$([[ "$version" == *-* ]] && echo false || echo true)"
             # Registry refs must be lowercase; $GITHUB_REPOSITORY may not be.
             echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
           } | tee -a "$GITHUB_OUTPUT"
@@ -153,6 +159,7 @@ jobs:
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      LATEST: ${{ needs.prepare.outputs.latest }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -185,7 +192,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
           flavor: |
-            latest=auto
+            latest=${{ env.LATEST }}
 
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
