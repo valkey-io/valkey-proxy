@@ -151,6 +151,87 @@ static void accept_and_dispatch(int listen_fd) {
     }
 }
 
+/* ── shutdown on SIGTERM / SIGINT ───────────────────────────────────── */
+/* Same shape as valkey-server: the handler only records the signal and
+ * wakes accept_loop() through a pipe, which then logs and exits outside
+ * signal context. Clients are disconnected as the process exits; requests
+ * in flight aren't waited for. A second SIGINT (Ctrl+C again) exits at
+ * once, in case the normal path is stuck. */
+static volatile sig_atomic_t g_shutdown_sig;
+static int g_shutdown_r = -1, g_shutdown_w = -1;
+
+static void shutdown_signal_handler(int sig) {
+    int saved_errno = errno;
+    if (g_shutdown_sig && sig == SIGINT) {
+        /* fd 2 is the log file once log_init() has run. */
+        static const char msg[] = "valkey-proxy: second SIGINT received, exiting now\n";
+        ssize_t wn = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)wn;
+        _exit(1);
+    }
+    g_shutdown_sig = sig;
+    unsigned char b = 1;
+    ssize_t wn = write(g_shutdown_w, &b, 1); /* nonblocking; a full pipe already has a wakeup queued */
+    (void)wn;
+    errno = saved_errno;
+}
+
+/* Called before any other thread exists. The signals stay blocked in this
+ * thread until accept_loop() unblocks them, and every thread created in the
+ * meantime (or later, from those threads) inherits the blocked mask: only
+ * the main thread ever runs the handler, so no worker or refresh-thread
+ * syscall is cut short with EINTR. A signal sent during the rest of startup
+ * stays pending until then. */
+static void install_shutdown_handlers(void) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        LOG_CRITICAL(LC_MAIN, "pipe(shutdown): %s", strerror(errno));
+        exit(1);
+    }
+    for (int i = 0; i < 2; i++) {
+        set_nonblocking(fds[i]);
+        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    }
+    g_shutdown_r = fds[0];
+    g_shutdown_w = fds[1];
+
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    sigemptyset(&act.sa_mask);
+    act.sa_flags = SA_RESTART;
+    act.sa_handler = shutdown_signal_handler;
+    sigaction(SIGTERM, &act, NULL);
+    sigaction(SIGINT, &act, NULL);
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+static void unblock_shutdown_signals(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+}
+
+static void shutdown_now(void) {
+    unsigned char buf[64];
+    while (read(g_shutdown_r, buf, sizeof(buf)) > 0) {
+    }
+    LOG_WARN(LC_MAIN, "received %s, shutting down", g_shutdown_sig == SIGINT ? "SIGINT" : "SIGTERM");
+    if (g_tcp_fd >= 0) close(g_tcp_fd);
+    if (g_unix_fd >= 0) {
+        close(g_unix_fd);
+        unlink(g_config.unix_socket_path);
+    }
+    LOG_WARN(LC_MAIN, "valkey-proxy is now ready to exit, bye bye...");
+    exit(0);
+}
+
 /* Runs on the main thread for the life of the process: accepts every
  * client and hands it to the least-loaded worker, so connections spread
  * evenly instead of going to whichever worker woke up first. */
@@ -162,6 +243,11 @@ static void accept_loop(void) {
     }
     if (g_tcp_fd >= 0) el_add(el, g_tcp_fd, EL_READABLE);
     if (g_unix_fd >= 0) el_add(el, g_unix_fd, EL_READABLE);
+    if (el_add(el, g_shutdown_r, EL_READABLE) < 0) {
+        LOG_CRITICAL(LC_MAIN, "el_add(shutdown): %s", strerror(errno));
+        exit(1);
+    }
+    unblock_shutdown_signals();
     for (;;) {
         /* Wakes at local midnight to rotate the log file on time, even
          * when nothing is being logged (see log_rotate_check()). */
@@ -171,7 +257,12 @@ static void accept_loop(void) {
             LOG_CRITICAL(LC_MAIN, "el_poll (accept loop): %s", strerror(errno));
             break;
         }
-        for (int i = 0; i < n; i++) accept_and_dispatch(el->fired[i].fd);
+        for (int i = 0; i < n; i++) {
+            if (el->fired[i].fd == g_shutdown_r)
+                shutdown_now();
+            else
+                accept_and_dispatch(el->fired[i].fd);
+        }
     }
     el_destroy(el);
 }
@@ -534,6 +625,7 @@ int main(int argc, char **argv) {
                      shared, g_config.shared_connection_per_node, g_node_count, g_config.worker_thread_no,
                      g_config.max_connection);
     }
+    install_shutdown_handlers();
     topology_start_refresh_thread();
 
     g_tcp_fd = create_tcp_listener(g_config.bind_ip, g_config.proxy_port);
@@ -546,7 +638,7 @@ int main(int argc, char **argv) {
         LOG_INFO(LC_MAIN, "listening on %s (Unix socket)", g_config.unix_socket_path);
     }
 
-    int nw = g_config.worker_thread_no; /* clamped to [1, MAX_WORKERS] by parse_conf() */
+    int nw = g_config.worker_thread_no; /* checked to be in [1, MAX_WORKERS] by parse_conf() */
     LOG_INFO(LC_MAIN, "starting %d worker thread(s)", nw);
 
     for (int i = 0; i < nw; i++) {

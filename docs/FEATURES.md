@@ -398,3 +398,21 @@ next day.
   - the arguments after `MIGRATE ... AUTH` / `AUTH2`;
   - `ACL SETUSER` password and hash rules (`>`, `<`, `#`, `!`).
 - Replies are never logged, since some carry secrets (`CONFIG GET requirepass`).
+
+## 10. Stopping the proxy
+
+`SIGTERM` (what `kill`, `systemctl stop` and container runtimes send) and `SIGINT` (Ctrl+C) stop
+the proxy the way they stop valkey-server: the signal is only noted where it arrives, and the main
+thread then
+
+1. logs `received SIGTERM, shutting down` (or `SIGINT`) at `warning`;
+2. closes the TCP and Unix listen sockets and removes the Unix socket file;
+3. logs `valkey-proxy is now ready to exit, bye bye...` and exits with code 0.
+
+Client and backend connections are closed as the process exits: requests still in flight get no
+reply, and open transactions and subscriptions end, just as when valkey-server itself shuts down.
+A second `SIGINT` while shutting down exits at once with code 1.
+
+A signal that arrives during startup, before the cluster topology has been fetched, still ends the
+process at once (exit status 143 for `SIGTERM`); one that arrives later in startup is handled as
+soon as the proxy starts accepting clients.
