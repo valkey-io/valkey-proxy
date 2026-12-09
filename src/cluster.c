@@ -3,7 +3,16 @@
 #include <sys/time.h>
 
 /* ── recv_bulk (cluster discovery and version probe) ────────────────── */
-/* NULL with *out_len 0 on allocation failure: this also runs on the
+/* Bounds each read() in recv_bulk(): a node that accepts the connection
+ * but never answers (process hung, wrong service behind the port) would
+ * otherwise block the caller forever. */
+static void set_recv_timeout(int fd, int ms) {
+    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+/* Returns whatever arrived before EOF, an error or the receive timeout, so
+ * callers check it with bulk_complete(). NULL with *out_len 0 on allocation failure: this also runs on the
  * refresh thread, where one failed allocation shouldn't end the process. */
 static char *recv_bulk(int fd, size_t *out_len) {
     size_t cap = 65536, len = 0;
@@ -86,7 +95,8 @@ static int info_modules(const char *info, BackendModule *out, int cap) {
 }
 
 /* 1 if resp holds a whole bulk string. recv_bulk() returns whatever arrived
- * before SO_RCVTIMEO, and a cut-off INFO would drop modules and fields. */
+ * before SO_RCVTIMEO or EOF: a cut-off INFO would drop modules and fields,
+ * a cut-off CLUSTER NODES would drop nodes and leave their slots unmapped. */
 static int bulk_complete(const char *resp, size_t len) {
     if (len == 0 || resp[0] != '$') return 0;
     const char *eol = memchr(resp, '\n', len);
@@ -131,8 +141,7 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
         asked++;
         int fd = tcp_connect_timeout(nodes[i].ip, nodes[i].port, ms);
         if (fd < 0) continue;
-        struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        set_recv_timeout(fd, ms);
         if (write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
             close(fd);
             continue;
@@ -320,7 +329,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
  * fatal on failure). */
 static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_nodes, int *out_count, int *out_slot,
                                     ReplicaNode *out_reps, int *out_rcount) {
-    /* Short timeout, not tcp_connect()'s fixed 5s: this runs every refresh
+    /* Short timeout, not startup-fetch-timeout-ms (5s by default): this runs every refresh
      * cycle, and a cycle where every candidate source is down (the
      * last-good source, then each known node in turn) pays one timeout per
      * candidate -- at 5s that would stretch a single cycle out to 5+ seconds
@@ -328,6 +337,9 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
      * noticed. */
     int fd = tcp_connect_timeout(ip, port, g_config.backend_connect_timeout_ms);
     if (fd < 0) return -1;
+    /* Without it, one node that accepts but never answers would stall this
+     * thread for good, and no later failover would ever be noticed. */
+    set_recv_timeout(fd, g_config.backend_connect_timeout_ms);
     ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         close(fd);
@@ -336,7 +348,8 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
     size_t len;
     char *resp = recv_bulk(fd, &len);
     close(fd);
-    if (len == 0 || resp[0] == '-') {
+    /* An error reply, a timeout or a cut-off reply: try the next source. */
+    if (!bulk_complete(resp, len)) {
         free(resp);
         return -1;
     }
@@ -359,11 +372,14 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
 
 void fetch_cluster_nodes(void) {
     LOG_INFO(LC_CLUSTER, "connecting to %s:%d to fetch cluster topology", g_config.server_ip, g_config.server_port);
-    int fd = tcp_connect(g_config.server_ip, g_config.server_port);
+    /* Startup discovery may wait longer than the refresh thread: nothing is
+     * serving yet. startup-fetch-timeout-ms bounds the connect and each read. */
+    int fd = tcp_connect_timeout(g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms);
     if (fd < 0) {
         LOG_CRITICAL(LC_CLUSTER, "can't reach the seed node %s:%d", g_config.server_ip, g_config.server_port);
         exit(1);
     }
+    set_recv_timeout(fd, g_config.startup_fetch_timeout_ms);
     ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
@@ -374,11 +390,19 @@ void fetch_cluster_nodes(void) {
     size_t len;
     char *resp = recv_bulk(fd, &len);
     close(fd);
-    if (len == 0 || resp[0] == '-') {
+    if (len > 0 && resp[0] == '-') {
         /* Up to the first CR/LF: the error line, without its terminator. */
         int elen = 0;
-        while (resp && (size_t)elen < len && resp[elen] != '\r' && resp[elen] != '\n') elen++;
-        LOG_CRITICAL(LC_CLUSTER, "CLUSTER NODES failed: %.*s", elen, resp ? resp : "");
+        while ((size_t)elen < len && resp[elen] != '\r' && resp[elen] != '\n') elen++;
+        LOG_CRITICAL(LC_CLUSTER, "CLUSTER NODES failed: %.*s", elen, resp);
+        free(resp);
+        exit(1);
+    }
+    if (!bulk_complete(resp, len)) {
+        /* Timed out, closed early, or not a bulk reply at all: parsing a
+         * partial node list would leave the missing nodes' slots unmapped. */
+        LOG_CRITICAL(LC_CLUSTER, "no complete CLUSTER NODES reply from %s:%d within %dms (got %zu bytes)",
+                     g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms, len);
         free(resp);
         exit(1);
     }

@@ -73,6 +73,7 @@ static const Param PARAMS[] = {
     RW_INT("cluster-refresh-interval-ms", &g_config.cluster_refresh_interval_ms, 0),
     RW_INT("cluster-node-fail-grace-ms", &g_config.cluster_node_fail_grace_ms, 0),
     RW_INT("backend-connect-timeout-ms", &g_config.backend_connect_timeout_ms, 1),
+    RO_INT("startup-fetch-timeout-ms", &g_config.startup_fetch_timeout_ms),
     RO_STR("bind", g_config.bind_ip),
     RO_INT("port", &g_config.proxy_port),
     RO_STR("unix-socket", g_config.unix_socket_path),

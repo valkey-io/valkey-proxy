@@ -591,9 +591,13 @@ typedef struct {
      * own probes. Kept short by default so a momentarily-unreachable node
      * (e.g. a replica still finishing promotion, or a confirmed-dead seed)
      * doesn't tie up a worker thread or stall a whole refresh cycle for
-     * seconds -- unlike the one-shot startup discovery, which uses a fixed,
-     * more generous timeout since it blocks nothing but its own boot. */
+     * seconds -- unlike the one-shot startup discovery, which uses the more
+     * generous startup_fetch_timeout_ms since it blocks nothing but its own
+     * boot. */
     int backend_connect_timeout_ms;
+    /* Bounds both the connect and each read of the startup CLUSTER NODES
+     * fetch from server-ip:server-port (fetch_cluster_nodes()). */
+    int startup_fetch_timeout_ms;
     /* Overrides for what HELLO and INFO report about the backend; empty
      * means report what the backends say (see src/info.c). */
     char reported_version[32];
@@ -678,7 +682,6 @@ static inline void fd_unwatch(Worker *w, int fd, int events) {
 /* ── config / network ───────────────────────────────────────────────── */
 void parse_conf(const char *path);
 void set_nonblocking(int fd);
-int tcp_connect(const char *ip, int port);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);

@@ -4,6 +4,7 @@
 #include <poll.h>
 
 #define DEFAULT_BACKEND_CONNECT_TIMEOUT_MS  1000
+#define DEFAULT_STARTUP_FETCH_TIMEOUT_MS    5000
 #define DEFAULT_SHARED_CONNECTION_PER_NODE  4
 #define DEFAULT_MAX_PIPELINE_INFLIGHT       256
 #define DEFAULT_CLUSTER_REFRESH_INTERVAL_MS 500
@@ -52,6 +53,20 @@ static void add_users(const char *path, int lineno, const char *key, const char 
     memcpy(dst + used, val, strlen(val) + 1);
 }
 
+/* A setting that only makes sense as a positive number: a 0 or negative
+ * value is a mistake in the file, so refuse to start rather than guess. */
+static void require_positive(const char *path, const char *name, int val) {
+    if (val > 0) return;
+    LOG_CRITICAL(LC_CONFIG, "%s: %s must be positive (got %d)", path, name, val);
+    exit(1);
+}
+
+static void require_non_negative(const char *path, const char *name, int val) {
+    if (val >= 0) return;
+    LOG_CRITICAL(LC_CONFIG, "%s: %s can't be negative (got %d)", path, name, val);
+    exit(1);
+}
+
 void parse_conf(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -66,6 +81,7 @@ void parse_conf(const char *path) {
     g_config.cluster_refresh_interval_ms = DEFAULT_CLUSTER_REFRESH_INTERVAL_MS; /* 0 = periodic refresh disabled */
     g_config.cluster_node_fail_grace_ms = 10000;
     g_config.backend_connect_timeout_ms = DEFAULT_BACKEND_CONNECT_TIMEOUT_MS;
+    g_config.startup_fetch_timeout_ms = DEFAULT_STARTUP_FETCH_TIMEOUT_MS;
     g_config.backend_multiplexing = 1;
     g_config.shared_connection_per_node = DEFAULT_SHARED_CONNECTION_PER_NODE;
     g_config.max_pipeline_inflight = DEFAULT_MAX_PIPELINE_INFLIGHT;
@@ -120,6 +136,8 @@ void parse_conf(const char *path) {
             g_config.cluster_node_fail_grace_ms = atoi(val);
         else if (!strcmp(key, "backend-connect-timeout-ms"))
             g_config.backend_connect_timeout_ms = atoi(val);
+        else if (!strcmp(key, "startup-fetch-timeout-ms"))
+            g_config.startup_fetch_timeout_ms = atoi(val);
         else if (!strcmp(key, "backend-multiplexing"))
             g_config.backend_multiplexing = (!strcmp(val, "yes"));
         else if (!strcmp(key, "shared-connection-per-node"))
@@ -199,51 +217,25 @@ void parse_conf(const char *path) {
         LOG_CRITICAL(LC_CONFIG, "%s: port must be set to a port number between 1 and 65535", path);
         exit(1);
     }
-    if (g_config.db < 0) {
-        LOG_WARN(LC_CONFIG, "db can't be negative (got %d); falling back to default 0", g_config.db);
-        g_config.db = 0;
+    if (g_config.worker_thread_no < 1 || g_config.worker_thread_no > MAX_WORKERS) {
+        LOG_CRITICAL(LC_CONFIG, "%s: worker-thread-no must be between 1 and %d (got %d)", path, MAX_WORKERS,
+                     g_config.worker_thread_no);
+        exit(1);
     }
-    if (g_config.max_multikey_payload <= 0) {
-        LOG_WARN(LC_CONFIG, "max-multikey-payload must be positive (got %d); falling back to default %d",
-                 g_config.max_multikey_payload, DEFAULT_MAX_MULTIKEY_PAYLOAD);
-        g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
-    }
-    if (g_config.max_connection <= 0) {
-        LOG_WARN(LC_CONFIG, "max-connection must be positive (got %d); falling back to default %d",
-                 g_config.max_connection, DEFAULT_MAX_CONNECTIONS);
-        g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
-    }
-    /* 0 would make every backend connect time out at once, and as an
-     * SO_RCVTIMEO it means no timeout at all. */
-    if (g_config.backend_connect_timeout_ms <= 0) {
-        LOG_WARN(LC_CONFIG, "backend-connect-timeout-ms must be positive (got %d); falling back to default %d",
-                 g_config.backend_connect_timeout_ms, DEFAULT_BACKEND_CONNECT_TIMEOUT_MS);
-        g_config.backend_connect_timeout_ms = DEFAULT_BACKEND_CONNECT_TIMEOUT_MS;
-    }
-    if (g_config.shared_connection_per_node <= 0) {
-        LOG_WARN(LC_CONFIG, "shared-connection-per-node must be positive (got %d); falling back to default %d",
-                 g_config.shared_connection_per_node, DEFAULT_SHARED_CONNECTION_PER_NODE);
-        g_config.shared_connection_per_node = DEFAULT_SHARED_CONNECTION_PER_NODE;
-    }
-    if (g_config.max_pipeline_inflight <= 0) {
-        LOG_WARN(LC_CONFIG, "max-pipeline-inflight must be positive (got %d); falling back to default %d",
-                 g_config.max_pipeline_inflight, DEFAULT_MAX_PIPELINE_INFLIGHT);
-        g_config.max_pipeline_inflight = DEFAULT_MAX_PIPELINE_INFLIGHT;
-    }
-    if (g_config.transaction_replay_buffer_size < 0) {
-        LOG_WARN(LC_CONFIG, "transaction-replay-buffer-size can't be negative (got %d); using 0 (no replay)",
-                 g_config.transaction_replay_buffer_size);
-        g_config.transaction_replay_buffer_size = 0;
-    }
+    require_non_negative(path, "db", g_config.db);
+    /* backend-connect-timeout-ms: 0 would make every backend connect time
+     * out at once, and as an SO_RCVTIMEO it means no timeout at all. */
+    require_positive(path, "max-multikey-payload", g_config.max_multikey_payload);
+    require_positive(path, "max-connection", g_config.max_connection);
+    require_positive(path, "backend-connect-timeout-ms", g_config.backend_connect_timeout_ms);
+    require_positive(path, "startup-fetch-timeout-ms", g_config.startup_fetch_timeout_ms);
+    require_positive(path, "shared-connection-per-node", g_config.shared_connection_per_node);
+    require_positive(path, "max-pipeline-inflight", g_config.max_pipeline_inflight);
+    require_non_negative(path, "transaction-replay-buffer-size", g_config.transaction_replay_buffer_size);
     /* Shared connections are picked by slot % count, so the pool must hold
      * exactly this many at all times; with multiplexing off it's unused. */
     g_pool_min[POOL_SHARED] = g_pool_max[POOL_SHARED] =
         g_config.backend_multiplexing ? g_config.shared_connection_per_node : 0;
-    /* Clamp here, before any thread starts, so everything that walks
-     * g_workers (main(), the refresh thread, PROXY POOLS) agrees on how many
-     * workers there are. */
-    if (g_config.worker_thread_no < 1) g_config.worker_thread_no = 1;
-    if (g_config.worker_thread_no > MAX_WORKERS) g_config.worker_thread_no = MAX_WORKERS;
 }
 
 /* ── TCP / Unix helpers ─────────────────────────────────────────────── */
@@ -254,8 +246,8 @@ void set_nonblocking(int fd) {
 
 /* timeout_ms bounds only the "still connecting" wait (TCP handshake in
  * flight); ECONNREFUSED and similar immediate errors return right away
- * regardless of it. Kept separate from tcp_connect() below because the
- * right value differs sharply by caller: fetch_cluster_nodes()'s one-shot
+ * regardless of it. The caller passes it because the right value differs
+ * sharply by caller: fetch_cluster_nodes()'s one-shot
  * startup discovery (before any thread exists to block) can afford a
  * generous wait, but pool_new_fd() (worker thread, reconnecting to a
  * possibly still-booting promoted replica) and the periodic topology
@@ -345,10 +337,6 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     }
     freeaddrinfo(addresses);
     return fd;
-}
-
-int tcp_connect(const char *ip, int port) {
-    return tcp_connect_timeout(ip, port, 5000);
 }
 
 int create_tcp_listener(const char *ip, int port) {

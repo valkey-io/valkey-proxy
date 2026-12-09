@@ -43,11 +43,14 @@ when:
 - an option name isn't one the proxy knows, including the old `_` spellings such as
   `max_connection`;
 - an option is given without a value;
-- `server-ip` is longer than a hostname can be.
+- `server-ip` is longer than a hostname can be;
+- a numeric setting that must be positive (`max-connection`, `max-multikey-payload`,
+  `backend-connect-timeout-ms`, `startup-fetch-timeout-ms`, `shared-connection-per-node`,
+  `max-pipeline-inflight`) is 0 or negative;
+- `db` or `transaction-replay-buffer-size` is negative;
+- `worker-thread-no` is not between 1 and `MAX_WORKERS` (64).
 
-Numeric settings that must be positive (`max-connection`, `max-multikey-payload`,
-`backend-connect-timeout-ms`, `shared-connection-per-node`, `max-pipeline-inflight`) fall back to
-their default with a warning instead. Everything ends up in the global `g_config`, plus the pool
+Everything ends up in the global `g_config`, plus the pool
 sizes in `g_pool_min[]`/`g_pool_max[]`, and doesn't change while the proxy runs.
 
 ### Main thread: taking in new clients
