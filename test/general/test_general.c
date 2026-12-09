@@ -1026,13 +1026,16 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
         const char *args[1025];
         int arglens[1025];
         const int counts[] = {1, 256, 257, 512};
-        for (int same_slot = 0; same_slot < 2; same_slot++) {
+        for (int layout = 0; layout < 3; layout++) {
             for (int c = 0; c < 4; c++) {
                 int nkeys = counts[c];
                 args[0] = "MSET";
                 arglens[0] = 4;
                 for (int i = 0; i < nkeys; i++) {
-                    snprintf(keys[i], sizeof(keys[i]), same_slot ? "{fk}:%d" : "fk:%d", i);
+                    if (layout == 2)
+                        snprintf(keys[i], sizeof(keys[i]), "{b%c}%d", i % 7 < 4 ? 'a' : i % 7 < 6 ? 'b' : 'c', i);
+                    else
+                        snprintf(keys[i], sizeof(keys[i]), layout == 1 ? "{fk}:%d" : "fk:%d", i);
                     snprintf(values[i], sizeof(values[i]), "v%d", i);
                     args[i * 2 + 1] = keys[i];
                     arglens[i * 2 + 1] = (int)strlen(keys[i]);
@@ -1116,6 +1119,21 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
                       "UNLINK key counts 1/256/257/512: removes every key", pass, fail);
             }
         }
+        proxy_cmd(fd, r, sizeof(r), 13, "MSET",
+                  "{fb:a}:repeat", "1", "{fb:b}:repeat", "2", "{fb:a}:repeat", "3",
+                  "{fb:c}:repeat", "4", "{fb:b}:repeat", "5", "{fb:a}:repeat", "6");
+        CHECK(strcmp(r, "+OK") == 0, "MSET interleaved slots: duplicate keys succeed", pass, fail);
+        resp_send(fd, 5, "MGET", "{fb:a}:repeat", "{fb:b}:repeat", "{fb:c}:repeat", "{fb:a}:repeat");
+        resp_next_str(fd, r, sizeof(r));
+        int returned = r[0] == '*' ? atoi(r + 1) : 0;
+        int ordered = returned == 4;
+        const char *expected[] = {"6", "5", "4", "6"};
+        for (int i = 0; i < returned; i++) {
+            if (!resp_next_str(fd, r, sizeof(r)) || i >= 4 || strcmp(r, expected[i]) != 0) ordered = 0;
+        }
+        CHECK(ordered, "MSET interleaved slots: last duplicate value wins and MGET preserves order", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "DEL", "{fb:a}:repeat", "{fb:b}:repeat", "{fb:c}:repeat");
+
         args[0] = "MSETEX";
         arglens[0] = 6;
         for (int i = 0; i < 257; i++) {
