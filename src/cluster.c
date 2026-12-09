@@ -3,10 +3,6 @@
 #include <sys/time.h>
 
 /* ── recv_bulk (cluster discovery and version probe) ────────────────── */
-/* Startup discovery may wait longer than the refresh thread: nothing is
- * serving yet. Matches tcp_connect()'s fixed connect timeout. */
-#define STARTUP_FETCH_TIMEOUT_MS 5000
-
 /* Bounds each read() in recv_bulk(): a node that accepts the connection
  * but never answers (process hung, wrong service behind the port) would
  * otherwise block the caller forever. */
@@ -333,7 +329,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
  * fatal on failure). */
 static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_nodes, int *out_count, int *out_slot,
                                     ReplicaNode *out_reps, int *out_rcount) {
-    /* Short timeout, not tcp_connect()'s fixed 5s: this runs every refresh
+    /* Short timeout, not startup-fetch-timeout-ms (5s by default): this runs every refresh
      * cycle, and a cycle where every candidate source is down (the
      * last-good source, then each known node in turn) pays one timeout per
      * candidate -- at 5s that would stretch a single cycle out to 5+ seconds
@@ -376,12 +372,14 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
 
 void fetch_cluster_nodes(void) {
     LOG_INFO(LC_CLUSTER, "connecting to %s:%d to fetch cluster topology", g_config.server_ip, g_config.server_port);
-    int fd = tcp_connect(g_config.server_ip, g_config.server_port);
+    /* Startup discovery may wait longer than the refresh thread: nothing is
+     * serving yet. startup-fetch-timeout-ms bounds the connect and each read. */
+    int fd = tcp_connect_timeout(g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms);
     if (fd < 0) {
         LOG_CRITICAL(LC_CLUSTER, "can't reach the seed node %s:%d", g_config.server_ip, g_config.server_port);
         exit(1);
     }
-    set_recv_timeout(fd, STARTUP_FETCH_TIMEOUT_MS);
+    set_recv_timeout(fd, g_config.startup_fetch_timeout_ms);
     ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
@@ -404,7 +402,7 @@ void fetch_cluster_nodes(void) {
         /* Timed out, closed early, or not a bulk reply at all: parsing a
          * partial node list would leave the missing nodes' slots unmapped. */
         LOG_CRITICAL(LC_CLUSTER, "no complete CLUSTER NODES reply from %s:%d within %dms (got %zu bytes)",
-                     g_config.server_ip, g_config.server_port, STARTUP_FETCH_TIMEOUT_MS, len);
+                     g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms, len);
         free(resp);
         exit(1);
     }

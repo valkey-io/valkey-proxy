@@ -56,7 +56,7 @@ static int send_select(int fd, int db) {
 
 int pool_new_fd(Worker *w, ConnPool *p) {
     const ClusterNode *node = pool_node(w, p);
-    /* Short, configurable timeout (not tcp_connect()'s fixed 5s) -- this
+    /* Short, configurable timeout (not startup discovery's 5s) -- this
      * runs on the worker thread, so a node that's momentarily unreachable
      * (a replica still finishing promotion, a node about to be grace-
      * released) would otherwise stall every client this worker is serving,
