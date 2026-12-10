@@ -794,23 +794,9 @@ static int txn_deliver(Worker *w, ClientConn *cl, PoolConn *conn, const char *bu
 
 /* Index of the node a -MOVED reply points at, -1 if it isn't a known one. */
 static int txn_moved_target(Worker *w, const char *r, int len) {
-    char line[320];
-    int n = 0;
-    while (n < len && n < (int)sizeof(line) - 1 && r[n] != '\r' && r[n] != '\n') {
-        line[n] = r[n];
-        n++;
-    }
-    line[n] = '\0';
-    char *sp = strchr(line + 7, ' '); /* past "-MOVED <slot>" */
-    if (!sp) return -1;
-    char *host = sp + 1;
-    char *colon = strrchr(host, ':');
-    if (!colon) return -1;
-    *colon = '\0';
-    int port = atoi(colon + 1);
-    for (int i = 0; i < w->topo.node_count; i++)
-        if (w->topo.nodes[i].port == port && !strcmp(w->topo.nodes[i].ip, host)) return i;
-    return -1;
+    int slot, target;
+    if (redirect_parse(w, r, len, &slot, &target) != REDIR_MOVED) return -1;
+    return target;
 }
 
 /* Replays the transaction on node target: a fresh MULTI there (op

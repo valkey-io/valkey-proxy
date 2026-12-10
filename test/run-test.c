@@ -22,6 +22,7 @@ void run_transaction_tests(const char *host, int port, int *pass, int *fail);
 void run_acl_tests(const char *host, int port, int *pass, int *fail);
 void run_proxy_config_tests(const char *host, int port, int *pass, int *fail);
 void run_resp3_tests(const char *host, int port, int *pass, int *fail);
+void run_redirect_tests(const char *host, int port, int *pass, int *fail);
 void run_search_tests(const char *host, int port, int *pass, int *fail);
 void run_reported_tests(const char *host, int port, int *pass, int *fail);
 int test_acl_fixture_setup(const char *seed);
@@ -31,6 +32,7 @@ extern const char *g_test_acl_user;
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [--bloomfilter] [--json] [--search] [--string] [--pubsub] [--transaction] [--proxy-config] "
+            "[--redirect] "
             "[-h=<host>] [-p=<port>] [--cluster=<host:port>] [--reported=<host:port>]\n",
             prog);
     fprintf(stderr, "  -h=<host>      proxy IP address (default: 127.0.0.1)\n");
@@ -48,6 +50,8 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --pubsub       run Pub/Sub tests only\n");
     fprintf(stderr, "  --transaction  run transaction (MULTI / EXEC / WATCH) tests only\n");
     fprintf(stderr, "  --proxy-config run PROXY CONFIG (GET / SET / SAVE / HELP) tests only\n");
+    fprintf(stderr, "  --redirect     run MOVED / ASK tests only (migrates a slot: needs --cluster;\n"
+                    "                 also part of the default suites)\n");
     fprintf(stderr, "  (any of the suite options above runs only the selected suites, not the defaults)\n");
 }
 
@@ -61,6 +65,7 @@ int main(int argc, char *argv[]) {
     int run_pubsub = 0;
     int run_transaction = 0;
     int run_proxy_config = 0;
+    int run_redirect = 0;
     int run_defaults = 1;
     char cluster_seed[128] = "";
     char reported_host[64] = "";
@@ -106,6 +111,11 @@ int main(int argc, char *argv[]) {
             run_defaults = 0;
             continue;
         }
+        if (strcmp(argv[i], "--redirect") == 0) {
+            run_redirect = 1;
+            run_defaults = 0;
+            continue;
+        }
         fprintf(stderr, "Unknown argument: %s\n", argv[i]);
         usage(argv[0]);
         return 1;
@@ -145,6 +155,9 @@ int main(int argc, char *argv[]) {
         RUN_SUITE("pubsub", run_pubsub_tests);
         RUN_SUITE("transaction", run_transaction_tests);
         RUN_SUITE("acl", run_acl_tests);
+        /* Migrates a slot back and forth under the proxy (needs --cluster,
+         * SKIPs without it); puts it back where it was. */
+        RUN_SUITE("redirect", run_redirect_tests);
         if (reported_port) {
             p0 = pass;
             f0 = fail;
@@ -186,6 +199,10 @@ int main(int argc, char *argv[]) {
 
     if (run_proxy_config) {
         RUN_SUITE("proxy_config", run_proxy_config_tests);
+    }
+
+    if (run_redirect) {
+        RUN_SUITE("redirect", run_redirect_tests);
     }
 
     if (g_test_acl_user) test_acl_fixture_teardown();

@@ -15,7 +15,7 @@ POOL_TARGET = valkey-proxy
 POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
-              src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c \
+              src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c src/redirect.c \
               src/release.c
 BUILD_DIR   = build
 
@@ -66,6 +66,7 @@ TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitm
             test/string/test_string.c \
             test/zset/test_zset.c \
             test/resp3/test_resp3.c \
+            test/cluster_redirect/test_redirect.c \
             test/modules/bloomfilter/test_bloomfilter.c \
             test/modules/json/test_json.c \
             test/modules/search/test_search.c

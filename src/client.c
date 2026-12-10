@@ -407,18 +407,27 @@ void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn) {
     char *src_buf = client->using_pbuf ? client->pbuf : client->hbuf;
     int src_len = client->using_pbuf ? client->pbuf_len : client->hbuf_len;
 
-    if (conn->wbuf_cap < src_len) {
-        char *tmp = realloc(conn->wbuf, (size_t)src_len);
+    /* Resending after a -ASK (see redirect.c): ASKING goes right ahead of
+     * the command, and its +OK is dropped on arrival. */
+    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
+    int ask_len = client->asking_next ? (int)sizeof(ASKING) - 1 : 0;
+    if (conn->wbuf_cap < ask_len + src_len) {
+        char *tmp = realloc(conn->wbuf, (size_t)(ask_len + src_len));
         if (!tmp) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
         }
         conn->wbuf = tmp;
-        conn->wbuf_cap = src_len;
+        conn->wbuf_cap = ask_len + src_len;
     }
-    memcpy(conn->wbuf, src_buf, src_len);
-    conn->wbuf_len = src_len;
+    if (ask_len) {
+        memcpy(conn->wbuf, ASKING, (size_t)ask_len);
+        conn->skip_replies++;
+        client->asking_next = 0;
+    }
+    memcpy(conn->wbuf + ask_len, src_buf, src_len);
+    conn->wbuf_len = ask_len + src_len;
     conn->wbuf_off = 0;
     txn_record(client, src_buf, src_len);
 
@@ -594,7 +603,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
         }
         conn->rbuf_len += (int)n;
 
-        rlen = resp_response_len(conn->rbuf, conn->rbuf_len);
+        rlen = backend_skip_replies(conn);
         if (rlen < 0) {
             client_recover_after_backend_error(w, cl, conn, "bad backend response");
             return;
@@ -604,7 +613,14 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
     }
 
     {
-        int dr = deliver_backend_reply(w, cl, conn, conn->rbuf, rlen);
+        const char *reply = conn->rbuf;
+        int reply_len = rlen;
+        /* A -MOVED/-ASK for a keyed command, or for a blocking one whose
+         * slot moved while it waited: followed here (see redirect.c). */
+        if ((conn->pool->type == POOL_NORMAL || conn->pool->type == POOL_BLOCKING) && reply[0] == '-' &&
+            backend_redirect(w, cl, conn, rlen, &reply, &reply_len))
+            return;
+        int dr = deliver_backend_reply(w, cl, conn, reply, reply_len);
         if (dr == -2) return; /* already client_send_error()+close_client()'d */
         if (dr < 0) {
             client_recover_after_backend_error(w, cl, conn, "bad backend response");
@@ -1121,6 +1137,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
     if (pt != POOL_SUBSCRIPTION && client->sub_inflight && pubsub_hold_before_cmd(w, client)) return;
     CmdClass cls = classify_command(cmd, pt);
     client->total_cmd_len = total_cmd_len;
+    client->redirects = 0;
+    client->asking_next = 0;
     cmdlog_begin(w, client, cmd, cls, pt, argc);
 
     if (!cmd_is_supported(cmd)) {

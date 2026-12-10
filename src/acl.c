@@ -570,7 +570,7 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
         }
         conn->rbuf_len += (int)n;
 
-        rlen = resp_response_len(conn->rbuf, conn->rbuf_len);
+        rlen = backend_skip_replies(conn);
         if (rlen < 0) {
             client_send_error(w, cl, "bad backend response");
             close_client(w, cl);
@@ -667,7 +667,10 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
      * connection: relay it, but -- unlike the generic handle_backend_readable
      * path -- never pool_release() it; it stays pinned to cl. */
     {
-        int dr = deliver_backend_reply(w, cl, conn, conn->rbuf, rlen);
+        const char *reply = conn->rbuf;
+        int reply_len = rlen;
+        if (reply[0] == '-' && backend_redirect(w, cl, conn, rlen, &reply, &reply_len)) return;
+        int dr = deliver_backend_reply(w, cl, conn, reply, reply_len);
         if (dr == -2) return; /* already client_send_error()+close_client()'d */
         if (dr < 0) {
             client_send_error(w, cl, "bad backend response");

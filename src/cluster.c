@@ -721,6 +721,56 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     probe_backend_versions(nodes, count, has_slots);
 }
 
+/* On-demand refresh (see topology_request_refresh()): a pending request,
+ * and the condition variable the refresh thread waits on between cycles. */
+static pthread_mutex_t g_refresh_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_refresh_cv;
+static int g_refresh_requested;
+/* Fetches asked for this close to the previous one are held back until
+ * this much time has passed: a slot migration sends a burst of -MOVED. */
+#define REFRESH_ON_DEMAND_MIN_GAP_MS 100
+
+void topology_request_refresh(void) {
+    if (__atomic_load_n(&g_refresh_requested, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&g_refresh_mu);
+    __atomic_store_n(&g_refresh_requested, 1, __ATOMIC_RELAXED);
+    pthread_cond_signal(&g_refresh_cv);
+    pthread_mutex_unlock(&g_refresh_mu);
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+/* Sleeps until the next periodic refresh is due (none while the interval is
+ * 0), or until one is requested and at least the minimum gap has passed
+ * since last_fetch_ms. */
+static void refresh_wait(uint64_t last_fetch_ms) {
+    pthread_mutex_lock(&g_refresh_mu);
+    for (;;) {
+        /* Re-read every time: PROXY CONFIG SET may change it, and 0 turns
+         * periodic refresh off (on-demand refresh still runs). */
+        int interval_ms = __atomic_load_n(&g_config.cluster_refresh_interval_ms, __ATOMIC_RELAXED);
+        uint64_t now = monotonic_ms();
+        if (g_refresh_requested && now >= last_fetch_ms + REFRESH_ON_DEMAND_MIN_GAP_MS) break;
+        if (interval_ms > 0 && now >= last_fetch_ms + (uint64_t)interval_ms) break;
+        /* Wake at the earliest of: the minimum gap (a request is pending),
+         * the next periodic refresh, and 1s (to pick up a changed interval). */
+        uint64_t until = now + 1000;
+        if (g_refresh_requested && last_fetch_ms + REFRESH_ON_DEMAND_MIN_GAP_MS < until)
+            until = last_fetch_ms + REFRESH_ON_DEMAND_MIN_GAP_MS;
+        if (interval_ms > 0 && last_fetch_ms + (uint64_t)interval_ms < until)
+            until = last_fetch_ms + (uint64_t)interval_ms;
+        struct timespec ts = {.tv_sec = (time_t)(until / 1000), .tv_nsec = (long)(until % 1000) * 1000000L};
+        pthread_cond_timedwait(&g_refresh_cv, &g_refresh_mu, &ts);
+    }
+    if (g_refresh_requested) LOG_DEBUG(LC_CLUSTER, "refresh requested on demand (MOVED)");
+    __atomic_store_n(&g_refresh_requested, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_refresh_mu);
+}
+
 static void *topology_refresh_loop(void *arg) {
     (void)arg;
     char last_ip[sizeof(g_config.server_ip)];
@@ -729,17 +779,10 @@ static void *topology_refresh_loop(void *arg) {
     /* Failed cycles in a row: a run of them is logged once when it starts
      * and once when it ends, not every interval. */
     int fail_streak = 0;
+    uint64_t last_fetch_ms = monotonic_ms();
     for (;;) {
-        /* Re-read every cycle: PROXY CONFIG SET may change it, and 0 pauses
-         * refresh (checked again every second) without stopping the thread. */
-        int interval_ms = __atomic_load_n(&g_config.cluster_refresh_interval_ms, __ATOMIC_RELAXED);
-        int paused = interval_ms <= 0;
-        if (paused) interval_ms = 1000;
-        struct timespec ts;
-        ts.tv_sec = interval_ms / 1000;
-        ts.tv_nsec = (long)(interval_ms % 1000) * 1000000L;
-        nanosleep(&ts, NULL);
-        if (paused) continue;
+        refresh_wait(last_fetch_ms);
+        last_fetch_ms = monotonic_ms();
 
         ClusterNode dn[MAX_NODES];
         static ReplicaNode dr[MAX_REPLICAS];
@@ -789,8 +832,13 @@ static void *topology_refresh_loop(void *arg) {
 
 void topology_start_refresh_thread(void) {
     static atomic_int started;
-    if (__atomic_load_n(&g_config.cluster_refresh_interval_ms, __ATOMIC_RELAXED) <= 0) return;
     if (atomic_exchange(&started, 1)) return;
+    /* Waits with CLOCK_MONOTONIC deadlines (see refresh_wait()). */
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_refresh_cv, &ca);
+    pthread_condattr_destroy(&ca);
     pthread_t tid;
     if (pthread_create(&tid, NULL, topology_refresh_loop, NULL) != 0) {
         LOG_ERROR(LC_CLUSTER, "pthread_create(topology_refresh_loop) failed, topology refresh is off");
@@ -798,8 +846,11 @@ void topology_start_refresh_thread(void) {
         return;
     }
     pthread_detach(tid);
-    LOG_INFO(LC_CLUSTER, "topology refresh: every %dms (fail-grace=%dms)", g_config.cluster_refresh_interval_ms,
-             g_config.cluster_node_fail_grace_ms);
+    if (g_config.cluster_refresh_interval_ms > 0)
+        LOG_INFO(LC_CLUSTER, "topology refresh: every %dms and on MOVED (fail-grace=%dms)",
+                 g_config.cluster_refresh_interval_ms, g_config.cluster_node_fail_grace_ms);
+    else
+        LOG_INFO(LC_CLUSTER, "topology refresh: on MOVED only (fail-grace=%dms)", g_config.cluster_node_fail_grace_ms);
 }
 
 /* ── CRC16 for slot computation ─────────────────────────────────────── */

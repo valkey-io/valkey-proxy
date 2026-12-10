@@ -1,6 +1,6 @@
 # valkey-proxy
 
-A single-threaded, non-blocking proxy for Valkey/Redis Cluster written in C. It routes commands to the correct shard based on CRC16 key hashing, handles `MOVED` redirects automatically, and fans out multi-key commands across nodes.
+A single-threaded, non-blocking proxy for Valkey/Redis Cluster written in C. It routes commands to the correct shard based on CRC16 key hashing, follows `MOVED` and `ASK` redirects itself, and fans out multi-key commands across nodes.
 
 ## Build
 
@@ -115,6 +115,7 @@ Example:
 | `--reported=<host:port>` | **optional**, a second proxy whose config sets `reported-version 8.0.2`, `reported-role replica` and `reported-modules search:10002,json`: checks that HELLO and INFO report the overrides (without it those tests SKIP) |
 | `--bloomfilter` / `--json` / `--search` | run that module suite |
 | `--string` / `--pubsub` | run only that suite |
+| `--redirect` | run only the MOVED / ASK suite (also part of the default run), see below |
 
 Giving any suite option (`--bloomfilter`, `--json`, `--search`, `--string`, `--pubsub`) runs
 **only** the selected suites — the default suites are skipped. Several can be combined, e.g.
@@ -161,6 +162,23 @@ Without `--cluster` those tests print `[SKIP]` and everything else runs as befor
 **writes ACL state on the backend**, which is why it is opt-in. If a run is interrupted (e.g.
 Ctrl-C) the two users are left behind; the next `--cluster` run resets and removes them, or
 remove them by hand with `ACL DELUSER tc-proxy-acl tc-proxy-acl-ro` on each node.
+
+### MOVED / ASK tests (`--cluster`)
+
+The `redirect` suite (`test/cluster_redirect/test_redirect.c`) needs `--cluster` and at least two
+primaries; without them it prints `[SKIP]`. It migrates the slot of `{rdr}` to another primary by
+talking to the nodes directly (`CLUSTER SETSLOT IMPORTING` / `MIGRATING`, `MIGRATE`,
+`CLUSTER SETSLOT NODE`), checks through the proxy that commands get their normal replies while the
+slot migrates (`-ASK`) and after it has moved (`-MOVED`), and moves it back at the end. It covers
+single-key commands and pipelines, fan-out commands, an ACL user's commands, a `BLPOP` whose slot
+moves while it waits, `OBJECT ENCODING` (never multiplexed) and a `SET` over 16KB.
+
+- For the backend to really answer `-MOVED`, the suite turns periodic refresh off while it runs
+  (`PROXY CONFIG SET cluster-refresh-interval-ms 0` as `tc-proxy-acl`, then puts the old value
+  back), so start the proxy with `proxy-config-admin-users tc-proxy-acl`, as
+  `tools/ci/integration.sh` does. Without it the suite still runs, with a `[NOTE]`.
+- Run it against a proxy with `backend-multiplexing yes` and again with `no`: the two send most of
+  these commands different ways.
 
 ### RESP3 ordering note
 

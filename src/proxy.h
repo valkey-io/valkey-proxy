@@ -132,12 +132,14 @@ typedef struct Req Req;
 /* One request in flight on a POOL_SHARED connection, in the order it was
  * written to that connection (see src/mux.c): replies come back in the same
  * order, so the head entry always owns the next complete reply. Exactly one
- * of req/sub is set, or neither for internal==1 (the connection's own
- * HELLO 3 handshake). */
+ * of req/sub is set, or neither for an internal entry (the connection's
+ * own HELLO 3 handshake, or the ASKING ahead of a request redirected by
+ * -ASK). */
+enum { MUX_INT_NONE = 0, MUX_INT_HELLO, MUX_INT_ASKING };
 typedef struct {
     Req *req;
     FanoutSub *sub;
-    int internal;
+    int internal;      /* MUX_INT_* */
     int backend_resp3; /* reply to this entry comes back as RESP3 */
 } MuxEntry;
 
@@ -216,6 +218,10 @@ typedef struct {
      * src/txn.c), for as long as the pin lasts -- not just while a request
      * is in flight, unlike waiting_client. */
     ClientConn *txn_client;
+    /* Replies still to come on this connection for commands the proxy put
+     * ahead of the client's own (the ASKING of a -ASK redirect): dropped on
+     * arrival, see backend_skip_replies(). */
+    int skip_replies;
 } PoolConn;
 
 /* Usage counters for one ConnPool, reported by PROXY POOLS (see
@@ -307,6 +313,11 @@ struct ClientConn {
      * waiting there until the next readable event. */
     int read_eagain;
     int node_idx;
+    /* -MOVED/-ASK redirects followed for the command in progress (see
+     * redirect.c); asking_next = send ASKING ahead of it on the next
+     * connection it goes out on (see resume_client_after_conn()). */
+    int redirects;
+    int asking_next;
     int total_cmd_len;
     long long cmd_remaining;
     PoolConn *pending_conn;
@@ -421,6 +432,11 @@ struct FanoutSub {
     char *rbuf;
     int rbuf_len, rbuf_cap;
     int done, error;
+    /* Multiplexed subs only: the command as sent, kept to resend it after a
+     * -MOVED/-ASK (see mux.c), and the redirects followed so far. */
+    char *cmd;
+    int cmd_len;
+    int redirects;
 };
 
 struct FanoutCtx {
@@ -429,6 +445,7 @@ struct FanoutCtx {
      * POOL_SHARED connections and the aggregated reply completes req instead
      * of being written to client->wbuf. client->fanout_ctx stays NULL. */
     Req *req;
+    int db; /* the client's db when the subs went out */
     char cmd[16];
     int nsubs, ndone, had_error;
     FanoutSub *subs;
@@ -699,10 +716,14 @@ static inline uint64_t mono_us(void) {
 /* ── cluster ────────────────────────────────────────────────────────── */
 void fetch_cluster_nodes(void);
 int key_slot(const char *key, int klen);
-/* Starts the periodic topology refresh thread, once, if
- * cluster-refresh-interval-ms is positive. Safe to call again later (PROXY
- * CONFIG SET turning refresh on): only the first successful call starts it. */
+/* Starts the topology refresh thread, once: it refreshes every
+ * cluster-refresh-interval-ms (never while that is 0) and whenever
+ * topology_request_refresh() asks. */
 void topology_start_refresh_thread(void);
+/* Asks the refresh thread for a CLUSTER NODES fetch now (a -MOVED came
+ * back), whatever cluster-refresh-interval-ms is; requests close together
+ * share one fetch. Any thread. */
+void topology_request_refresh(void);
 /* Nudges every worker out of el_poll() (see cluster.c). */
 void wake_all_workers(void);
 static inline int topology_version_load(void) {
@@ -785,6 +806,10 @@ struct Req {
      * from the client later, since more commands may have run since. */
     int client_resp, nil_array_depth, pair_transform;
     CmdLog cmdlog; /* taken over from the client (see mux_req_new()) */
+    /* Set by mux_send_cmd(): the command as sent and where it went, kept to
+     * resend it after a -MOVED/-ASK; redirects = how many were followed. */
+    char *cmd;
+    int cmd_len, db, slot, redirects;
 };
 
 void mux_pool_init(Worker *w, ConnPool *p);
@@ -802,6 +827,35 @@ void mux_client_flush(Worker *w, ClientConn *client);
 void mux_client_release(ClientConn *client);
 void mux_conn_writable(Worker *w, PoolConn *conn);
 void mux_conn_readable(Worker *w, PoolConn *conn);
+
+/* ── -MOVED / -ASK redirects (see src/redirect.c) ──────────────────── */
+#define MAX_REDIRECTS 3
+enum { REDIR_NONE = 0, REDIR_MOVED, REDIR_ASK };
+/* Classifies a reply: REDIR_MOVED / REDIR_ASK with *slot and *target (an
+ * index into w->topo.nodes, -1 if the address isn't a known node), or
+ * REDIR_NONE. */
+int redirect_parse(Worker *w, const char *buf, int len, int *slot, int *target);
+/* A -MOVED: points this worker's slot map at target (if known) and asks for
+ * a topology refresh. */
+void redirect_on_moved(Worker *w, int slot, int target);
+/* What a client gets instead of a redirect the proxy can't follow. */
+extern const char REDIRECT_TRYAGAIN[];
+extern const int REDIRECT_TRYAGAIN_LEN;
+/* Logs a redirect the proxy is about to follow, or gives up on. */
+void redirect_log(Worker *w, int kind, int slot, int target, int redirects, int giving_up);
+/* The non-multiplexed paths (ACL connections, blocking commands): the
+ * client's current command is fully buffered and may be resent. */
+int client_cmd_resendable(const ClientConn *client);
+/* Drops the reply to an ASKING the proxy put ahead of a command
+ * (conn->skip_replies) from the front of conn->rbuf. Returns the length of
+ * the next complete reply after that, 0 if none yet, -1 on a bad one. */
+int backend_skip_replies(PoolConn *conn);
+/* A reply of rlen bytes in conn->rbuf for cl's command, on an ACL, a
+ * normal or a blocking connection: if it is a -MOVED/-ASK, resends the command to the
+ * node it names and returns 1 (conn is done with). Returns 0 to deliver
+ * *reply / *reply_len (preset by the caller to conn->rbuf / rlen), which
+ * is REDIRECT_TRYAGAIN for a redirect that can't be followed. */
+int backend_redirect(Worker *w, ClientConn *cl, PoolConn *conn, int rlen, const char **reply, int *reply_len);
 
 /* ── command routing ────────────────────────────────────────────────── */
 PoolType cmd_get_pool_type(const char *cmd);
@@ -897,6 +951,9 @@ void pubsub_release_all(Worker *w, ClientConn *cl);
 void pubsub_conn_relocated(ClientConn *cl, const PoolConn *old, PoolConn *nw);
 int client_unread(ClientConn *client, const char *data, int len);
 void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd);
+/* Sends the client's buffered command (hbuf or pbuf) to node_idx over a
+ * pool_type connection, or through its ACL connection, waiting for one if needed. */
+void client_dispatch_to_node(Worker *w, ClientConn *client, int node_idx, PoolType pool_type);
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen);
 /* Before a command that doesn't go to a subscription connection: if replies
  * are still owed on one, fences it and pushes the current command (hbuf)
