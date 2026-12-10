@@ -125,6 +125,7 @@ static void pool_fill_to(Worker *w, ConnPool *p, int want) {
         c->resp3_deferred_len = c->resp3_deferred_cap = 0;
         c->discard_on_release = 0;
         c->txn_client = NULL;
+        c->skip_replies = 0;
         if (fd < g_config.max_connection) w->backend_map[fd] = c;
         LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d (%d/%d)", w->thread_id,
                   POOL_NAME[p->type], fd, node->ip, node->port, p->db, p->count + 1, p->max);
@@ -232,6 +233,7 @@ PoolConn *pool_acquire_nb(Worker *w, ConnPool *p) {
             c->acl_hello_resp3 = 0;
             c->discard_on_release = 0;
             c->txn_client = NULL;
+            c->skip_replies = 0;
             if (fd < g_config.max_connection) w->backend_map[fd] = c;
             LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d (%d/%d)", w->thread_id,
                       POOL_NAME[p->type], fd, node->ip, node->port, p->db, p->count + 1, p->max);
@@ -343,6 +345,7 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
     c->resp3 = 0;
     c->resp3_handshake = 0;
     c->resp3_probe = 0;
+    c->skip_replies = 0;
     if (newfd < g_config.max_connection) w->backend_map[newfd] = c;
 
     const ClusterNode *node = pool_node(w, p);

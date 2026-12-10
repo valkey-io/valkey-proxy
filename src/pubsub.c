@@ -424,6 +424,10 @@ void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd) {
     }
 
     client->using_pbuf = 1;
+    client_dispatch_to_node(w, client, node_idx, POOL_BLOCKING);
+}
+
+void client_dispatch_to_node(Worker *w, ClientConn *client, int node_idx, PoolType pool_type) {
     client->node_idx = node_idx;
 
     if (client->acl_authenticated) {
@@ -437,7 +441,7 @@ void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd) {
         close_client(w, client);
         return;
     }
-    ConnPool *pool = &grp->node_pools[node_idx].pools[POOL_BLOCKING];
+    ConnPool *pool = &grp->node_pools[node_idx].pools[pool_type];
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
         client->state = CS_WAITING_CONN;

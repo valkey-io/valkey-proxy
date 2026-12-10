@@ -338,7 +338,7 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
         }
     }
 
-    int pools_changed = 0, refresh_on = 0;
+    int pools_changed = 0;
     for (int i = 0; i < npairs; i++) {
         const Param *p = which[i];
         int old = int_load(p);
@@ -353,7 +353,6 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
                      (unsigned long long)client->id);
         __atomic_store_n((int *)p->ptr, newval[i], __ATOMIC_RELAXED);
         if (p->pool >= 0) pools_changed = 1;
-        if (p->ptr == &g_config.cluster_refresh_interval_ms && newval[i] > 0) refresh_on = 1;
         if (p->ptr == &g_config.config_command_enable) config_command_log(newval[i]);
     }
     if (pools_changed) atomic_fetch_add_explicit(&g_pool_config_version, 1, memory_order_release);
@@ -361,8 +360,6 @@ static void proxy_config_set(Worker *w, ClientConn *client) {
 
     /* Every worker, this one included, resizes its pools on waking. */
     if (pools_changed) wake_all_workers();
-    /* Refresh was off at startup, so its thread never started. */
-    if (refresh_on) topology_start_refresh_thread();
     send_ok(w, client);
     return;
 out:

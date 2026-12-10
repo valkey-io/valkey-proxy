@@ -30,7 +30,7 @@ In short:
 |---|---|---|
 | Main | `valkey-proxy.c` | Reads the config, discovers the cluster, starts the other threads, then accepts new clients for as long as the proxy runs (`accept_loop()`). |
 | Worker (`worker-thread-no` of them) | `valkey-proxy.c` (`worker_thread()`) | Serves a group of clients. Each worker has its own event loop, its own backend connections and its own copy of the cluster layout. |
-| Topology refresh | `cluster.c` (`topology_refresh_loop()`) | Re-reads the cluster layout every `cluster-refresh-interval-ms` (default 500ms) and tells the workers when it has changed. |
+| Topology refresh | `cluster.c` (`topology_refresh_loop()`) | Re-reads the cluster layout every `cluster-refresh-interval-ms` (default 500ms), and whenever a worker gets `-MOVED`, and tells the workers when it has changed. |
 
 ### Main thread: reading the config
 
@@ -129,8 +129,12 @@ At startup, `fetch_cluster_nodes()` sends `CLUSTER NODES` to the configured addr
 which can be a hostname) and records the result in the globals `g_nodes`, `g_slot_map`,
 `g_node_gen` and `g_node_has_slots`, and sets `g_topology_version` to 1.
 
-Unless `cluster-refresh-interval-ms` is 0, the refresh thread repeats this on a timer (every 500ms
-by default), each time over a new short-lived connection:
+The refresh thread repeats this on a timer (every `cluster-refresh-interval-ms`, 500ms by default;
+never while it is 0), and also as soon as a worker calls `topology_request_refresh()` after a
+`-MOVED` (see [Slot moved or migrating](#slot-moved-or-migrating-redirectc)). It waits on a
+condition variable between rounds (`refresh_wait()`); requests that come close together share one
+round, with at least 100ms between rounds asked for that way. Each round uses a new short-lived
+connection:
 
 - It first asks the node that last answered with a usable layout. That starts out as the configured
   address.
@@ -321,7 +325,8 @@ including exactly which commands can be queued, are in [FEATURES.md](FEATURES.md
   mistake.
 - **Rejected commands:** if the proxy or the backend rejects a command inside `MULTI`, the
   transaction is marked as failed (`txn_dirty`), and `EXEC` answers `-EXECABORT`.
-- **Slot moved:** commands keep going to the node picked at the start. If the slot has moved since,
+- **Slot moved:** commands keep going to the node picked at the start (unlike other commands, see
+  [Slot moved or migrating](#slot-moved-or-migrating-redirectc)). If the slot has moved since,
   the backend answers `-MOVED` without running anything. A transaction without `WATCH` is then
   replayed on the new node from a copy of its queued commands (`txn_buf`, up to
   `transaction-replay-buffer-size` bytes, at most twice). A transaction with `WATCH` can't be
@@ -332,6 +337,44 @@ including exactly which commands can be queued, are in [FEATURES.md](FEATURES.md
   `MULTI` makes it answer `-EXECABORT`.
 - **RESP2 clients:** each element of `EXEC`'s reply is converted the same way as the reply to the
   command queued in that position.
+
+#### Slot moved or migrating (`redirect.c`)
+
+A backend answers `-MOVED <slot> <host:port>` when the slot has moved to another primary, and
+`-ASK <slot> <host:port>` while the slot is migrating and the key is already on the importing node.
+The proxy follows both itself, so clients never see them (the behaviour is described in
+[FEATURES.md](FEATURES.md) §11):
+
+- **Recognising them:** `redirect_parse()` returns the kind, the slot and the target's index in the
+  worker's `topo.nodes` (-1 if that address isn't a known node).
+- **`-MOVED`:** `redirect_on_moved()` sets `w->topo.slot_map[slot]` to the target, which is safe
+  because the snapshot is the worker's own (the next published layout overwrites it), and calls
+  `topology_request_refresh()`. The command is then resent to the target.
+- **`-ASK`:** the command is resent to the target with `ASKING` in front of it, on the same
+  connection; the slot map is left alone. The reply to `ASKING` is dropped on arrival: on a shared
+  connection it is an internal `MuxEntry` (`MUX_INT_ASKING`, like the `HELLO 3` handshake), on any
+  other connection `PoolConn.skip_replies` counts replies to drop (`backend_skip_replies()`).
+- **Keeping the command to resend it:** each path needs the whole command after it has gone out.
+  - A multiplexed request keeps a copy, plus its db and slot, in its `Req` (`cmd`, `db`, `slot`),
+    and is resent by `mux_redirect()` on the target's connection for the same slot index. The `Req`
+    stays where it is in the client's list, so the reply order doesn't change.
+  - A fan-out piece keeps its command in `FanoutSub.cmd` and the db in `FanoutCtx.db`. Pieces are
+    split per slot, so a redirect concerns exactly one of them, which alone is sent again:
+    `mux_redirect()` on a shared connection, `fanout_sub_redirect()` on a `POOL_NORMAL` one.
+  - Other commands (one at a time, ACL users, blocking commands) are still in the client's
+    `hbuf`/`pbuf`. `backend_redirect()` releases the connection (an ACL user's stays pinned) and
+    sends the command again through `client_dispatch_to_node()` or `acl_route_business_cmd()`;
+    `ClientConn.asking_next` makes `resume_client_after_conn()` put `ASKING` in front.
+- **Giving up:** each command follows at most `MAX_REDIRECTS` (3), counted in `Req.redirects`,
+  `FanoutSub.redirects` or `ClientConn.redirects` (reset for every new command). Past that, for an
+  unknown target, or when the command isn't held whole (a non-multiplexed command over 16KB is
+  streamed: `client_cmd_resendable()`), the client gets `REDIRECT_TRYAGAIN`. An orphaned request
+  (its client gone) is just completed.
+- **Fan-out errors:** `fanout_agg_mget()`, `fanout_agg_lcs()` and the count for `DEL`, `EXISTS`,
+  `TOUCH`, `UNLINK` return the first failed piece's error (`fanout_first_error()`) instead of a nil,
+  an empty string or a 0 in its place.
+
+Transactions follow `-MOVED` their own way (see the next section) and don't follow `-ASK`.
 
 ### 4. Sending the reply: RESP2 and RESP3 (`hello.c`, `resp.c`)
 
@@ -371,12 +414,13 @@ Clients can use either version of the protocol, RESP2 or RESP3, and switch with 
 | `valkey-proxy.c` | `main()`, listeners, the accept loop, worker threads, handing clients to workers |
 | `config.c` | Reading `proxy.conf`, socket helpers (`tcp_connect_timeout()`, listeners), TLS setup |
 | `event_loop.c`, `el_*.c` | The event loop, on top of epoll / kqueue / event ports / select |
-| `cluster.c` | Discovering the cluster with `CLUSTER NODES`, periodic refresh, publishing changes, `key_slot()` |
+| `cluster.c` | Discovering the cluster with `CLUSTER NODES`, periodic and on-demand refresh, publishing changes, `key_slot()` |
 | `client.c` | The client state machine, command dispatch, single-key commands, delivering backend replies |
 | `resp.c` | RESP parsing, extracting arguments and keys, RESP3 → RESP2 conversion |
 | `cmd.c` | Command tables; picking the pool type and command class |
 | `pool.c` | One-at-a-time connection pools, the wait queue, updating pools after a layout change |
 | `mux.c` | Multiplexing over `POOL_SHARED` connections |
+| `redirect.c` | Following `-MOVED` and `-ASK` replies |
 | `txn.c` | Transactions: `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`, the pinned connection, replay after `-MOVED` |
 | `fanout.c` | Fan-out, sent-to-every-node and proxy-answered commands, combining replies |
 | `pubsub.c` | Pub/Sub sessions |
@@ -396,14 +440,16 @@ Clients can use either version of the protocol, RESP2 or RESP3, and switch with 
   client connections, backend connections and listeners all count. At startup the proxy tries to
   raise the operating system's open-file limit (`RLIMIT_NOFILE`) to match.
 - Periodic topology refresh is on by default, every 500ms (`cluster-refresh-interval-ms 500`). With
-  it set to 0, the proxy doesn't notice failovers or resharding until it's restarted.
+  it set to 0, the proxy notices a resharding through the `-MOVED` replies it gets, but a failover
+  only after a restart.
 - The version and modules reported by `HELLO` and `INFO` are read again only when the layout
   changes. An upgrade done in place (same addresses) or a `MODULE LOAD` that leaves the layout as it
   was shows up only after the next layout change or a restart. `reported-version` and
   `reported-modules` can set them explicitly.
-- Outside transactions, the proxy doesn't follow `-MOVED` or `-ASK` replies. A slot that has moved
-  is picked up only by the next topology refresh. Inside a transaction, `-ASK` and `-TRYAGAIN` are
-  returned to the client as they are.
+- While a slot migrates, a command with several keys in that slot gets Valkey's `-TRYAGAIN` when
+  the keys are split between the two nodes; the proxy passes it on. A non-multiplexed single-key
+  command over 16KB that gets `-MOVED`/`-ASK` is answered `-TRYAGAIN`, since the proxy doesn't hold
+  all of it. Inside a transaction, `-ASK` and `-TRYAGAIN` are returned to the client as they are.
 - Once the refresh thread has switched to another node, it doesn't go back to the configured
   `server-ip`. If that is a DNS name that later points to new nodes, the proxy only notices if one
   of the nodes it already knows still answers.

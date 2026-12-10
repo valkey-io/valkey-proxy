@@ -150,7 +150,7 @@ Valkey's `CONFIG SET` wording (`can't set immutable config`, `Unknown option ...
 |---|---|---|
 | `max-pipeline-inflight`, `max-multikey-payload`, `backend-connect-timeout-ms` | ≥ 1 | On the next command / connect |
 | `transaction-replay-buffer-size`, `cluster-node-fail-grace-ms` | ≥ 0 | On the next transaction / refresh cycle |
-| `cluster-refresh-interval-ms` | ≥ 0 | From the next cycle; 0 pauses refresh, and a positive value starts it if it was off at startup |
+| `cluster-refresh-interval-ms` | ≥ 0 | From the next cycle; 0 stops periodic refresh (a `-MOVED` still triggers one, see §11) |
 | `config-command-enable` | 0 or 1 | On the next `CONFIG` command; each change is logged (turning it on with a warning that the shards' configurations may end up inconsistent, which is also logged at startup when the config file sets it to 1) |
 | `min-<pool>-connection` / `max-<pool>-connection` (`normal`, `blocking`, `subscription`, `transaction`, `acl`) | min ≥ 0, 1 ≤ max ≤ `max-connection`, min ≤ max | Each worker resizes its own pools as soon as it wakes: raising `min` opens connections up to it, raising `max` hands the new room to clients waiting for a connection, lowering `max` closes idle connections past it at once and busy ones as they're released |
 | `log-level` | `trace`, `debug`, `info`, `warn` (or `warning`), `error`, `critical`, `off`, any case | At once, on every thread; `GET` and `SAVE` write the name (see §9) |
@@ -237,7 +237,7 @@ directly affect command behavior are listed here:
 | `min-transaction-connection` / `max-transaction-connection` | 0 / 10 | Connections pinned by transactions (see §8); when all are in use, further transactions wait for one |
 | `transaction-replay-buffer-size` | 1048576 | Most bytes of queued commands kept per transaction for replaying it on the new node after `-MOVED` (see §8); 0 disables replay |
 | `min-acl-connection` / `max-acl-connection` | 0 / 10 | `ACL`/`AUTH`, plus each authenticated client's dedicated per-node connections |
-| `cluster-refresh-interval-ms` | 500 | How often (ms) the cluster topology is refreshed in the background; 0 disables it |
+| `cluster-refresh-interval-ms` | 500 | How often (ms) the cluster topology is refreshed in the background; 0 disables periodic refresh, but a `-MOVED` from a backend still triggers one (see §11) |
 | `config-command-enable` | 0 | 1 lets clients run `CONFIG GET` / `CONFIG SET`, sent to every primary and replica (see §3.3); 0 refuses them. Settable at runtime with `PROXY CONFIG SET` |
 | `proxy-config-admin-users` / `proxy-config-readonly-users` | unset | ACL users (after `AUTH`) who may run every `PROXY CONFIG` subcommand / only `GET` and `HELP`; unset means nobody (see §3.4) |
 | `max-connection` | 4000 | Per-worker-thread fd budget (client sockets + backend connections + listener fd(s)) |
@@ -292,7 +292,8 @@ on one backend connection, pinned to the client from its first `WATCH` or first 
   Replay is skipped, and the `-MOVED` returned, when the transaction has more than
   `transaction-replay-buffer-size` bytes of queued commands, the new node isn't in the proxy's
   topology yet, or it has already been redirected twice. With `WATCH`, `EXEC` returns nil instead.
-  `-ASK` and `-TRYAGAIN` (a slot migration in progress) are returned as-is.
+  `-ASK` and `-TRYAGAIN` (a slot migration in progress) are returned as-is. Outside transactions,
+  `-MOVED` and `-ASK` are followed by the proxy (see §11).
 - **RESP3**: a RESP2 client gets each element of `EXEC`'s reply converted like the reply to the
   command queued in its position.
 - **ACL users** run their transactions on their own per-node connections instead of the transaction
@@ -416,3 +417,40 @@ A second `SIGINT` while shutting down exits at once with code 1.
 A signal that arrives during startup, before the cluster topology has been fetched, still ends the
 process at once (exit status 143 for `SIGTERM`); one that arrives later in startup is handled as
 soon as the proxy starts accepting clients.
+
+## 11. Slot migration: `-MOVED` and `-ASK`
+
+While a slot is being migrated, or after it has moved, a backend can answer `-MOVED <slot> <host:port>`
+or `-ASK <slot> <host:port>`. Clients see the proxy as a standalone server and can't follow either,
+so the proxy follows them itself: **a client never gets `-MOVED` or `-ASK`** (outside a transaction,
+see §8).
+
+- **`-MOVED`** (the slot now lives on another primary): the worker points its own slot map at the new
+  owner straight away, so its next commands for the slot go there, and asks for a topology refresh
+  so every worker learns it. The command is then resent to the new owner.
+- **`-ASK`** (the slot is migrating and this key is already on the importing node): the command alone
+  is resent to the importing node, preceded by `ASKING`. The slot map isn't changed.
+- **Topology refresh on `-MOVED`**: the refresh runs even with `cluster-refresh-interval-ms 0`, which
+  only turns periodic refresh off. Requests close together share one `CLUSTER NODES` fetch, with at
+  least 100ms between fetches.
+- **Where it applies**: single-key commands, same-slot multi-key commands (`EVAL`, `RENAME`, ...),
+  each per-slot piece of fan-out commands (`MGET`, `MSET`, `DEL`, `EXISTS`, ...), blocking commands
+  (a `BLPOP` waiting on a slot that moves away gets `-MOVED` from Valkey and is sent again to the new
+  owner), and the commands of clients logged in as their own ACL user. Both with and without
+  `backend-multiplexing`. Pipelined replies stay in command order.
+- **When the proxy can't follow**: after 3 redirects for one command, when the address isn't a node
+  the proxy knows (yet), or for a single-key command over 16KB that isn't multiplexed (it is streamed
+  to the backend as it arrives, so the proxy never holds all of it), the client gets
+  `-TRYAGAIN cluster topology is changing, please retry` instead. A `-MOVED` still corrects the slot
+  map and triggers a refresh first, so a retry goes through.
+- **Fan-out replies**: if a piece of `MGET`, `LCS` or `DEL`/`EXISTS`/`TOUCH`/`UNLINK` fails, the
+  client gets that error rather than a nil, an empty string or a count that leaves the piece out.
+
+Known limitations:
+
+- During a migration, a command with several keys in one slot gets `-TRYAGAIN Multiple keys request
+  during rehashing of slot` when some of its keys have already moved and some haven't. Valkey itself
+  answers this (no node holds all the keys), and the proxy passes it on; clients retry `-TRYAGAIN`.
+- A blocking command sent again after a redirect starts its timeout over, so it can wait a little
+  longer in total than asked.
+- Inside a transaction, `-ASK` and `-TRYAGAIN` are returned as they are (see §8).

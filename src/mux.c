@@ -149,14 +149,16 @@ static MuxEntry mux_mq_pop(PoolConn *c) {
 /* Queues buf as the next request on c, preceded by a HELLO 3 handshake the
  * first time c is used after backends went RESP3 (see hello.c) -- written
  * ahead of the request on the same connection, so everything queued from
- * then on is answered in RESP3. Fills e->backend_resp3. -1 on allocation
- * failure, with nothing queued. */
-static int mux_write(Worker *w, PoolConn *c, MuxEntry *e, const char *buf, int len) {
+ * then on is answered in RESP3 -- and, when asking is set (a -ASK redirect),
+ * by an ASKING right in front of it. Fills e->backend_resp3. -1 on
+ * allocation failure, with nothing queued but a HELLO 3. */
+static int mux_write(Worker *w, PoolConn *c, MuxEntry *e, const char *buf, int len, int asking) {
     static const char HELLO3[] = "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n";
+    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
     if (c->wbuf_off > 0 && c->wbuf_off == c->wbuf_len) c->wbuf_off = c->wbuf_len = 0;
     int queued_hello = 0;
     if (resp3_conn_needs_upgrade(c)) {
-        MuxEntry hello = {.internal = 1};
+        MuxEntry hello = {.internal = MUX_INT_HELLO};
         int mark = c->wbuf_len;
         if (mux_wbuf_append(c, HELLO3, (int)sizeof(HELLO3) - 1) < 0) return -1;
         if (mux_mq_push(c, hello) < 0) {
@@ -168,10 +170,23 @@ static int mux_write(Worker *w, PoolConn *c, MuxEntry *e, const char *buf, int l
     }
     e->backend_resp3 = c->resp3 || c->resp3_handshake;
     int mark = c->wbuf_len;
-    int rc = 0;
-    if (mux_wbuf_append(c, buf, len) < 0 || mux_mq_push(c, *e) < 0) {
-        c->wbuf_len = mark; /* a HELLO 3 queued above stays: its reply is due */
-        rc = -1;
+    int rc = 0, asked = 0;
+    if (asking) {
+        MuxEntry ask = {.internal = MUX_INT_ASKING};
+        if (mux_wbuf_append(c, ASKING, (int)sizeof(ASKING) - 1) < 0 || mux_mq_push(c, ask) < 0)
+            rc = -1;
+        else
+            asked = 1;
+    }
+    if (rc == 0 && (mux_wbuf_append(c, buf, len) < 0 || mux_mq_push(c, *e) < 0)) rc = -1;
+    if (rc < 0) {
+        /* A HELLO 3 queued above stays: its reply is due. An ASKING doesn't:
+         * it is still the queue's tail, so it comes back off. */
+        if (asked) {
+            c->mq_len--;
+            c->pool->in_use--;
+        }
+        c->wbuf_len = mark;
     } else {
         mux_stat_add(&c->pool->stats.acquires, 1);
         atomic_store_explicit(&c->pool->stats.in_use, c->pool->in_use, memory_order_relaxed);
@@ -248,15 +263,69 @@ void mux_conn_writable(Worker *w, PoolConn *c) {
     fd_unwatch(w, c->fd, EL_WRITABLE);
 }
 
+/* A -MOVED/-ASK for a request (req) or a fan-out sub-request (sub): resends
+ * it to the node the reply names (see redirect.c), or answers it with
+ * REDIRECT_TRYAGAIN when that can't be done. Returns 1 if buf was such a
+ * reply and has been dealt with, 0 to deliver it as usual. */
+static int mux_redirect(Worker *w, Req *req, FanoutSub *sub, const char *buf, int len) {
+    int slot, target;
+    int kind = redirect_parse(w, buf, len, &slot, &target);
+    if (kind == REDIR_NONE) return 0;
+    /* Orphaned (client gone): the reply is dropped anyway. */
+    if (req ? !req->client : !sub->ctx->client) return 0;
+    if (kind == REDIR_MOVED) redirect_on_moved(w, slot, target);
+
+    const char *cmd = req ? req->cmd : sub->cmd;
+    int cmd_len = req ? req->cmd_len : sub->cmd_len;
+    int *redirects = req ? &req->redirects : &sub->redirects;
+    int db = req ? req->db : sub->ctx->db;
+    int cslot = req ? req->slot : sub->slot;
+    if (!cmd || target < 0 || *redirects >= MAX_REDIRECTS) {
+        redirect_log(w, kind, slot, target, *redirects, 1);
+        if (req)
+            mux_req_complete(w, req, REDIRECT_TRYAGAIN, REDIRECT_TRYAGAIN_LEN);
+        else
+            fanout_sub_complete(w, sub, REDIRECT_TRYAGAIN, REDIRECT_TRYAGAIN_LEN, 0);
+        return 1;
+    }
+    (*redirects)++;
+    redirect_log(w, kind, slot, target, *redirects, 0);
+
+    /* Same slot, so the same connection index on the new node: commands on
+     * one key keep their order there too. */
+    PoolConn *nc = mux_conn_for(w, db, target, cslot);
+    MuxEntry ne = {.req = req, .sub = sub};
+    if (sub) sub->node_idx = target;
+    const char *err = NULL;
+    if (!nc)
+        err = "-ERR backend connection error\r\n";
+    else if (mux_write(w, nc, &ne, cmd, cmd_len, kind == REDIR_ASK) < 0)
+        err = "-ERR out of memory\r\n";
+    if (err) {
+        if (req)
+            mux_req_complete(w, req, err, (int)strlen(err));
+        else
+            fanout_sub_complete(w, sub, NULL, 0, 0);
+    }
+    return 1;
+}
+
 /* Hands one complete reply to the entry it answers. Returns -1 if the reply
  * means c itself must be dropped (its HELLO 3 was refused). */
 static int mux_entry_deliver(Worker *w, PoolConn *c, MuxEntry *e, const char *buf, int len) {
+    if (e->internal == MUX_INT_ASKING) {
+        /* The request right behind it gets the redirect again if this
+         * failed, and runs out of redirects eventually. */
+        if (buf[0] == '-') LOG_DEBUG(LC_PROXY, "[worker %d] ASKING refused: %.*s", w->thread_id, len - 2, buf);
+        return 0;
+    }
     if (e->internal) {
         if (buf[0] == '-') return -1;
         c->resp3 = 1;
         c->resp3_handshake = 0;
         return 0;
     }
+    if (buf[0] == '-' && mux_redirect(w, e->req, e->sub, buf, len)) return 0;
     if (e->sub) {
         fanout_sub_complete(w, e->sub, buf, len, e->backend_resp3);
         return 0;
@@ -430,6 +499,7 @@ static int client_wbuf_append(ClientConn *cl, const char *buf, int len) {
 }
 
 static void mux_req_free(Req *req) {
+    free(req->cmd);
     free(req->reply);
     free(req);
 }
@@ -521,11 +591,22 @@ int mux_send_cmd(Worker *w, ClientConn *client, int node_idx, int slot, const ch
         close_client(w, client);
         return -1;
     }
+    /* Kept to resend after a -MOVED/-ASK (see mux_redirect()). Without it
+     * such a reply becomes TRYAGAIN. */
+    req->cmd = malloc((size_t)len);
+    if (req->cmd) {
+        memcpy(req->cmd, buf, (size_t)len);
+        req->cmd_len = len;
+    }
+    req->db = client->db;
+    req->slot = slot;
     PoolConn *c = mux_conn_for(w, client->db, node_idx, slot);
     MuxEntry e = {.req = req};
-    const char *err = !c ? "-ERR backend connection error\r\n"
-                      : mux_write(w, c, &e, buf, len) < 0 ? "-ERR out of memory\r\n"
-                                                          : NULL;
+    const char *err = NULL;
+    if (!c)
+        err = "-ERR backend connection error\r\n";
+    else if (mux_write(w, c, &e, buf, len, 0) < 0)
+        err = "-ERR out of memory\r\n";
     if (err) {
         int fd = client->fd;
         mux_req_complete(w, req, err, (int)strlen(err));
@@ -540,7 +621,7 @@ int mux_send_sub(Worker *w, FanoutSub *sub, int db, const char *buf, int len) {
     PoolConn *c = mux_conn_for(w, db, sub->node_idx, sub->slot);
     if (!c) return -1;
     MuxEntry e = {.sub = sub};
-    return mux_write(w, c, &e, buf, len);
+    return mux_write(w, c, &e, buf, len, 0);
 }
 
 /* handle_client_writable() for a client whose wbuf holds multiplexed

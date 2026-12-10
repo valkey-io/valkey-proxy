@@ -13,7 +13,10 @@
 /* ── fanout sub-request completion ─────────────────────────────────── */
 void fanout_ctx_free(FanoutCtx *ctx) {
     if (!ctx) return;
-    for (int i = 0; i < ctx->nsubs; i++) free(ctx->subs[i].rbuf);
+    for (int i = 0; i < ctx->nsubs; i++) {
+        free(ctx->subs[i].rbuf);
+        free(ctx->subs[i].cmd);
+    }
     free(ctx->subs);
     free(ctx->mget_sub);
     free(ctx->mget_pos);
@@ -55,6 +58,55 @@ int topo_all_masters(Worker *w, int *out) {
     return n;
 }
 
+static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking);
+
+/* A -MOVED/-ASK in sub->rbuf, the reply to a sub sent over a POOL_NORMAL
+ * connection (conn): resends the sub to the node it names (see
+ * redirect.c), and returns 1 -- conn is released and the sub is either out
+ * again or failed and counted. Returns 0 to take the reply as it is, which
+ * for a redirect that can't be followed has become REDIRECT_TRYAGAIN. */
+static int fanout_sub_redirect(Worker *w, FanoutSub *sub, PoolConn *conn) {
+    FanoutCtx *ctx = sub->ctx;
+    int slot, target;
+    int kind = redirect_parse(w, sub->rbuf, sub->rbuf_len, &slot, &target);
+    if (kind == REDIR_NONE) return 0;
+    if (kind == REDIR_MOVED) redirect_on_moved(w, slot, target);
+    if (!sub->cmd || target < 0 || sub->redirects >= MAX_REDIRECTS) {
+        redirect_log(w, kind, slot, target, sub->redirects, 1);
+        if (sub->rbuf_cap < REDIRECT_TRYAGAIN_LEN) {
+            char *tmp = realloc(sub->rbuf, (size_t)REDIRECT_TRYAGAIN_LEN);
+            if (!tmp) {
+                sub->error = 1;
+                return 0;
+            }
+            sub->rbuf = tmp;
+            sub->rbuf_cap = REDIRECT_TRYAGAIN_LEN;
+        }
+        memcpy(sub->rbuf, REDIRECT_TRYAGAIN, (size_t)REDIRECT_TRYAGAIN_LEN);
+        sub->rbuf_len = REDIRECT_TRYAGAIN_LEN;
+        return 0;
+    }
+    sub->redirects++;
+    redirect_log(w, kind, slot, target, sub->redirects, 0);
+
+    sub->rbuf_len = 0;
+    conn->fanout_sub = NULL;
+    fd_unwatch(w, conn->fd, EL_READABLE);
+    conn->waiting_client = NULL;
+    pool_release(w, conn);
+    sub->conn = NULL;
+
+    sub->node_idx = target;
+    if (fanout_send_sub_pooled(w, sub, ctx->db, sub->cmd, sub->cmd_len, kind == REDIR_ASK) < 0) {
+        sub->error = 1;
+        sub->done = 1;
+        ctx->had_error = 1;
+        ctx->ndone++;
+        if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
+    }
+    return 1;
+}
+
 void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
     FanoutSub *sub = conn->fanout_sub;
     FanoutCtx *ctx = sub->ctx;
@@ -89,7 +141,15 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
         }
         sub->rbuf_len += (int)n;
 
-        int rlen = resp_response_len(sub->rbuf, sub->rbuf_len);
+        int rlen;
+        for (;;) {
+            rlen = resp_response_len(sub->rbuf, sub->rbuf_len);
+            if (rlen <= 0 || conn->skip_replies <= 0) break;
+            /* The reply to an ASKING ahead of the command: dropped. */
+            memmove(sub->rbuf, sub->rbuf + rlen, (size_t)(sub->rbuf_len - rlen));
+            sub->rbuf_len -= rlen;
+            conn->skip_replies--;
+        }
         if (rlen < 0) {
             sub->error = 1;
             break;
@@ -115,6 +175,8 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
      * plain array or per-key/per-element nil *bulk*), only the client-
      * facing aggregated reply could be, and that's assembled fresh by
      * fanout_agg_*() from scratch, never copied from sub->rbuf verbatim. */
+    if (!sub->error && sub->rbuf[0] == '-' && fanout_sub_redirect(w, sub, conn)) return;
+
     if (!sub->error && conn->resp3) {
         char *out;
         int out_len;
@@ -204,6 +266,33 @@ static const char *resp_parse_bulk_str(const char *buf, int buflen, int *val_len
 }
 
 /* ── aggregation helpers ────────────────────────────────────────────── */
+/* For aggregators that must not paper over a failed sub (a nil or a 0 in
+ * its place would be wrong data): 1 if a sub failed or replied with an
+ * error, with *out = a copy of the first such error (NULL if out of
+ * memory). */
+static int fanout_first_error(FanoutCtx *ctx, char **out, int *out_len) {
+    static const char FAILED[] = "-ERR fan-out backend error\r\n";
+    for (int i = 0; i < ctx->nsubs; i++) {
+        FanoutSub *s = &ctx->subs[i];
+        const char *e;
+        int el;
+        if (s->error || !s->rbuf) {
+            e = FAILED;
+            el = (int)sizeof(FAILED) - 1;
+        } else if (s->rbuf_len > 0 && s->rbuf[0] == '-') {
+            e = s->rbuf;
+            el = s->rbuf_len;
+        } else {
+            continue;
+        }
+        *out = malloc((size_t)el);
+        if (*out) memcpy(*out, e, (size_t)el);
+        *out_len = el;
+        return 1;
+    }
+    return 0;
+}
+
 static char *fanout_agg_sum(FanoutCtx *ctx, int *out_len) {
     long long total = 0;
     for (int i = 0; i < ctx->nsubs; i++) {
@@ -741,6 +830,8 @@ static char *fanout_agg_config_get(Worker *w, FanoutCtx *ctx, int *out_len) {
 }
 
 static char *fanout_agg_mget(FanoutCtx *ctx, int *out_len) {
+    char *err;
+    if (fanout_first_error(ctx, &err, out_len)) return err;
     int total = ctx->total_keys;
     char hdr[32];
     int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", total);
@@ -1009,6 +1100,8 @@ static char *lcs_compute_string(const char *s1, int l1, const char *s2, int l2, 
 }
 
 static char *fanout_agg_lcs(FanoutCtx *ctx, int *out_len) {
+    char *err;
+    if (fanout_first_error(ctx, &err, out_len)) return err;
     int v1len = 0, v2len = 0;
     const char *v1 = NULL, *v2 = NULL;
     if (!ctx->subs[0].error && ctx->subs[0].rbuf)
@@ -1813,7 +1906,11 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     } else if (!strcmp(ctx->cmd, "PROXY_INFO")) {
         resp = proxy_info_aggregate(w, ctx, &resp_len);
     } else {
-        resp = fanout_agg_sum(ctx, &resp_len);
+        /* DEL, EXISTS, TOUCH, UNLINK: a count leaving out a failed slot
+         * would be wrong, so that is an error. */
+        int keyed = !strcmp(ctx->cmd, "DEL") || !strcmp(ctx->cmd, "EXISTS") || !strcmp(ctx->cmd, "TOUCH") ||
+                    !strcmp(ctx->cmd, "UNLINK");
+        if (!keyed || !fanout_first_error(ctx, &resp, &resp_len)) resp = fanout_agg_sum(ctx, &resp_len);
     }
 
     if (!resp) resp_len = 0;
@@ -1834,40 +1931,32 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     fanout_send_response(w, client, resp, resp_len);
 }
 
-static void fanout_dispatch_sub(Worker *w, FanoutCtx *ctx, int sub_idx, const char *cmdbuf, int cmdlen) {
-    FanoutSub *sub = &ctx->subs[sub_idx];
-    if (ctx->req) {
-        /* Multiplexed: the reply comes back through fanout_sub_complete(). */
-        if (mux_send_sub(w, sub, ctx->client->db, cmdbuf, cmdlen) < 0) {
-            sub->error = 1;
-            sub->done = 1;
-            ctx->had_error = 1;
-            ctx->ndone++;
-        }
-        return;
-    }
-    DbGroup *grp = db_group_get(w, ctx->client->db);
-    if (!grp) {
-        sub->error = 1;
-        sub->done = 1;
-        ctx->had_error = 1;
-        ctx->ndone++;
-        return;
-    }
+/* Marks sub failed and counted; the caller aggregates once every sub is. */
+static void fanout_sub_fail(FanoutCtx *ctx, FanoutSub *sub) {
+    sub->error = 1;
+    sub->done = 1;
+    ctx->had_error = 1;
+    ctx->ndone++;
+}
+
+/* Sends buf as sub's request over a POOL_NORMAL connection to
+ * sub->node_idx in db, preceded by an ASKING when asking is set (a -ASK
+ * redirect; its reply is dropped, see conn->skip_replies). -1 if it
+ * couldn't be sent: no connection free (fan-out never waits for one), or
+ * out of memory. */
+static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking) {
+    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
+    DbGroup *grp = db_group_get(w, db);
+    if (!grp) return -1;
     ConnPool *pool = &grp->node_pools[sub->node_idx].pools[POOL_NORMAL];
     PoolConn *conn = pool_acquire_nb(w, pool);
-    if (!conn) {
-        sub->error = 1;
-        sub->done = 1;
-        ctx->had_error = 1;
-        ctx->ndone++;
-        return;
-    }
+    if (!conn) return -1;
     conn->waiting_client = NULL;
     conn->fanout_sub = sub;
     sub->conn = conn;
     if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
 
+    int ask_len = asking ? (int)sizeof(ASKING) - 1 : 0;
     if (resp3_conn_needs_upgrade(conn)) {
         /* No client-side hbuf/pbuf to fall back on here (unlike the
          * resume_client_after_conn() hook) -- stash the real command and
@@ -1876,37 +1965,55 @@ static void fanout_dispatch_sub(Worker *w, FanoutCtx *ctx, int sub_idx, const ch
          * above, but handle_backend_readable() checks resp3_handshake first,
          * so the handshake's own reply can't be misrouted to
          * handle_fanout_sub_readable(). */
-        if (resp3_defer_append(conn, cmdbuf, cmdlen) < 0 || resp3_start_conn_upgrade(w, conn) < 0) {
+        if ((ask_len && resp3_defer_append(conn, ASKING, ask_len) < 0) || resp3_defer_append(conn, buf, len) < 0 ||
+            resp3_start_conn_upgrade(w, conn) < 0) {
             conn->fanout_sub = NULL;
             pool_destroy_conn(w, conn);
             sub->conn = NULL;
-            sub->error = 1;
-            sub->done = 1;
-            ctx->had_error = 1;
-            ctx->ndone++;
+            return -1;
         }
-        return;
+        if (ask_len) conn->skip_replies++;
+        return 0;
     }
 
-    if (conn->wbuf_cap < cmdlen) {
-        char *tmp = realloc(conn->wbuf, (size_t)cmdlen);
+    if (conn->wbuf_cap < ask_len + len) {
+        char *tmp = realloc(conn->wbuf, (size_t)(ask_len + len));
         if (!tmp) {
             conn->fanout_sub = NULL;
             pool_release(w, conn);
             sub->conn = NULL;
-            sub->error = 1;
-            sub->done = 1;
-            ctx->had_error = 1;
-            ctx->ndone++;
-            return;
+            return -1;
         }
         conn->wbuf = tmp;
-        conn->wbuf_cap = cmdlen;
+        conn->wbuf_cap = ask_len + len;
     }
-    memcpy(conn->wbuf, cmdbuf, (size_t)cmdlen);
-    conn->wbuf_len = cmdlen;
+    if (ask_len) {
+        memcpy(conn->wbuf, ASKING, (size_t)ask_len);
+        conn->skip_replies++;
+    }
+    memcpy(conn->wbuf + ask_len, buf, (size_t)len);
+    conn->wbuf_len = ask_len + len;
     conn->wbuf_off = 0;
     fd_watch(w, conn->fd, EL_WRITABLE);
+    return 0;
+}
+
+static void fanout_dispatch_sub(Worker *w, FanoutCtx *ctx, int sub_idx, const char *cmdbuf, int cmdlen) {
+    FanoutSub *sub = &ctx->subs[sub_idx];
+    /* The command is kept, to resend it after a -MOVED/-ASK (see mux.c and
+     * fanout_sub_redirect()); without it such a reply becomes TRYAGAIN. */
+    ctx->db = ctx->client->db;
+    sub->cmd = malloc((size_t)cmdlen);
+    if (sub->cmd) {
+        memcpy(sub->cmd, cmdbuf, (size_t)cmdlen);
+        sub->cmd_len = cmdlen;
+    }
+    if (ctx->req) {
+        /* Multiplexed: the reply comes back through fanout_sub_complete(). */
+        if (mux_send_sub(w, sub, ctx->db, cmdbuf, cmdlen) < 0) fanout_sub_fail(ctx, sub);
+        return;
+    }
+    if (fanout_send_sub_pooled(w, sub, ctx->db, cmdbuf, cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
 }
 
 static void fanout_route_single(Worker *w, ClientConn *client, int node_idx, int slot) {
@@ -4726,31 +4833,8 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd) {
     }
 
     client->using_pbuf = 1;
-    client->node_idx = node_idx;
-
-    if (client->acl_authenticated) {
-        acl_route_business_cmd(w, client, node_idx);
-        return;
-    }
-
-    DbGroup *grp = db_group_get(w, client->db);
-    if (!grp) {
-        client_send_error(w, client, "db group error");
-        close_client(w, client);
-        return;
-    }
     PoolType mkey_pool = POOL_NORMAL;
     if ((!strcmp(cmd, "XREAD") || !strcmp(cmd, "XREADGROUP")) && resp_xread_has_block(client->pbuf, client->pbuf_len))
         mkey_pool = POOL_BLOCKING;
-    ConnPool *pool = &grp->node_pools[node_idx].pools[mkey_pool];
-    PoolConn *conn = pool_acquire_nb(w, pool);
-    if (!conn) {
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
-        return;
-    }
-    conn->waiting_client = client;
-    client->pending_conn = conn;
-    resume_client_after_conn(w, client, conn);
+    client_dispatch_to_node(w, client, node_idx, mkey_pool);
 }
