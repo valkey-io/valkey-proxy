@@ -378,6 +378,35 @@ int deliver_backend_reply(Worker *w, ClientConn *cl, PoolConn *conn, const char 
     return 0;
 }
 
+/* Sends the client's current command (hbuf, or pbuf when using_pbuf) to
+ * node_idx as it is and relays the reply: on the client's own logged-in
+ * connection there once it has AUTH'd as a non-default user (see acl.c),
+ * else on a shared POOL_NORMAL one, waiting for one to free up if need be. */
+void route_to_node(Worker *w, ClientConn *client, int node_idx) {
+    client->node_idx = node_idx;
+    if (client->acl_authenticated) {
+        acl_route_business_cmd(w, client, node_idx);
+        return;
+    }
+    DbGroup *grp = db_group_get(w, client->db);
+    if (!grp) {
+        client_send_error(w, client, "db group error");
+        close_client(w, client);
+        return;
+    }
+    ConnPool *pool = &grp->node_pools[node_idx].pools[POOL_NORMAL];
+    PoolConn *conn = pool_acquire_nb(w, pool);
+    if (!conn) {
+        client->state = CS_WAITING_CONN;
+        fd_unwatch(w, client->fd, EL_READABLE);
+        pool_enqueue_waiter(pool, client);
+        return;
+    }
+    conn->waiting_client = client;
+    client->pending_conn = conn;
+    resume_client_after_conn(w, client, conn);
+}
+
 /* ── resume client after getting a pool connection ──────────────────── */
 void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn) {
     /* Before the RESP3 upgrade: a failed handshake destroys conn, and the
@@ -462,6 +491,11 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
     ssize_t n = write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
     if (n < 0) {
         if (errno == EAGAIN) return;
+        if (conn->acl_q_len > 0) {
+            /* An ACL client's own connection with fan-out subs on it. */
+            acl_fanout_conn_fail(w, conn, "backend connection error");
+            return;
+        }
         if (conn->fanout_sub) {
             FanoutSub *sub = conn->fanout_sub;
             FanoutCtx *ctx = sub->ctx;
@@ -492,7 +526,7 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
         conn->wbuf_off = 0;
         fd_unwatch(w, conn->fd, EL_WRITABLE);
 
-        if (conn->fanout_sub) {
+        if (conn->fanout_sub || conn->acl_q_len > 0) {
             fd_watch(w, conn->fd, EL_READABLE);
             return;
         }
@@ -1240,28 +1274,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         if (!strcmp(cmd, "OBJECT")) {
             if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
                 int ni = topo_first_master(w);
-                if (client->acl_authenticated) {
-                    acl_route_business_cmd(w, client, ni);
-                    return;
-                }
-                DbGroup *grp = db_group_get(w, client->db);
-                if (!grp) {
-                    client_send_error(w, client, "db group error");
-                    client->hbuf_len = 0;
-                    return;
-                }
-                ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-                PoolConn *conn = pool_acquire_nb(w, pool);
-                if (!conn) {
-                    client->node_idx = ni;
-                    client->state = CS_WAITING_CONN;
-                    fd_unwatch(w, client->fd, EL_READABLE);
-                    pool_enqueue_waiter(pool, client);
-                    return;
-                }
-                conn->waiting_client = client;
-                client->pending_conn = conn;
-                resume_client_after_conn(w, client, conn);
+                route_to_node(w, client, ni);
                 return;
             }
             const char *obj_key;
@@ -1281,28 +1294,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         if (!strcmp(cmd, "XGROUP") || !strcmp(cmd, "XINFO")) {
             if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
                 int ni = topo_first_master(w);
-                if (client->acl_authenticated) {
-                    acl_route_business_cmd(w, client, ni);
-                    return;
-                }
-                DbGroup *grp = db_group_get(w, client->db);
-                if (!grp) {
-                    client_send_error(w, client, "db group error");
-                    client->hbuf_len = 0;
-                    return;
-                }
-                ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-                PoolConn *conn = pool_acquire_nb(w, pool);
-                if (!conn) {
-                    client->node_idx = ni;
-                    client->state = CS_WAITING_CONN;
-                    fd_unwatch(w, client->fd, EL_READABLE);
-                    pool_enqueue_waiter(pool, client);
-                    return;
-                }
-                conn->waiting_client = client;
-                client->pending_conn = conn;
-                resume_client_after_conn(w, client, conn);
+                route_to_node(w, client, ni);
                 return;
             }
             const char *xg_key;

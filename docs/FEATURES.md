@@ -236,7 +236,7 @@ directly affect command behavior are listed here:
 | `min-subscription-connection` / `max-subscription-connection` | 0 / 10 | Pub/Sub |
 | `min-transaction-connection` / `max-transaction-connection` | 0 / 10 | Connections pinned by transactions (see §8); when all are in use, further transactions wait for one |
 | `transaction-replay-buffer-size` | 1048576 | Most bytes of queued commands kept per transaction for replaying it on the new node after `-MOVED` (see §8); 0 disables replay |
-| `min-acl-connection` / `max-acl-connection` | 0 / 10 | `ACL`/`AUTH`, plus each authenticated client's dedicated per-node connections |
+| `min-acl-connection` / `max-acl-connection` | 0 / 10 | `ACL`/`AUTH`, plus each authenticated client's dedicated per-node connections: every client logged in as a non-default user holds one per primary (and replica, for `CONFIG`/`SCRIPT`) it has used, so size `max-acl-connection` for the number of such clients per worker |
 | `cluster-refresh-interval-ms` | 500 | How often (ms) the cluster topology is refreshed in the background; 0 disables periodic refresh, but a `-MOVED` from a backend still triggers one (see §11) |
 | `config-command-enable` | 0 | 1 lets clients run `CONFIG GET` / `CONFIG SET`, sent to every primary and replica (see §3.3); 0 refuses them. Settable at runtime with `PROXY CONFIG SET` |
 | `proxy-config-admin-users` / `proxy-config-readonly-users` | unset | ACL users (after `AUTH`) who may run every `PROXY CONFIG` subcommand / only `GET` and `HELP`; unset means nobody (see §3.4) |

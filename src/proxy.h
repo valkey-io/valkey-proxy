@@ -143,6 +143,15 @@ typedef struct {
     int backend_resp3; /* reply to this entry comes back as RESP3 */
 } MuxEntry;
 
+/* One fan-out sub-request in flight on an ACL client's own connection (see
+ * acl_send_sub() in src/acl.c), in the order it was written: replies come
+ * back in that order. asking = an ASKING went out right ahead of it, whose
+ * reply is dropped first. */
+typedef struct {
+    FanoutSub *sub;
+    int asking;
+} AclQEntry;
+
 /* ── pool connection ────────────────────────────────────────────────── */
 typedef enum { CONN_AVAILABLE = 0, CONN_IN_USE = 1 } ConnState;
 
@@ -222,6 +231,19 @@ typedef struct {
      * ahead of the client's own (the ASKING of a -ASK redirect): dropped on
      * arrival, see backend_skip_replies(). */
     int skip_replies;
+    /* POOL_ACL only: fan-out sub-requests pipelined on this connection,
+     * oldest first, as a ring acl_q[(acl_q_head + i) % acl_q_cap], i <
+     * acl_q_len (see acl_send_sub() in acl.c). While acl_authenticating, the
+     * commands for them wait in acl_defer instead of wbuf: they must not
+     * reach the backend before its AUTH has succeeded. POOL_SUBSCRIPTION
+     * connections of an ACL client use acl_defer the same way (pubsub.c).
+     * acl_reading: acl_fanout_readable() is working through this
+     * connection's replies, so nothing may destroy it underneath. */
+    AclQEntry *acl_q;
+    int acl_q_head, acl_q_len, acl_q_cap;
+    char *acl_defer;
+    int acl_defer_len, acl_defer_cap;
+    int acl_reading;
 } PoolConn;
 
 /* Usage counters for one ConnPool, reported by PROXY POOLS (see
@@ -411,6 +433,9 @@ struct ClientConn {
     int acl_userlen, acl_passlen;
     PoolConn *acl_conns[MAX_NODES]; /* per-node pinned, authenticated conn;
                                             NULL = not yet connected to that node */
+    /* Same, per replica (indexed like topo.replicas), for the commands that
+     * also go to replicas: CONFIG and SCRIPT FLUSH / LOAD. */
+    PoolConn *acl_replica_conns[MAX_REPLICAS];
     int waiting_acl_help;           /* 1 = pending reply is an ACL HELP probe */
     int waiting_admin_check;        /* 1 = pending reply is the CLIENT LIST
                                        admin check's probe (see acl.c) */
@@ -578,6 +603,9 @@ typedef struct {
      * of the last sync is replica_pool_gen[i] - 1; 0 = no pool yet. */
     ConnPool replica_pools[MAX_REPLICAS];
     int replica_pool_gen[MAX_REPLICAS];
+    /* POOL_ACL pools of the replicas, made and flushed together with
+     * replica_pools: an ACL client's own connections to them. */
+    ConnPool replica_acl_pools[MAX_REPLICAS];
 } Worker;
 
 typedef struct {
@@ -1036,6 +1064,12 @@ void handle_auth_cmd(Worker *w, ClientConn *client);
 void handle_acl_conn_readable(Worker *w, PoolConn *conn);
 int acl_route_business_cmd(Worker *w, ClientConn *client, int node_idx);
 void acl_teardown_all(Worker *w, ClientConn *client);
+int acl_send_sub(Worker *w, FanoutSub *sub, const char *buf, int len, int asking);
+void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why);
+int acl_defer_append(PoolConn *conn, const char *data, int len);
+char *acl_build_auth(const ClientConn *client, int *len);
+PoolConn **acl_conn_slot(ClientConn *client, const ConnPool *p);
+void route_to_node(Worker *w, ClientConn *client, int node_idx);
 void handle_acl_cmd(Worker *w, ClientConn *client, int cmdlen);
 void handle_acl_cat(Worker *w, ClientConn *client);
 void handle_acl_help_readable(Worker *w, PoolConn *conn);

@@ -104,6 +104,9 @@ void pubsub_conn_relocated(ClientConn *cl, const PoolConn *old, PoolConn *nw) {
  * arm it for writing. An in-flight RESP3 upgrade owns wbuf; queue behind it
  * instead. Returns -1 on allocation failure. */
 static int sub_conn_append(Worker *w, PoolConn *conn, const char *data, int len) {
+    /* An ACL client's connection whose AUTH hasn't answered yet: nothing
+     * may run on it before it has, or it would run as the default user. */
+    if (conn->acl_authenticating) return acl_defer_append(conn, data, len);
     if (conn->resp3_handshake) return resp3_defer_append(conn, data, len);
 
     if (conn->wbuf_off > 0) {
@@ -130,6 +133,7 @@ static int sub_conn_append(Worker *w, PoolConn *conn, const char *data, int len)
 /* Sends a command to conn, first upgrading conn to RESP3 if it needs it
  * (see resp3_conn_needs_upgrade() in hello.c). */
 static int sub_conn_send(Worker *w, PoolConn *conn, const char *data, int len) {
+    if (conn->acl_authenticating) return acl_defer_append(conn, data, len);
     if (!conn->resp3_handshake && resp3_conn_needs_upgrade(conn)) {
         if (resp3_defer_append(conn, data, len) < 0 || resp3_start_conn_upgrade(w, conn) < 0) return -1;
         return 0;
@@ -317,6 +321,33 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             return;
         }
 
+        if (conn->acl_authenticating) {
+            /* The reply to the login sub_conn_get() sent first. */
+            int ok = conn->rbuf[off] == '+';
+            off += rlen;
+            conn->acl_authenticating = 0;
+            if (!ok) {
+                const ClusterNode *nd = pool_node(w, conn->pool);
+                LOG_WARN(LC_PROXY,
+                         "[worker %d] client=%s: user %.*s logged in, but %s:%d refused its credentials for a "
+                         "subscription connection, closing the client",
+                         w->thread_id, cl->addr, cl->acl_userlen, cl->acl_user, nd->ip, nd->port);
+                close_client(w, cl);
+                return;
+            }
+            char *held = conn->acl_defer;
+            int held_len = conn->acl_defer_len;
+            conn->acl_defer = NULL;
+            conn->acl_defer_len = conn->acl_defer_cap = 0;
+            int rc = held_len > 0 ? sub_conn_send(w, conn, held, held_len) : 0;
+            free(held);
+            if (rc < 0) {
+                close_client(w, cl);
+                return;
+            }
+            continue;
+        }
+
         if (cl->sub_fences_pending > 0 && is_sub_fence_reply(conn->rbuf + off, rlen)) {
             off += rlen;
             if (--cl->sub_fences_pending == 0) fences_done = 1;
@@ -468,6 +499,22 @@ static PoolConn *sub_conn_get(Worker *w, ClientConn *client, int ni) {
     if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
     client->sub_conns[ni] = conn;
     client->sub_nconns++;
+    if (client->acl_authenticated) {
+        /* Subscribe as the client's user, so its channel permissions apply:
+         * it logs in first, and handle_sub_conn_readable() sends what was
+         * held back once that has succeeded. The connection is never given
+         * back to the pool (see sub_conn_drop()), so the login can't leak
+         * to another client. */
+        int authlen;
+        char *auth = acl_build_auth(client, &authlen);
+        int rc = auth ? sub_conn_append(w, conn, auth, authlen) : -1;
+        free(auth);
+        if (rc < 0) {
+            sub_conn_drop(w, client, ni);
+            return NULL;
+        }
+        conn->acl_authenticating = 1;
+    }
     return conn;
 }
 

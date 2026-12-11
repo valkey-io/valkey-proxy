@@ -402,6 +402,17 @@ static char *fanout_agg_always_ok(FanoutCtx *ctx, int *out_len) {
 }
 
 static char *fanout_agg_array(FanoutCtx *ctx, int *out_len) {
+    /* A node's own error (e.g. -NOPERM for a logged-in user) is relayed
+     * verbatim, as fanout_agg_scan() does, not folded into an empty list. */
+    for (int i = 0; i < ctx->nsubs; i++) {
+        FanoutSub *s = &ctx->subs[i];
+        if (s->error || !s->rbuf || s->rbuf_len < 1 || s->rbuf[0] != '-') continue;
+        char *r = malloc((size_t)s->rbuf_len);
+        if (!r) return NULL;
+        memcpy(r, s->rbuf, (size_t)s->rbuf_len);
+        *out_len = s->rbuf_len;
+        return r;
+    }
     int total_elems = 0, total_data = 0;
     for (int i = 0; i < ctx->nsubs; i++) {
         FanoutSub *s = &ctx->subs[i];
@@ -1946,6 +1957,8 @@ static void fanout_sub_fail(FanoutCtx *ctx, FanoutSub *sub) {
  * out of memory. */
 static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking) {
     static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
+    /* An ACL client's subs run as its user, on its own connections. */
+    if (sub->ctx->client && sub->ctx->client->acl_authenticated) return acl_send_sub(w, sub, buf, len, asking);
     DbGroup *grp = db_group_get(w, db);
     if (!grp) return -1;
     ConnPool *pool = &grp->node_pools[sub->node_idx].pools[POOL_NORMAL];
@@ -2022,24 +2035,7 @@ static void fanout_route_single(Worker *w, ClientConn *client, int node_idx, int
         return;
     }
     client->using_pbuf = 1;
-    client->node_idx = node_idx;
-    DbGroup *grp = db_group_get(w, client->db);
-    if (!grp) {
-        client_send_error(w, client, "db group error");
-        close_client(w, client);
-        return;
-    }
-    ConnPool *pool = &grp->node_pools[node_idx].pools[POOL_NORMAL];
-    PoolConn *conn = pool_acquire_nb(w, pool);
-    if (!conn) {
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
-        return;
-    }
-    conn->waiting_client = client;
-    client->pending_conn = conn;
-    resume_client_after_conn(w, client, conn);
+    route_to_node(w, client, node_idx);
 }
 
 /* Hands a freshly built ctx to client: as its one fan-out in flight, or --
@@ -2552,6 +2548,12 @@ static void fanout_one_master(Worker *w, ClientConn *client, FanoutCtx *ctx, con
     sub->error = 0;
     sub->conn = NULL;
 
+    if (client->acl_authenticated) {
+        if (acl_send_sub(w, sub, cmd_buf, cmd_len, 0) < 0) fanout_sub_fail(ctx, sub);
+        if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
+        return;
+    }
+
     ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
@@ -2630,6 +2632,11 @@ void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *
         sub->done = 0;
         sub->error = 0;
         sub->conn = NULL;
+
+        if (client->acl_authenticated) {
+            if (acl_send_sub(w, sub, cmd_buf, cmd_len, 0) < 0) fanout_sub_fail(ctx, sub);
+            continue;
+        }
 
         ConnPool *pool = replica ? &w->replica_pools[ni] : &grp->node_pools[ni].pools[POOL_NORMAL];
         PoolConn *conn = pool_acquire_nb(w, pool);
@@ -2722,24 +2729,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
     if (!strcmp(subcmd, "HELP")) {
         client->using_pbuf = 1;
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -2857,24 +2847,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* SLOWLOG HELP — route to a single master node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -2990,24 +2963,7 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* HOTKEYS HELP — route to a single master node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -3113,24 +3069,7 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* COMMANDLOG HELP — route to a single master node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -3225,24 +3164,7 @@ void handle_module_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* MODULE LIST — forward to any one master node, relay the reply as-is */
     if (!strcmp(subcmd, "LIST")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -3565,24 +3487,7 @@ void handle_cluster_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -3666,24 +3571,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * client, same convention as OBJECT HELP / PUBSUB HELP. */
     if (!strcmp(subcmd, "EXISTS") || !strcmp(subcmd, "SHOW")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -3850,24 +3738,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * convention as SCRIPT EXISTS / SCRIPT SHOW / MODULE LIST. */
     if (!strcmp(subcmd, "LIST")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -4112,24 +3983,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* COMMAND HELP — forward to any one master node, relay the reply as-is */
     if (!strcmp(subcmd, "HELP")) {
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -4247,24 +4101,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         }
 
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -4483,24 +4320,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
             free(built);
         }
         int ni = topo_first_master(w);
-        DbGroup *grp = db_group_get(w, client->db);
-        if (!grp) {
-            client_send_error(w, client, "db group error");
-            close_client(w, client);
-            return;
-        }
-        ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            client->node_idx = ni;
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
-            return;
-        }
-        conn->waiting_client = client;
-        client->pending_conn = conn;
-        resume_client_after_conn(w, client, conn);
+        route_to_node(w, client, ni);
         return;
     }
 
@@ -4540,6 +4360,11 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         sub->done = 0;
         sub->error = 0;
         sub->conn = NULL;
+
+        if (client->acl_authenticated) {
+            if (acl_send_sub(w, sub, client->hbuf, cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
+            continue;
+        }
 
         ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
         PoolConn *conn = pool_acquire_nb(w, pool);
@@ -4708,6 +4533,12 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
             sub->done = 1;
             ctx->had_error = 1;
             ctx->ndone++;
+            continue;
+        }
+
+        if (client->acl_authenticated) {
+            if (acl_send_sub(w, sub, sub_cmd, sub_cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
+            free(sub_cmd);
             continue;
         }
 
