@@ -1,5 +1,43 @@
 #include "test_common.h"
 
+#define SPREAD_KEYS 24
+
+/* Sends "<cmd> <prefix>{t0}[ v0] ... <prefix>{t<n-1>}[ v<n-1>]": n keys in n
+ * different slots, so several of them land on each node. last, if set,
+ * replaces the final key. */
+static int send_spread(int fd, const char *cmd, const char *prefix, int n, int with_vals, const char *last) {
+    static char keys[SPREAD_KEYS][64], vals[SPREAD_KEYS][32];
+    const char *args[1 + 2 * SPREAD_KEYS];
+    int lens[1 + 2 * SPREAD_KEYS], argc = 0;
+    args[argc] = cmd;
+    lens[argc++] = (int)strlen(cmd);
+    for (int i = 0; i < n; i++) {
+        if (i == n - 1 && last)
+            snprintf(keys[i], sizeof(keys[i]), "%s", last);
+        else
+            snprintf(keys[i], sizeof(keys[i]), "%s{t%d}", prefix, i);
+        args[argc] = keys[i];
+        lens[argc++] = (int)strlen(keys[i]);
+        if (with_vals) {
+            snprintf(vals[i], sizeof(vals[i]), "v%d", i);
+            args[argc] = vals[i];
+            lens[argc++] = (int)strlen(vals[i]);
+        }
+    }
+    return resp_send_raw(fd, argc, args, lens);
+}
+
+/* The rest of an n-element MGET reply: 1 if element i is "v<i>". */
+static int mget_values_ok(int fd, int n) {
+    int ok = 1;
+    char r[64], want[32];
+    for (int i = 0; i < n; i++) {
+        snprintf(want, sizeof(want), "v%d", i);
+        if (!resp_next_str(fd, r, sizeof(r)) || strcmp(r, want) != 0) ok = 0;
+    }
+    return ok;
+}
+
 void run_acl_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== ACL Tests ===\n");
 
@@ -322,5 +360,121 @@ void run_acl_tests(const char *host, int port, int *pass, int *fail) {
         free(big2);
     } else {
         SKIP("admin check for CLIENT LIST");
+    }
+
+    /* ── Every command a logged-in user sends to a backend runs as that user,
+     * as on Valkey: cross-slot fan-outs (pipelined on the user's one
+     * connection per node), every-primary fan-outs, keyless commands and
+     * subscriptions included. ──────────────────────────────────────────── */
+    if (g_test_acl_scope_user) {
+        const int n = SPREAD_KEYS;
+        int fs = proxy_connect(host, port);
+        proxy_cmd(fs, r, sizeof(r), 3, "AUTH", g_test_acl_scope_user, g_test_acl_scope_pass);
+        CHECK(strcmp(r, "+OK") == 0, "ACL scope: AUTH user limited to allow:*", pass, fail);
+
+        int sent = send_spread(fs, "MSET", "allow:", n, 1, NULL) == 0;
+        CHECK(sent && resp_next_str(fs, r, sizeof(r)) && strcmp(r, "+OK") == 0,
+              "ACL scope: cross-slot MSET of allowed keys", pass, fail);
+        sent = send_spread(fs, "MGET", "allow:", n, 0, NULL) == 0;
+        int got = sent && resp_next_str(fs, r, sizeof(r)) && r[0] == '*' && atoi(r + 1) == n;
+        CHECK(got && mget_values_ok(fs, n), "ACL scope: cross-slot MGET of allowed keys, replies in order", pass, fail);
+        sent = send_spread(fs, "MGET", "allow:", n, 0, "deny:{t0}") == 0;
+        got = sent && resp_next_str(fs, r, sizeof(r)) != NULL;
+        CHECK(got && strncmp(r, "-NOPERM", 7) == 0, "ACL scope: cross-slot MGET with one denied key is -NOPERM", pass,
+              fail);
+        if (got && r[0] == '*') /* not refused: read the values, to stay in step */
+            for (int i = 0; i < n; i++) resp_skip_reply(fs);
+        proxy_cmd(fs, r, sizeof(r), 2, "ACL", "WHOAMI");
+        CHECK(strcmp(r, g_test_acl_scope_user) == 0, "ACL scope: in step after the -NOPERM fan-out", pass, fail);
+
+        proxy_cmd(fs, r, sizeof(r), 2, "KEYS", "allow:*");
+        CHECK(strncmp(r, "-NOPERM", 7) == 0, "ACL scope: KEYS (every primary) is -NOPERM", pass, fail);
+        if (r[0] == '*')
+            for (int i = atoi(r + 1); i > 0; i--) resp_skip_reply(fs);
+        proxy_cmd(fs, r, sizeof(r), 1, "DBSIZE");
+        CHECK(r[0] == ':' && atoi(r + 1) >= n, "ACL scope: DBSIZE (every primary) allowed", pass, fail);
+        proxy_cmd(fs, r, sizeof(r), 6, "SCAN", "0", "MATCH", "allow:*", "COUNT", "1000");
+        CHECK(strcmp(r, "*2") == 0, "ACL scope: SCAN (every primary) allowed", pass, fail);
+        if (r[0] == '*') {
+            resp_skip_reply(fs);
+            resp_skip_reply(fs);
+        }
+        proxy_cmd(fs, r, sizeof(r), 3, "CONFIG", "GET", "maxmemory");
+        if (strstr(r, "disabled") || strstr(r, "config-command-enable")) {
+            printf("  [SKIP] ACL scope: CONFIG GET (CONFIG is disabled on this proxy)\n");
+        } else {
+            CHECK(strncmp(r, "-NOPERM", 7) == 0, "ACL scope: CONFIG GET (primaries and replicas) is -NOPERM", pass,
+                  fail);
+            if (r[0] == '*')
+                for (int i = atoi(r + 1); i > 0; i--) resp_skip_reply(fs);
+        }
+        proxy_cmd(fs, r, sizeof(r), 3, "PUBLISH", "deny:ch", "x");
+        CHECK(strncmp(r, "-NOPERM", 7) == 0, "ACL scope: PUBLISH to a denied channel is -NOPERM", pass, fail);
+        proxy_cmd(fs, r, sizeof(r), 3, "PUBLISH", "allow:ch", "x");
+        CHECK(r[0] == ':', "ACL scope: PUBLISH to an allowed channel", pass, fail);
+
+        sent = send_spread(fs, "DEL", "allow:", n, 0, NULL) == 0;
+        got = sent && resp_next_str(fs, r, sizeof(r)) != NULL;
+        CHECK(got && strcmp(r, ":24") == 0, "ACL scope: cross-slot DEL of allowed keys", pass, fail);
+
+        /* Subscriptions: the subscription connection logs in as the user. */
+        int fsub = proxy_connect(host, port);
+        proxy_cmd(fsub, r, sizeof(r), 3, "AUTH", g_test_acl_scope_user, g_test_acl_scope_pass);
+        proxy_cmd(fsub, r, sizeof(r), 2, "SUBSCRIBE", "deny:ch");
+        CHECK(strncmp(r, "-NOPERM", 7) == 0, "ACL scope: SUBSCRIBE to a denied channel is -NOPERM", pass, fail);
+        if (r[0] == '*') /* subscribed after all: read the rest of the confirmation */
+            for (int i = 0; i < 3; i++) resp_skip_reply(fsub);
+        proxy_cmd(fsub, r, sizeof(r), 2, "SUBSCRIBE", "allow:ch");
+        got = r[0] == '*';
+        char kind[64] = "", chan[64] = "";
+        if (got) {
+            resp_next_str(fsub, kind, sizeof(kind));
+            resp_next_str(fsub, chan, sizeof(chan));
+            resp_next_str(fsub, r, sizeof(r));
+        }
+        CHECK(got && strcmp(kind, "subscribe") == 0 && strcmp(chan, "allow:ch") == 0,
+              "ACL scope: SUBSCRIBE to an allowed channel", pass, fail);
+        /* In a cluster PUBLISH counts only the receiving node's own
+         * subscribers, which needn't include this one: just an integer. */
+        proxy_cmd(fs, r, sizeof(r), 3, "PUBLISH", "allow:ch", "hello");
+        CHECK(r[0] == ':', "ACL scope: PUBLISH to the user's subscribed channel", pass, fail);
+        got = resp_next_str(fsub, r, sizeof(r)) && r[0] == '*';
+        if (got) {
+            resp_next_str(fsub, kind, sizeof(kind));
+            resp_next_str(fsub, chan, sizeof(chan));
+            resp_next_str(fsub, r, sizeof(r));
+        }
+        CHECK(got && strcmp(kind, "message") == 0 && strcmp(r, "hello") == 0,
+              "ACL scope: the subscriber gets the message", pass, fail);
+        close(fsub);
+
+        /* The read-only user: fan-out writes are refused, reads aren't. */
+        proxy_cmd(fs, r, sizeof(r), 3, "AUTH", g_test_acl_ro_user, g_test_acl_ro_pass);
+        CHECK(strcmp(r, "+OK") == 0, "ACL scope: AUTH read-only user", pass, fail);
+        sent = send_spread(fs, "MSET", "allow:", n, 1, NULL) == 0;
+        got = sent && resp_next_str(fs, r, sizeof(r)) != NULL;
+        CHECK(got && strncmp(r, "-NOPERM", 7) == 0, "ACL scope: read-only user's cross-slot MSET is -NOPERM", pass,
+              fail);
+        sent = send_spread(fs, "MGET", "allow:", n, 0, NULL) == 0;
+        got = sent && resp_next_str(fs, r, sizeof(r)) && r[0] == '*' && atoi(r + 1) == n;
+        if (got)
+            for (int i = 0; i < n; i++) resp_next_str(fs, r, sizeof(r));
+        CHECK(got, "ACL scope: read-only user's cross-slot MGET allowed", pass, fail);
+
+        /* Back to the default user: KEYS works again. */
+        proxy_cmd(fs, r, sizeof(r), 3, "AUTH", "default", "x");
+        proxy_cmd(fs, r, sizeof(r), 2, "KEYS", "tc:acl:nothing:*");
+        CHECK(strcmp(r, "*0") == 0, "ACL scope: AUTH default, KEYS runs as the default user again", pass, fail);
+
+        /* A fan-out in flight when the client goes away. */
+        int fg = proxy_connect(host, port);
+        proxy_cmd(fg, r, sizeof(r), 3, "AUTH", g_test_acl_scope_user, g_test_acl_scope_pass);
+        send_spread(fg, "MGET", "allow:", n, 0, NULL);
+        close(fg);
+        proxy_cmd(fs, r, sizeof(r), 1, "PING");
+        CHECK(strcmp(r, "+PONG") == 0, "ACL scope: proxy fine after a client left mid fan-out", pass, fail);
+        close(fs);
+    } else {
+        SKIP("every command of a logged-in user runs as that user");
     }
 }

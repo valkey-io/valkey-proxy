@@ -24,6 +24,10 @@
  *   g_test_acl_kill_user -- like g_test_acl_user, for the test that kills its
  *                         backend connections (test_acl_fixture_kill_user()),
  *                         so no earlier test has its admin check cached.
+ *   g_test_acl_scope_user -- keys and channels allow:* only, no KEYS / CONFIG
+ *                         (~allow:* &allow:* +@all -keys -config): proves that
+ *                         fan-outs, keyless commands and subscriptions run as
+ *                         the user too.
  */
 
 const char *g_test_acl_user = NULL;
@@ -36,14 +40,18 @@ const char *g_test_acl_cl_user = NULL;
 const char *g_test_acl_cl_pass = NULL;
 const char *g_test_acl_kill_user = NULL;
 const char *g_test_acl_kill_pass = NULL;
+const char *g_test_acl_scope_user = NULL;
+const char *g_test_acl_scope_pass = NULL;
 
 #define FIXTURE_USER         "tc-proxy-acl"
 #define FIXTURE_RO_USER      "tc-proxy-acl-ro"
 #define FIXTURE_NOADMIN_USER "tc-proxy-acl-noadmin"
 #define FIXTURE_CL_USER      "tc-proxy-acl-cl"
 #define FIXTURE_KILL_USER    "tc-proxy-acl-kill"
+#define FIXTURE_SCOPE_USER   "tc-proxy-acl-scope"
 
-static char fixture_pass[64], fixture_ro_pass[64], fixture_noadmin_pass[64], fixture_cl_pass[64], fixture_kill_pass[64];
+static char fixture_pass[64], fixture_ro_pass[64], fixture_noadmin_pass[64], fixture_cl_pass[64], fixture_kill_pass[64],
+    fixture_scope_pass[64];
 static char node_host[64][256];
 static int node_port[64];
 static int node_replica[64];
@@ -64,12 +72,13 @@ static int node_cmd_ok(const char *host, int port, int argc, const char **args) 
 }
 
 static void create_on_node(const char *host, int port, int *ok) {
-    char full_pw[80], ro_pw[80], noadmin_pw[80], cl_pw[80], kill_pw[80];
+    char full_pw[80], ro_pw[80], noadmin_pw[80], cl_pw[80], kill_pw[80], scope_pw[80];
     snprintf(full_pw, sizeof(full_pw), ">%s", fixture_pass);
     snprintf(ro_pw, sizeof(ro_pw), ">%s", fixture_ro_pass);
     snprintf(noadmin_pw, sizeof(noadmin_pw), ">%s", fixture_noadmin_pass);
     snprintf(cl_pw, sizeof(cl_pw), ">%s", fixture_cl_pass);
     snprintf(kill_pw, sizeof(kill_pw), ">%s", fixture_kill_pass);
+    snprintf(scope_pw, sizeof(scope_pw), ">%s", fixture_scope_pass);
     const char *full[] = {"ACL", "SETUSER", FIXTURE_USER, "reset", "on", full_pw, "~*", "&*", "+@all"};
     const char *ro[] = {"ACL", "SETUSER", FIXTURE_RO_USER, "reset",        "on",
                         ro_pw, "~*",      "+@read",        "+@connection", "+acl|whoami"};
@@ -77,16 +86,19 @@ static void create_on_node(const char *host, int port, int *ok) {
                              "+@all", "-@admin"};
     const char *cl[] = {"ACL", "SETUSER", FIXTURE_CL_USER, "reset", "on", cl_pw, "-@all", "+client|list"};
     const char *kill[] = {"ACL", "SETUSER", FIXTURE_KILL_USER, "reset", "on", kill_pw, "~*", "&*", "+@all"};
+    const char *scope[] = {"ACL",     "SETUSER", FIXTURE_SCOPE_USER, "reset", "on",     scope_pw,
+                           "~allow:*", "&allow:*", "+@all",            "-keys", "-config"};
     if (!node_cmd_ok(host, port, 9, full) || !node_cmd_ok(host, port, 10, ro) ||
-        !node_cmd_ok(host, port, 10, noadmin) || !node_cmd_ok(host, port, 8, cl) || !node_cmd_ok(host, port, 9, kill))
+        !node_cmd_ok(host, port, 10, noadmin) || !node_cmd_ok(host, port, 8, cl) || !node_cmd_ok(host, port, 9, kill) ||
+        !node_cmd_ok(host, port, 11, scope))
         *ok = 0;
 }
 
 void test_acl_fixture_teardown(void) {
     for (int i = 0; i < node_count; i++) {
-        const char *del[] = {"ACL",           "DELUSER",        FIXTURE_USER, FIXTURE_RO_USER, FIXTURE_NOADMIN_USER,
-                             FIXTURE_CL_USER, FIXTURE_KILL_USER};
-        if (!node_cmd_ok(node_host[i], node_port[i], 7, del))
+        const char *del[] = {"ACL",           "DELUSER",         FIXTURE_USER,      FIXTURE_RO_USER, FIXTURE_NOADMIN_USER,
+                             FIXTURE_CL_USER, FIXTURE_KILL_USER, FIXTURE_SCOPE_USER};
+        if (!node_cmd_ok(node_host[i], node_port[i], 8, del))
             fprintf(stderr, "warning: could not delete test ACL users on %s:%d\n", node_host[i], node_port[i]);
     }
     node_count = 0;
@@ -95,6 +107,7 @@ void test_acl_fixture_teardown(void) {
     g_test_acl_noadmin_user = g_test_acl_noadmin_pass = NULL;
     g_test_acl_cl_user = g_test_acl_cl_pass = NULL;
     g_test_acl_kill_user = g_test_acl_kill_pass = NULL;
+    g_test_acl_scope_user = g_test_acl_scope_pass = NULL;
 }
 
 /* The usable (not failed) cluster nodes --cluster found: how many, and
@@ -162,6 +175,7 @@ int test_acl_fixture_setup(const char *seed) {
     snprintf(fixture_noadmin_pass, sizeof(fixture_noadmin_pass), "tc-noadmin-pw-%d", (int)getpid());
     snprintf(fixture_cl_pass, sizeof(fixture_cl_pass), "tc-cl-pw-%d", (int)getpid());
     snprintf(fixture_kill_pass, sizeof(fixture_kill_pass), "tc-kill-pw-%d", (int)getpid());
+    snprintf(fixture_scope_pass, sizeof(fixture_scope_pass), "tc-scope-pw-%d", (int)getpid());
     int ok = 1;
     for (int i = 0; i < node_count; i++) create_on_node(node_host[i], node_port[i], &ok);
     if (!ok) {
@@ -180,7 +194,9 @@ int test_acl_fixture_setup(const char *seed) {
     g_test_acl_cl_pass = fixture_cl_pass;
     g_test_acl_kill_user = FIXTURE_KILL_USER;
     g_test_acl_kill_pass = fixture_kill_pass;
-    printf("Created test ACL users %s / %s / %s / %s / %s on %d cluster node(s)\n", FIXTURE_USER, FIXTURE_RO_USER,
-           FIXTURE_NOADMIN_USER, FIXTURE_CL_USER, FIXTURE_KILL_USER, node_count);
+    g_test_acl_scope_user = FIXTURE_SCOPE_USER;
+    g_test_acl_scope_pass = fixture_scope_pass;
+    printf("Created test ACL users %s / %s / %s / %s / %s / %s on %d cluster node(s)\n", FIXTURE_USER, FIXTURE_RO_USER,
+           FIXTURE_NOADMIN_USER, FIXTURE_CL_USER, FIXTURE_KILL_USER, FIXTURE_SCOPE_USER, node_count);
     return 0;
 }
