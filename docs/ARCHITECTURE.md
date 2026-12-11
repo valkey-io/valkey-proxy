@@ -264,10 +264,20 @@ connection to the first primary and sends the `AUTH` there. If it succeeds, that
 to the client. The first time the client's commands go to another node, it takes one more
 connection, logged in the same way, to that node. The client keeps these connections between
 commands and never gives them back. They are closed when the client logs in again (including
-`AUTH default`) or disconnects. Single-key commands, multi-key commands in one slot, blocking
-commands and transactions of such a client run on these connections. Fan-out commands, keyless
-commands and Pub/Sub still use the other pools, as the default user. When the pool is full, `AUTH`
-or the command gets an error.
+`AUTH default`) or disconnects. As on Valkey, every command such a client sends to a backend runs
+as its user, on these connections: single-key and same-slot commands, blocking commands,
+transactions, keyless commands sent to one node, and every sub-request of a fan-out (cross-slot
+multi-key commands, commands sent to every primary, `SCAN`). When a fan-out sends several
+sub-requests to one node, they are pipelined on the client's one connection there
+(`acl_send_sub()`); a new connection's `AUTH` must succeed before anything else is written to it.
+`CONFIG` and `SCRIPT FLUSH`/`LOAD`, which also go to replicas, use one more connection per replica,
+from that replica's own `POOL_ACL` pool. The client's subscription connections (`SUBSCRIBE`,
+`PSUBSCRIBE`) still come from `POOL_SUBSCRIPTION`, but log in as the user before the first
+subscription is sent. Only `ACL HELP` and the proxy's RESP3 probe use the default user. Commands
+the proxy answers itself (`PING`, `SELECT`, `CLIENT SETNAME`, `ACL CAT`, `PROXY ...`) reach no
+backend, so no backend ACL applies to them. So such a client holds up to one `POOL_ACL`
+connection per node it has used. When the pool is full, `AUTH` or the command gets an error (for
+a fan-out, the sub-requests that got no connection fail).
 
 When a node is replaced (for example after a failover), idle connections to it are closed, and
 connections in use reconnect to the new node when they are given back.

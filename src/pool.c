@@ -333,6 +333,12 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
     free(c->resp3_deferred_cmd);
     c->resp3_deferred_cmd = NULL;
     c->resp3_deferred_len = c->resp3_deferred_cap = 0;
+    free(c->acl_q);
+    c->acl_q = NULL;
+    c->acl_q_head = c->acl_q_len = c->acl_q_cap = 0;
+    free(c->acl_defer);
+    c->acl_defer = NULL;
+    c->acl_defer_len = c->acl_defer_cap = 0;
 
     c->fd = newfd;
     c->db = p->db;
@@ -410,8 +416,8 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
     }
     /* A client's own logged-in connection: forget it, so its next command
      * opens a new one instead of reusing this slot. */
-    if (p->type == POOL_ACL && c->waiting_client && c->waiting_client->acl_conns[p->node_idx] == c)
-        c->waiting_client->acl_conns[p->node_idx] = NULL;
+    if (p->type == POOL_ACL && c->waiting_client && *acl_conn_slot(c->waiting_client, p) == c)
+        *acl_conn_slot(c->waiting_client, p) = NULL;
 
     LOG_INFO(LC_POOL, "[worker %d] [pool:%s] destroy fd=%d node=%s:%d db=%d (pool count: %d->%d)", w->thread_id,
              POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, p->count, p->count - 1);
@@ -428,6 +434,12 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
     c->rbuf = NULL;
     free(c->resp3_deferred_cmd);
     c->resp3_deferred_cmd = NULL;
+    /* The subs still queued here are their owner's to fail, or already
+     * gone with it (see acl_fanout_conn_fail() and close_client()). */
+    free(c->acl_q);
+    c->acl_q = NULL;
+    free(c->acl_defer);
+    c->acl_defer = NULL;
 
     if (c->state == CONN_IN_USE) p->in_use--;
     int idx = (int)(c - p->conns);
@@ -453,7 +465,7 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
                 if (wc->hello_auth_conn == &p->conns[p->count]) {
                     wc->hello_auth_conn = moved;
                 } else {
-                    wc->acl_conns[p->node_idx] = moved;
+                    *acl_conn_slot(wc, p) = moved;
                     if (wc->pending_conn == &p->conns[p->count]) wc->pending_conn = moved;
                 }
             } else {
@@ -555,7 +567,11 @@ static void pool_flush_for_gen(Worker *w, ConnPool *p, int still_owns_slots, int
             pool_destroy_conn(w, c);
             continue;
         }
-        if (!still_owns_slots && c->fanout_sub) {
+        if (!still_owns_slots && c->acl_q_len > 0) {
+            /* An ACL client's fan-out subs pipelined on its own connection
+             * (see acl.c): same reasoning as the case below. */
+            acl_fanout_conn_fail(w, c, "backend node unavailable");
+        } else if (!still_owns_slots && c->fanout_sub) {
             /* This node is confirmed gone for good and nothing
                  * will ever call pool_release()/handle_fanout_sub_readable()
                  * on this conn again (no epoll event may ever fire,
@@ -640,12 +656,16 @@ void worker_sync_topology(Worker *w) {
                       n->port);
             p->replica = 1;
             pool_init_sized(w, p, POOL_NORMAL, i, 0, REPLICA_POOL_MAX, REPLICA_POOL_MIN);
+            /* ACL clients' own connections to it, opened on demand. */
+            w->replica_acl_pools[i].replica = 1;
+            pool_init_sized(w, &w->replica_acl_pools[i], POOL_ACL, i, 0, pool_max_load(POOL_ACL), 0);
             w->replica_pool_gen[i] = gen + 1;
         } else if (w->replica_pool_gen[i] - 1 != gen) {
             const ClusterNode *n = &w->topo.replicas[i].node;
             LOG_INFO(LC_POOL, "[worker %d] replica [r%d] %s:%d %s, flushing its pool", w->thread_id, i, n->ip, n->port,
                      alive ? "changed" : "gone");
             pool_flush_for_gen(w, p, alive, REPLICA_POOL_MIN);
+            pool_flush_for_gen(w, &w->replica_acl_pools[i], alive, 0);
             w->replica_pool_gen[i] = gen + 1;
         }
     }
@@ -724,6 +744,7 @@ static int pool_grow(Worker *w, ConnPool *p, int ncap) {
         relocate_conn_ptr(&cl->hello_auth_conn, lo, hi, nw);
         relocate_conn_ptr(&cl->txn_conn, lo, hi, nw);
         for (int ni = 0; ni < MAX_NODES; ni++) relocate_conn_ptr(&cl->acl_conns[ni], lo, hi, nw);
+        for (int ri = 0; ri < MAX_REPLICAS; ri++) relocate_conn_ptr(&cl->acl_replica_conns[ri], lo, hi, nw);
     }
     p->conns = nw;
     p->cap = ncap;

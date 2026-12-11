@@ -2,14 +2,23 @@
 
 /* ── ACL / AUTH ──────────────────────────────────────────────────────────
  * Manages per-client, per-node dedicated POOL_ACL connections. Once a client
- * authenticates as a non-default user, its single-key / same-slot multi-key /
- * key-based blocking commands stop using the shared per-node pools and
- * instead use a connection that's exclusively theirs and already AUTH'd as
- * that user (lazily opened the first time that client's traffic touches a
- * given node -- see acl_route_business_cmd()). A transaction pins the
- * connection of its node for its duration (see src/txn.c). Fan-out/no-slot
- * commands and pub/sub are out of scope and keep using the default identity
- * via the shared pools even for an ACL-authenticated client.
+ * authenticates as a non-default user, every command it sends to a backend
+ * runs as that user, as it would on Valkey itself: instead of the shared
+ * per-node pools it uses connections that are exclusively its own and
+ * already AUTH'd as that user, one per node, lazily opened the first time
+ * its traffic touches that node:
+ *   - a command for one node (keyed, same-slot multi-key, blocking, keyless
+ *     ones sent to the first master) -- acl_route_business_cmd();
+ *   - a fan-out's sub-requests (cross-slot multi-key, every-master and
+ *     replica fan-outs) -- acl_send_sub(), pipelined on the same connection
+ *     when one node gets several;
+ *   - SUBSCRIBE / PSUBSCRIBE -- its subscription connections log in as the
+ *     user before anything else goes out on them (see pubsub.c);
+ *   - a transaction pins the connection of its node (see src/txn.c).
+ * Only ACL HELP (whose reply the proxy replaces) and the proxy's own RESP3
+ * probe still use the default identity. Commands the proxy answers itself
+ * (PING, SELECT, CLIENT SETNAME, ACL CAT, PROXY ...) never reach a backend,
+ * so no backend ACL applies to them.
  *
  * "HELLO <ver> AUTH user pass" logs in the same way (see hello.c), but
  * atomically: its probe conn stays out of acl_conns[] until it succeeds,
@@ -56,17 +65,199 @@ static void acl_soft_fail(Worker *w, ClientConn *client, const char *msg) {
     fd_watch(w, client->fd, EL_READABLE);
 }
 
+static void acl_conn_drop(Worker *w, PoolConn **slot) {
+    PoolConn *c = *slot;
+    if (!c) return;
+    c->waiting_client = NULL;
+    c->acl_authenticating = 0;
+    c->acl_is_login_probe = 0;
+    *slot = NULL;
+    pool_destroy_conn(w, c);
+}
+
+/* Destroys every connection of client's identity. Never returns one to its
+ * pool: it is logged in as this user. Fan-out subs still queued on them
+ * are gone with the client, or there are none (a client does one thing at
+ * a time). */
 void acl_teardown_all(Worker *w, ClientConn *client) {
-    for (int i = 0; i < w->topo.node_count; i++) {
-        if (client->acl_conns[i]) {
-            PoolConn *c = client->acl_conns[i];
-            c->waiting_client = NULL;
-            c->acl_authenticating = 0;
-            c->acl_is_login_probe = 0;
-            client->acl_conns[i] = NULL;
-            pool_destroy_conn(w, c);
-        }
+    for (int i = 0; i < w->topo.node_count; i++) acl_conn_drop(w, &client->acl_conns[i]);
+    for (int i = 0; i < MAX_REPLICAS; i++) acl_conn_drop(w, &client->acl_replica_conns[i]);
+}
+
+/* Where client keeps its own connection from pool p: acl_conns[] for a
+ * master's pool, acl_replica_conns[] for a replica's. */
+PoolConn **acl_conn_slot(ClientConn *client, const ConnPool *p) {
+    return p->replica ? &client->acl_replica_conns[p->node_idx] : &client->acl_conns[p->node_idx];
+}
+
+/* "AUTH <user> <pass>" for client's identity, malloc'd. */
+char *acl_build_auth(const ClientConn *client, int *len) {
+    const char *args[2] = {client->acl_user, client->acl_pass};
+    int arglens[2] = {client->acl_userlen, client->acl_passlen};
+    return build_resp_cmd("AUTH", 4, args, arglens, 2, len);
+}
+
+/* Takes a connection from pool p (a POOL_ACL pool) and makes it client's
+ * own for that node: the AUTH for client's identity goes out first, and
+ * acl_authenticating holds everything else back until it has succeeded.
+ * -1 if the pool is exhausted, -2 out of memory. */
+static int acl_conn_open(Worker *w, ClientConn *client, ConnPool *p, PoolConn **out) {
+    PoolConn *conn = pool_acquire_nb(w, p);
+    if (!conn) return -1;
+    int authlen;
+    char *authcmd = acl_build_auth(client, &authlen);
+    if (!authcmd) {
+        pool_destroy_conn(w, conn);
+        return -2;
     }
+    if (conn->wbuf_cap < authlen) {
+        char *tmp = realloc(conn->wbuf, (size_t)authlen);
+        if (!tmp) {
+            free(authcmd);
+            pool_destroy_conn(w, conn);
+            return -2;
+        }
+        conn->wbuf = tmp;
+        conn->wbuf_cap = authlen;
+    }
+    memcpy(conn->wbuf, authcmd, (size_t)authlen);
+    conn->wbuf_len = authlen;
+    conn->wbuf_off = 0;
+    free(authcmd);
+
+    conn->waiting_client = client;
+    conn->acl_authenticating = 1;
+    conn->acl_is_login_probe = 0;
+    *acl_conn_slot(client, p) = conn;
+    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    fd_watch(w, conn->fd, EL_WRITABLE);
+    *out = conn;
+    return 0;
+}
+
+/* Appends a[0..alen) then b[0..blen) to *buf, all or nothing. */
+static int buf_append2(char **buf, int *len, int *cap, const char *a, int alen, const char *b, int blen) {
+    int need = *len + alen + blen;
+    if (*cap < need) {
+        int nc = need + 4096;
+        char *tmp = realloc(*buf, (size_t)nc);
+        if (!tmp) return -1;
+        *buf = tmp;
+        *cap = nc;
+    }
+    if (alen) memcpy(*buf + *len, a, (size_t)alen);
+    if (blen) memcpy(*buf + *len + alen, b, (size_t)blen);
+    *len = need;
+    return 0;
+}
+
+/* Holds data back on conn until its AUTH has succeeded. */
+int acl_defer_append(PoolConn *conn, const char *data, int len) {
+    return buf_append2(&conn->acl_defer, &conn->acl_defer_len, &conn->acl_defer_cap, data, len, NULL, 0);
+}
+
+/* Queues data behind whatever of conn's wbuf is still unsent. */
+static int acl_wbuf_append(Worker *w, PoolConn *conn, const char *a, int alen, const char *b, int blen) {
+    if (conn->wbuf_off > 0) {
+        int remaining = conn->wbuf_len - conn->wbuf_off;
+        if (remaining > 0) memmove(conn->wbuf, conn->wbuf + conn->wbuf_off, (size_t)remaining);
+        conn->wbuf_len = remaining > 0 ? remaining : 0;
+        conn->wbuf_off = 0;
+    }
+    if (buf_append2(&conn->wbuf, &conn->wbuf_len, &conn->wbuf_cap, a, alen, b, blen) < 0) return -1;
+    fd_watch(w, conn->fd, EL_WRITABLE);
+    return 0;
+}
+
+/* ── fan-out sub-requests on the client's own connections ──────────────
+ * A fan-out splits by slot, so one node can get several subs at once, all
+ * on the client's single connection to it: they are pipelined, and
+ * conn->acl_q says whose each reply is, oldest first. sub->conn stays NULL:
+ * the connection belongs to the client (acl_conns[] / acl_replica_conns[]),
+ * not to the sub, so close_client()'s fan-out cleanup leaves it alone and
+ * acl_teardown_all() destroys it once. */
+
+/* Sends buf as sub's request on the client's own connection to sub's node
+ * (a replica's when sub->replica), opening and logging it in first if
+ * needed, preceded by an ASKING when asking is set. -1 if it couldn't be
+ * sent: no connection free (fan-out never waits for one), or out of memory. */
+int acl_send_sub(Worker *w, FanoutSub *sub, const char *buf, int len, int asking) {
+    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
+    ClientConn *cl = sub->ctx->client;
+    ConnPool *pool;
+    if (sub->replica) {
+        if (sub->node_idx < 0 || sub->node_idx >= w->topo.replica_count || !w->replica_pool_gen[sub->node_idx])
+            return -1;
+        pool = &w->replica_acl_pools[sub->node_idx];
+    } else {
+        if (sub->node_idx < 0 || sub->node_idx >= w->topo.node_count) return -1;
+        DbGroup *grp = db_group_get(w, cl->db);
+        if (!grp) return -1;
+        pool = &grp->node_pools[sub->node_idx].pools[POOL_ACL];
+    }
+
+    PoolConn *conn = *acl_conn_slot(cl, pool);
+    /* Its node was replaced while it sat idle (see worker_sync_topology()):
+     * log in to the new one instead. Not while anything is still owed on
+     * it, nor from under acl_fanout_readable(). */
+    if (conn && conn->discard_on_release && !conn->acl_reading && !conn->acl_authenticating && conn->acl_q_len == 0) {
+        acl_conn_drop(w, acl_conn_slot(cl, pool));
+        conn = NULL;
+    }
+    if (!conn && acl_conn_open(w, cl, pool, &conn) < 0) return -1;
+
+    if (conn->acl_q_len == conn->acl_q_cap) {
+        int nc = conn->acl_q_cap ? conn->acl_q_cap * 2 : 8;
+        AclQEntry *q = malloc((size_t)nc * sizeof(*q));
+        if (!q) return -1;
+        for (int i = 0; i < conn->acl_q_len; i++) q[i] = conn->acl_q[(conn->acl_q_head + i) % conn->acl_q_cap];
+        free(conn->acl_q);
+        conn->acl_q = q;
+        conn->acl_q_head = 0;
+        conn->acl_q_cap = nc;
+    }
+
+    int ask_len = asking ? (int)sizeof(ASKING) - 1 : 0;
+    /* Never behind an AUTH that hasn't answered yet: if it failed, the
+     * backend would run the command as the default user. */
+    int rc = conn->acl_authenticating
+                 ? buf_append2(&conn->acl_defer, &conn->acl_defer_len, &conn->acl_defer_cap, ASKING, ask_len, buf, len)
+                 : acl_wbuf_append(w, conn, ASKING, ask_len, buf, len);
+    if (rc < 0) return -1;
+
+    conn->acl_q[(conn->acl_q_head + conn->acl_q_len) % conn->acl_q_cap] = (AclQEntry){.sub = sub, .asking = asking};
+    conn->acl_q_len++;
+    sub->conn = NULL;
+    return 0;
+}
+
+/* conn, one of a client's own connections with fan-out subs queued on it,
+ * is lost (EOF, error, its AUTH refused, node gone): destroys it and fails
+ * every sub still owed a reply on it. */
+void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why) {
+    ClientConn *cl = conn->waiting_client;
+    {
+        const ClusterNode *nd = pool_node(w, conn->pool);
+        LOG_WARN(LC_PROXY, "[worker %d] client=%s: user %.*s's connection to %s:%d failed (%s), failing %d sub-request(s)",
+                 w->thread_id, cl ? cl->addr : "?", cl ? cl->acl_userlen : 1, cl ? cl->acl_user : "?", nd->ip,
+                 nd->port, why, conn->acl_q_len);
+    }
+    AclQEntry *q = conn->acl_q;
+    int head = conn->acl_q_head, n = conn->acl_q_len, cap = conn->acl_q_cap;
+    conn->acl_q = NULL;
+    conn->acl_q_head = conn->acl_q_len = conn->acl_q_cap = 0;
+    conn->acl_reading = 0;
+    if (cl && *acl_conn_slot(cl, conn->pool) == conn) *acl_conn_slot(cl, conn->pool) = NULL;
+    conn->waiting_client = NULL;
+    conn->acl_authenticating = 0;
+    pool_destroy_conn(w, conn);
+    int cfd = cl ? cl->fd : -1;
+    for (int i = 0; i < n; i++) {
+        /* The last one aggregates and replies; the client may close then. */
+        if (!cl || w->client_map[cfd] != cl) break;
+        fanout_sub_complete(w, q[(head + i) % cap].sub, NULL, 0, 0);
+    }
+    free(q);
 }
 
 /* Top-level AUTH command: client->pbuf/pbuf_len holds the fully-buffered
@@ -183,9 +374,11 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
     fd_watch(w, conn->fd, EL_WRITABLE);
 }
 
-/* Shared entry point for single-key / same-slot multi-key / key-based
- * blocking commands once client->acl_authenticated is set. Routes through
- * (lazily establishing, if needed) client->acl_conns[node_idx]. */
+/* Entry point for every command sent whole to one node (keyed, same-slot
+ * multi-key, blocking, keyless -- see route_to_node() in client.c) once
+ * client->acl_authenticated is set. Routes through (lazily establishing, if
+ * needed) client->acl_conns[node_idx]. Fan-out sub-requests go through
+ * acl_send_sub() instead. */
 int acl_route_business_cmd(Worker *w, ClientConn *client, int node_idx) {
     if (node_idx < 0 || node_idx >= w->topo.node_count) {
         acl_soft_fail(w, client, "slot not mapped");
@@ -214,50 +407,21 @@ int acl_route_business_cmd(Worker *w, ClientConn *client, int node_idx) {
         return 0;
     }
     ConnPool *pool = &grp->node_pools[node_idx].pools[POOL_ACL];
-    conn = pool_acquire_nb(w, pool);
-    if (!conn) {
+    int rc = acl_conn_open(w, client, pool, &conn);
+    if (rc == -1) {
         acl_soft_fail(w, client, "ACL connection pool exhausted for this node");
         return 0;
     }
-
-    const char *args[2] = {client->acl_user, client->acl_pass};
-    int arglens[2] = {client->acl_userlen, client->acl_passlen};
-    int authlen;
-    char *authcmd = build_resp_cmd("AUTH", 4, args, arglens, 2, &authlen);
-    if (!authcmd) {
-        pool_destroy_conn(w, conn);
+    if (rc < 0) {
         client_send_error(w, client, "out of memory");
         close_client(w, client);
         return 0;
     }
-    if (conn->wbuf_cap < authlen) {
-        char *tmp = realloc(conn->wbuf, (size_t)authlen);
-        if (!tmp) {
-            free(authcmd);
-            pool_destroy_conn(w, conn);
-            client_send_error(w, client, "out of memory");
-            close_client(w, client);
-            return 0;
-        }
-        conn->wbuf = tmp;
-        conn->wbuf_cap = authlen;
-    }
-    memcpy(conn->wbuf, authcmd, (size_t)authlen);
-    conn->wbuf_len = authlen;
-    conn->wbuf_off = 0;
-    free(authcmd);
-
-    conn->waiting_client = client;
-    conn->acl_authenticating = 1;
-    conn->acl_is_login_probe = 0;
-    client->acl_conns[node_idx] = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
 
     /* client's real business command stays buffered in hbuf/pbuf untouched;
      * handle_acl_conn_readable() forwards it once this handshake succeeds. */
     client->state = CS_WAITING_RESP;
     fd_unwatch(w, client->fd, EL_READABLE);
-    fd_watch(w, conn->fd, EL_WRITABLE);
     return 1;
 }
 
@@ -526,11 +690,125 @@ static void admin_probe_done(Worker *w, PoolConn *conn, ClientConn *cl, int rlen
         client_reject_cmd(w, cl, conn->rbuf, rlen);
 }
 
+/* One reply for sub, from a client's own connection: followed to another
+ * node if it is a -MOVED/-ASK (as fanout_sub_redirect() and mux_redirect()
+ * do), else the sub's result. */
+static void acl_sub_deliver(Worker *w, FanoutSub *sub, const char *r, int rlen, int resp3) {
+    int slot, target;
+    int kind = r[0] == '-' ? redirect_parse(w, r, rlen, &slot, &target) : REDIR_NONE;
+    if (kind == REDIR_NONE) {
+        fanout_sub_complete(w, sub, r, rlen, resp3);
+        return;
+    }
+    if (kind == REDIR_MOVED) redirect_on_moved(w, slot, target);
+    if (!sub->cmd || sub->replica || target < 0 || sub->redirects >= MAX_REDIRECTS) {
+        redirect_log(w, kind, slot, target, sub->redirects, 1);
+        fanout_sub_complete(w, sub, REDIRECT_TRYAGAIN, REDIRECT_TRYAGAIN_LEN, 0);
+        return;
+    }
+    sub->redirects++;
+    redirect_log(w, kind, slot, target, sub->redirects, 0);
+    sub->node_idx = target;
+    if (acl_send_sub(w, sub, sub->cmd, sub->cmd_len, kind == REDIR_ASK) < 0) fanout_sub_complete(w, sub, NULL, 0, 0);
+}
+
+/* handle_acl_conn_readable() for a connection with fan-out subs queued on
+ * it (see acl_send_sub()): its AUTH's reply first if it was just opened,
+ * then one reply per queued sub, in order. */
+static void acl_fanout_readable(Worker *w, PoolConn *conn) {
+    ClientConn *cl = conn->waiting_client;
+    for (;;) {
+        if (conn->rbuf_cap - conn->rbuf_len < 4096) {
+            int nc = conn->rbuf_cap ? conn->rbuf_cap * 2 : 4096;
+            char *tmp = nc > MAX_RESP_SIZE ? NULL : realloc(conn->rbuf, (size_t)nc);
+            if (!tmp) {
+                acl_fanout_conn_fail(w, conn, nc > MAX_RESP_SIZE ? "response too large" : "out of memory");
+                return;
+            }
+            conn->rbuf = tmp;
+            conn->rbuf_cap = nc;
+        }
+        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        if (n < 0 && errno == EAGAIN) break;
+        if (n <= 0) {
+            acl_fanout_conn_fail(w, conn, n == 0 ? "backend connection closed" : "backend connection error");
+            return;
+        }
+        conn->rbuf_len += (int)n;
+    }
+
+    /* Delivering a reply can run a lot (the last one aggregates and replies
+     * to the client, a redirect sends on another connection), so the bytes
+     * are taken off conn first and conn is looked up again after each one:
+     * the client may have closed (taking conn with it), or conn moved
+     * within its pool. acl_reading keeps acl_send_sub() from replacing it
+     * meanwhile. */
+    PoolConn **slot = acl_conn_slot(cl, conn->pool);
+    int cfd = cl->fd;
+    char *buf = conn->rbuf;
+    int blen = conn->rbuf_len, bcap = conn->rbuf_cap, off = 0;
+    conn->rbuf = NULL;
+    conn->rbuf_len = conn->rbuf_cap = 0;
+    conn->acl_reading = 1;
+    while (off < blen) {
+        int rlen = resp_response_len(buf + off, blen - off);
+        if (rlen == 0) break;
+        const char *r = buf + off;
+        const char *bad = rlen < 0 ? "bad backend response" : NULL;
+        if (!bad && conn->acl_authenticating) {
+            off += rlen;
+            conn->acl_authenticating = 0;
+            if (r[0] != '+') {
+                bad = "its AUTH was refused";
+            } else if (conn->acl_defer_len > 0) {
+                if (acl_wbuf_append(w, conn, conn->acl_defer, conn->acl_defer_len, NULL, 0) < 0) bad = "out of memory";
+                conn->acl_defer_len = 0;
+            }
+            if (!bad) continue;
+        }
+        if (!bad && conn->acl_q_len == 0) bad = "unexpected reply";
+        if (bad) {
+            free(buf);
+            acl_fanout_conn_fail(w, conn, bad);
+            return;
+        }
+        off += rlen;
+        AclQEntry *e = &conn->acl_q[conn->acl_q_head];
+        if (e->asking) {
+            /* The ASKING's own reply; a refusal shows in the next one. */
+            e->asking = 0;
+            continue;
+        }
+        FanoutSub *sub = e->sub;
+        conn->acl_q_head = (conn->acl_q_head + 1) % conn->acl_q_cap;
+        conn->acl_q_len--;
+        acl_sub_deliver(w, sub, r, rlen, conn->resp3);
+        if (w->client_map[cfd] != cl || !*slot || !(*slot)->acl_reading) {
+            free(buf);
+            return;
+        }
+        conn = *slot;
+    }
+    conn->acl_reading = 0;
+
+    /* Keep what's left of an incomplete reply for the next read. */
+    if (off < blen && off > 0) memmove(buf, buf + off, (size_t)(blen - off));
+    conn->rbuf = buf;
+    conn->rbuf_len = blen - off;
+    conn->rbuf_cap = bcap;
+    /* Idle again: it stays the client's, unwatched like any idle one. */
+    if (conn->acl_q_len == 0 && !conn->acl_authenticating && conn->rbuf_len == 0) fd_unwatch(w, conn->fd, EL_READABLE);
+}
+
 /* handle_backend_readable()'s POOL_ACL special case. */
 void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
     ClientConn *cl = conn->waiting_client;
     if (!cl) {
         fd_unwatch(w, conn->fd, EL_READABLE);
+        return;
+    }
+    if (conn->acl_q_len > 0) {
+        acl_fanout_readable(w, conn);
         return;
     }
 
