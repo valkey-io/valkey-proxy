@@ -186,15 +186,17 @@ the 'proxy|config|<sub>' command`; a user in neither list (or a read-only one ru
 in ...)`. Both lists are fixed at startup: `GET` shows them, `SET` refuses them. `PROXY HELP`
 itself isn't restricted.
 
-`CLIENT LIST` is in Valkey's `@admin` category, so the proxy checks it as Valkey would. For a client
-logged in as a non-default user, the proxy asks Valkey: it sends a `CLIENT LIST ID` that matches no
-client on the user's own connection. Any error refuses the command, and the client gets that error.
-A `-NOPERM` is kept per user on each worker for 5 seconds, as is an answer that allows it. Other
-errors (e.g. `-BUSY`) aren't kept. If Valkey can't be asked (the connection was closed, the ACL pool
-for that node is full, or logging in to it fails), the command gets an error such as
-`-ERR backend connection closed`. Clients using the default identity aren't checked. `INFO` isn't
-an `@admin` command, and `PROXY POOLS` and `PROXY INFO` have no Valkey equivalent, so none of them
-is checked.
+`CLIENT LIST` and `CLIENT KILL` are in Valkey's `@admin` category, so the proxy checks them as Valkey
+would. For a client logged in as a non-default user, the proxy asks Valkey: it sends the same
+subcommand (`CLIENT LIST ID` / `CLIENT KILL ID`) with an id that matches no client, on the user's
+own connection, so nothing is listed or killed. Each subcommand is asked about on its own, since an
+ACL can allow one and not the other (e.g. `+client|list`). Any error refuses the command, and the
+client gets that error. A `-NOPERM` is kept per user and subcommand on each worker for 5 seconds,
+as is an answer that allows it. Other errors (e.g. `-BUSY`) aren't kept. If Valkey can't be asked
+(the connection was closed, the ACL pool for that node is full, or logging in to it fails), the
+command gets an error such as `-ERR backend connection closed`. Clients using the default identity
+aren't checked. `INFO` isn't an `@admin` command, and `PROXY POOLS` and `PROXY INFO` have no Valkey
+equivalent, so none of them is checked.
 
 ## 4. Blocking commands
 

@@ -3276,17 +3276,13 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
             "KILL <ip:port>",
             "    Kill connection made from <ip:port>.",
             "KILL <option> <value> [<option> <value> [...]]",
-            "    Kill connections. Options are:",
+            "    Kill connections, never the current one. Options are:",
             "    * ADDR (<ip:port>|<unixsocket>:0)",
             "      Kill connections made from the specified address.",
             "    * LADDR (<ip:port>|<unixsocket>:0)",
             "      Kill connections made to the specified local address.",
-            "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
-            "      Kill connections by type.",
             "    * USER <username>",
             "      Kill connections authenticated by <username>.",
-            "    * SKIPME (YES|NO)",
-            "      Skip killing current connection (default: yes).",
             "    * ID <client-id> [<client-id>...]",
             "      Kill connections by client IDs.",
             "    * MAXAGE <maxage>",
@@ -3299,6 +3295,20 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
             "      Kill connections with idle time greater than or equal to <idle> seconds.",
             "    * IP <ip>",
             "      Kill connections made from the specified ip.",
+            "    * NOT-ADDR (<ip:port>|<unixsocket>:0)",
+            "      Kill connections not made from the specified address.",
+            "    * NOT-LADDR (<ip:port>|<unixsocket>:0)",
+            "      Kill connections not made to the specified local address.",
+            "    * NOT-USER <username>",
+            "      Kill connections not authenticated by <username>.",
+            "    * NOT-ID <client-id> [<client-id>...]",
+            "      Kill connections excluding the specified client IDs.",
+            "    * NOT-FLAGS <flags>",
+            "      Kill connections that do not include the specified flags.",
+            "    * NOT-NAME <client-name>",
+            "      Kill connections not using the specified name.",
+            "    * NOT-IP <ip>",
+            "      Kill connections not made from the specified ip.",
             "LIST [options ...]",
             "    Return information about client connections. Options:",
             "    * TYPE (NORMAL|PRIMARY|REPLICA|PUBSUB)",
@@ -3325,6 +3335,20 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
             "      Return clients currently operating on the specified database ID.",
             "    * IP <ip>",
             "      Return connections made from the specified ip.",
+            "    * NOT-USER <username>",
+            "      Exclude clients authenticated by <username>.",
+            "    * NOT-ADDR <ip:port>",
+            "      Exclude clients connected from the specified address.",
+            "    * NOT-LADDR <ip:port>",
+            "      Exclude clients connected to the specified local address.",
+            "    * NOT-ID <client-id> [<client-id>...]",
+            "      Exclude clients with the specified IDs.",
+            "    * NOT-FLAGS <flags>",
+            "      Exclude clients with the specified flags.",
+            "    * NOT-NAME <client-name>",
+            "      Exclude clients with the specified name.",
+            "    * NOT-IP <ip>",
+            "      Exclude connections made from the specified ip.",
             "SETNAME <name>",
             "    Assign the name <name> to the current connection.",
             "HELP",
@@ -3388,8 +3412,17 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* CLIENT LIST [options] — the proxy's own clients on every worker, one
      * CLIENT INFO line each, answered locally (see client_list.c). */
     if (!strcmp(subcmd, "LIST")) {
-        if (!acl_admin_check(w, client)) return;
+        if (!acl_admin_check(w, client, ADMIN_CHECK_LIST)) return;
         handle_client_list(w, client);
+        return;
+    }
+
+    /* CLIENT KILL <addr> | <filter> <value> ... — closes the matching
+     * clients of the proxy itself, on every worker (see client_list.c).
+     * Its connections to the backends stay. */
+    if (!strcmp(subcmd, "KILL")) {
+        if (!acl_admin_check(w, client, ADMIN_CHECK_KILL)) return;
+        handle_client_kill(w, client);
         return;
     }
 

@@ -282,6 +282,13 @@ void run_acl_tests(const char *host, int port, int *pass, int *fail) {
         CHECK(strcmp(r, "+OK") == 0, "admin check: SET as the user after -NOPERM", pass, fail);
         proxy_cmd(fn, r, sizeof(r), 2, "GET", "tc:acl:admin");
         CHECK(strcmp(r, "v-admin") == 0, "admin check: GET as the user after -NOPERM", pass, fail);
+        /* CLIENT KILL is checked on its own, refused the same way. */
+        proxy_cmd(fn, r, sizeof(r), 4, "CLIENT", "KILL", "ID", "1");
+        CHECK(strncmp(r, "-NOPERM", 7) == 0 && strstr(r, "'client|kill'"),
+              "admin check: CLIENT KILL without @admin is -NOPERM", pass, fail);
+        proxy_cmd(fn, r, sizeof(r), 2, "ACL", "WHOAMI");
+        CHECK(strcmp(r, g_test_acl_noadmin_user) == 0, "admin check: ACL WHOAMI in step after CLIENT KILL -NOPERM",
+              pass, fail);
         /* From the cache this time. */
         proxy_cmd(fn, r, sizeof(r), 2, "CLIENT", "LIST");
         CHECK(strncmp(r, "-NOPERM", 7) == 0 && strstr(r, "'client|list'"),
@@ -332,6 +339,27 @@ void run_acl_tests(const char *host, int port, int *pass, int *fail) {
             snprintf(label, sizeof(label), "admin check: a pipelined ACL WHOAMI after it, with %s", ok_labels[u]);
             CHECK(got && (u == 0 ? strcmp(r, ok_users[u][0]) == 0 : strstr(r, "'acl|whoami'") != NULL), label, pass,
                   fail);
+            /* CLIENT KILL: the +@all user may run it, the CLIENT LIST-only
+             * user may not (each subcommand is probed on its own). */
+            proxy_cmd(fo, r, sizeof(r), 4, "CLIENT", "KILL", "ID", "9223372036854775807");
+            snprintf(label, sizeof(label), "admin check: CLIENT KILL with %s", ok_labels[u]);
+            CHECK(u == 0 ? strcmp(r, ":0") == 0 : strncmp(r, "-NOPERM", 7) == 0 && strstr(r, "'client|kill'") != NULL,
+                  label, pass, fail);
+            if (u == 0) {
+                /* ... and it kills another client of the proxy. */
+                int fv = proxy_connect(host, port);
+                proxy_cmd(fv, r, sizeof(r), 2, "CLIENT", "ID");
+                char vid[32];
+                snprintf(vid, sizeof(vid), "%s", r + 1);
+                proxy_cmd(fo, r, sizeof(r), 4, "CLIENT", "KILL", "ID", vid);
+                CHECK(strcmp(r, ":1") == 0, "admin check: CLIENT KILL ID kills a client, with +@all", pass, fail);
+                close(fv);
+            }
+            /* The CLIENT LIST-only user still lists, from the cache. */
+            n = big2 ? resp_send_raw_reply(fo, big2, cap, 2, "CLIENT", "LIST") : -1;
+            snprintf(label, sizeof(label), "admin check: CLIENT LIST still allowed after CLIENT KILL, with %s",
+                     ok_labels[u]);
+            CHECK(n > 0 && big2[0] == '$' && strstr(big2, want), label, pass, fail);
             close(fo);
         }
 

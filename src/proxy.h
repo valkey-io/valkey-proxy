@@ -437,8 +437,9 @@ struct ClientConn {
      * also go to replicas: CONFIG and SCRIPT FLUSH / LOAD. */
     PoolConn *acl_replica_conns[MAX_REPLICAS];
     int waiting_acl_help;           /* 1 = pending reply is an ACL HELP probe */
-    int waiting_admin_check;        /* 1 = pending reply is the CLIENT LIST
-                                       admin check's probe (see acl.c) */
+    int waiting_admin_check;        /* ADMIN_CHECK_LIST / _KILL = pending reply
+                                       is that command's admin check probe
+                                       (see acl.c); 0 = none */
     /* ── RESP protocol version (see src/hello.c) ────────────────────────── */
     int resp; /* 2 or 3; set at accept() time, changed by HELLO */
 #ifdef USE_TLS
@@ -523,13 +524,16 @@ typedef struct {
     int replica_count;
 } TopoSnapshot;
 
-/* A user's answer to the admin check (see acl.c): allowed, or the
- * -NOPERM reply to send, until until_us. */
+/* A user's answer to the admin check (see acl.c) for one command (kind):
+ * allowed, or the -NOPERM reply to send, until until_us. */
 #define ADMIN_CACHE_SIZE   16
 #define ADMIN_CACHE_TTL_US (5 * 1000000ULL)
+#define ADMIN_CHECK_LIST   1 /* CLIENT LIST */
+#define ADMIN_CHECK_KILL   2 /* CLIENT KILL */
 typedef struct {
     char user[sizeof(((ClientConn *)0)->acl_user)];
     int userlen;
+    int kind;
     int allowed;
     char err[256];
     int errlen;
@@ -1019,9 +1023,10 @@ void fanout_send_response(Worker *w, ClientConn *client, char *resp, int resp_le
 void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len,
                      const int *targets, int ntargets);
 
-/* ── CLIENT LIST (see src/client_list.c) ────────────────────────────── */
+/* ── CLIENT LIST / CLIENT KILL (see src/client_list.c) ─────────────── */
 typedef struct ClientListReq ClientListReq;
 void handle_client_list(Worker *w, ClientConn *client);
+void handle_client_kill(Worker *w, ClientConn *client);
 void client_list_service(Worker *w);
 void client_list_forget(ClientConn *client);
 void client_list_stop(Worker *w);
@@ -1073,7 +1078,7 @@ void route_to_node(Worker *w, ClientConn *client, int node_idx);
 void handle_acl_cmd(Worker *w, ClientConn *client, int cmdlen);
 void handle_acl_cat(Worker *w, ClientConn *client);
 void handle_acl_help_readable(Worker *w, PoolConn *conn);
-int acl_admin_check(Worker *w, ClientConn *client);
+int acl_admin_check(Worker *w, ClientConn *client, int kind);
 
 /* ── transactions (see src/txn.c) ─────────────────────────────────────── */
 /* Handles a command while the client is in MULTI, or one of MULTI / EXEC /
