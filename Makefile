@@ -37,7 +37,7 @@ POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
               src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c src/redirect.c \
-              src/release.c
+              src/release.c src/platform_cond.c
 BUILD_DIR   = build
 
 # build/release.h: git commit, dirty marker and build id (see src/release.c).
@@ -128,6 +128,12 @@ test-log:
 	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_log test/test_log.c src/log.c
 	$(BUILD_DIR)/test/test_log
 
+# Monotonic condition wait on each supported host OS; no cluster required.
+test-platform-cond:
+	@mkdir -p $(BUILD_DIR)/test
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_platform_cond test/test_platform_cond.c src/platform_cond.c
+	$(BUILD_DIR)/test/test_platform_cond
+
 # Memory-leak check against a running cluster: builds a sanitizer proxy,
 # runs run-test through it, stops it and prints the leak result.
 #   make sanitizer-test CONF=proxy.conf [ARGS="-h=... -p=... --acl"] [SANITIZER=leak]
@@ -149,5 +155,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log sanitizer-test format format-check
+.PHONY: clean test test-config test-log test-platform-cond sanitizer-test format format-check
 
