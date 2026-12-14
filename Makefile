@@ -4,6 +4,27 @@ POOL_LDFLAGS = -pthread
 # Extra compiler flags, e.g. make EXTRA_CFLAGS=-Werror (used by CI)
 POOL_CFLAGS += $(EXTRA_CFLAGS)
 
+# Sanitizer builds for memory-leak / memory-error testing:
+#   make SANITIZER=address    ASan + LeakSanitizer (leaks, use-after-free, overflows)
+#   make SANITIZER=leak       LeakSanitizer only (leaks, little slowdown)
+#   make SANITIZER=undefined  UBSan
+#   make SANITIZER=thread     TSan (data races)
+# Leaks are reported when the process exits, e.g. on SIGTERM / Ctrl+C.
+ifneq ($(SANITIZER),)
+ifeq ($(filter $(SANITIZER),address leak undefined thread),)
+$(error SANITIZER must be one of: address leak undefined thread)
+endif
+SAN_FLAGS    = -fsanitize=$(SANITIZER) -g -fno-omit-frame-pointer
+ifeq ($(SANITIZER),address)
+SAN_FLAGS   += -fno-optimize-sibling-calls
+endif
+ifeq ($(SANITIZER),undefined)
+SAN_FLAGS   += -fno-sanitize-recover=all
+endif
+POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
+POOL_LDFLAGS += $(SAN_FLAGS)
+endif
+
 # TLS support for client connections (disable with: make valkey-proxy NO_TLS=1)
 ifeq ($(NO_TLS),)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null || echo /usr)
@@ -26,6 +47,14 @@ release_hdr := $(shell sh tools/mkreleasehdr.sh $(BUILD_DIR))
 POOL_CFLAGS += -I$(BUILD_DIR)
 POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 
+# Rebuild everything when the build options change (e.g. switching between
+# a normal and a SANITIZER build), so objects built with different flags
+# are never linked together.
+BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
+settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
+    printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
+    printf '%s\n' '$(BUILD_SETTINGS)' > $(BUILD_DIR)/.make-settings)
+
 # Print a short "CC <file>" line per step; run "make V=1" to see full commands
 ifeq ($(V),1)
 Q =
@@ -33,13 +62,13 @@ else
 Q = @
 endif
 
-$(POOL_TARGET): $(POOL_OBJS)
+$(POOL_TARGET): $(POOL_OBJS) $(BUILD_DIR)/.make-settings
 	@echo "    LINK $@"
 	$(Q)$(POOL_CC) -o $@ $(POOL_OBJS) $(POOL_LDFLAGS)
 
 # -MMD -MP tracks header dependencies, including the el_*.c files that
 # event_loop.c #include's
-$(BUILD_DIR)/%.o: %.c
+$(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 	@mkdir -p $(dir $@)
 	@echo "    CC   $<"
 	$(Q)$(POOL_CC) $(POOL_CFLAGS) -MMD -MP -c $< -o $@
@@ -99,6 +128,14 @@ test-log:
 	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_log test/test_log.c src/log.c
 	$(BUILD_DIR)/test/test_log
 
+# Memory-leak check against a running cluster: builds a sanitizer proxy,
+# runs run-test through it, stops it and prints the leak result.
+#   make sanitizer-test CONF=proxy.conf [ARGS="-h=... -p=... --acl"] [SANITIZER=leak]
+sanitizer-test:
+	@test -n "$(CONF)" || { echo "usage: make sanitizer-test CONF=<proxy.conf> [ARGS=\"<run-test args>\"]"; exit 2; }
+	$(Q)$(MAKE) --no-print-directory SANITIZER=$(or $(SANITIZER),address) $(POOL_TARGET) run-test
+	$(Q)bash tools/sanitizer-test.sh "$(CONF)" $(ARGS)
+
 clean:
 	rm -f $(POOL_TARGET) run-test
 	rm -rf $(BUILD_DIR)
@@ -112,5 +149,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log format format-check
+.PHONY: clean test test-config test-log sanitizer-test format format-check
 

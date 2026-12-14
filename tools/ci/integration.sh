@@ -10,12 +10,16 @@
 #             proxy (REPORTED_PORT)
 #   test      run the default suites (+ --cluster/--reported), then the
 #             module suites (bloomfilter / json / search)
+#   sanitizer stop the proxies with SIGTERM and fail if a sanitizer build
+#             (make SANITIZER=...) reported leaks or memory errors
 #   stop      shut everything down
-#   all       cluster + proxies + test, always followed by stop
+#   all       cluster + proxies + test (+ sanitizer when ./valkey-proxy is a
+#             sanitizer build), always followed by stop
 #
 # Needs: valkey-server and valkey-cli on PATH (or VALKEY_SERVER/VALKEY_CLI),
 # ./valkey-proxy and ./run-test already built (make && make test).
-# Logs and node data go to CI_DIR (default build/ci).
+# Logs and node data go to CI_DIR (default build/ci), sanitizer reports to
+# CI_DIR/sanitizer.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -34,6 +38,7 @@ MODULE_SUITES="${MODULE_SUITES-bloomfilter json search}"
 # The test client has no socket timeouts, so a proxy that stops answering
 # would hang the run forever; cap each run-test invocation instead.
 TEST_TIMEOUT="${TEST_TIMEOUT:-600}"
+SAN_DIR="$CI_DIR/sanitizer"
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -116,7 +121,14 @@ port         $port
 cluster-refresh-interval-ms  500
 $2
 EOF
-    "$ROOT/valkey-proxy" "$conf" >"$CI_DIR/proxy-$port.log" 2>&1 &
+    # Sanitizer reports go to their own file: the proxy's stderr is its log.
+    # Ignored by a normal build.
+    mkdir -p "$SAN_DIR"
+    ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
+        LSAN_OPTIONS="${LSAN_OPTIONS:+$LSAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
+        UBSAN_OPTIONS="${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
+        TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
+        "$ROOT/valkey-proxy" "$conf" >"$CI_DIR/proxy-$port.log" 2>&1 &
     echo $! >"$CI_DIR/proxy-$port.pid"
     wait_for_ping "$HOST" "$port" "valkey-proxy (log: $CI_DIR/proxy-$port.log)"
     log "valkey-proxy listening on $HOST:$port"
@@ -124,6 +136,7 @@ EOF
 
 start_proxies() {
     mkdir -p "$CI_DIR"
+    rm -rf "$SAN_DIR" # reports of an earlier run
     # The users run-test --cluster creates (test/acl/acl_fixture.c), for the
     # PROXY CONFIG suite.
     start_proxy "$PROXY_PORT" "proxy-config-admin-users     tc-proxy-acl
@@ -157,6 +170,50 @@ run_tests() {
     return $rc
 }
 
+# True while pid runs. A proxy started by an earlier CI step is no longer
+# our child and, in a container whose init doesn't reap, stays a zombie
+# after it exits: kill -0 alone would still see it.
+running() {
+    local st=""
+    kill -0 "$1" 2>/dev/null || return 1
+    [ -r "/proc/$1/stat" ] && read -r _ _ st _ <"/proc/$1/stat"
+    [ "$st" != Z ]
+}
+
+is_sanitizer_build() {
+    ldd "$ROOT/valkey-proxy" 2>/dev/null | grep -qE 'lib(a|l|ub|t)san'
+}
+
+# LeakSanitizer only runs when the proxy exits normally, so stop the proxies
+# with SIGTERM and wait for them before looking at the reports.
+check_sanitizer() {
+    local f pid rc=0
+    for f in "$CI_DIR"/proxy-*.pid; do
+        [ -f "$f" ] || continue
+        pid="$(cat "$f")"
+        kill -TERM "$pid" 2>/dev/null || continue
+        for _ in $(seq 1 300); do
+            running "$pid" || break
+            sleep 0.1
+        done
+        if running "$pid"; then
+            echo "error: valkey-proxy (pid $pid) did not exit within 30s of SIGTERM" >&2
+            rc=1
+        fi
+    done
+    if ls "$SAN_DIR"/proxy-* >/dev/null 2>&1; then
+        for f in "$SAN_DIR"/proxy-*; do
+            log "sanitizer report: $f"
+            cat "$f"
+        done
+        echo "error: sanitizer reported leaks or memory errors (above)" >&2
+        rc=1
+    else
+        log "sanitizer: no leaks or memory errors reported"
+    fi
+    return $rc
+}
+
 stop_all() {
     local f
     for f in "$CI_DIR"/proxy-*.pid "$CI_DIR"/node-*/valkey.pid; do
@@ -169,15 +226,19 @@ case "${1:-}" in
 cluster) start_cluster ;;
 proxies) start_proxies ;;
 test) run_tests ;;
+sanitizer) check_sanitizer ;;
 stop) stop_all ;;
 all)
     trap stop_all EXIT
     start_cluster
     start_proxies
-    run_tests
+    rc=0
+    run_tests || rc=1
+    if is_sanitizer_build; then check_sanitizer || rc=1; fi
+    exit $rc
     ;;
 *)
-    sed -n '2,20p' "$0" >&2
+    sed -n '2,24p' "$0" >&2
     exit 2
     ;;
 esac
