@@ -602,40 +602,48 @@ void handle_acl_help_readable(Worker *w, PoolConn *conn) {
     send_multibulk_reply(w, cl, lines, (int)(sizeof(lines) / sizeof(lines[0])));
 }
 
-/* ── Admin check for CLIENT LIST ──
- * The proxy answers CLIENT LIST itself, so Valkey's ACL never sees it. For
- * a client logged in as a non-default user, ask Valkey instead: send a
- * CLIENT LIST that matches no client on the user's own connection. A reply
- * means the user may run it. Any error refuses it, so it fails closed:
- * -NOPERM, but also errors that say nothing about permissions (e.g. CLIENT
- * renamed away, -BUSY). A reply or a -NOPERM is kept per user on this
- * worker for ADMIN_CACHE_TTL_US, so polling doesn't probe every time; other
- * errors aren't. Default-identity clients aren't checked. */
-static const char ADMIN_PROBE[] = "*4\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n$2\r\nID\r\n$19\r\n9223372036854775807\r\n";
+/* ── Admin check for CLIENT LIST / CLIENT KILL ──
+ * The proxy answers CLIENT LIST and CLIENT KILL itself, so Valkey's ACL
+ * never sees them. For a client logged in as a non-default user, ask Valkey
+ * instead: send the same subcommand on the user's own connection, with a
+ * filter that matches no client (an id that never exists), so it lists or
+ * kills nothing. A reply means the user may run it. Any error refuses it,
+ * so it fails closed: -NOPERM, but also errors that say nothing about
+ * permissions (e.g. CLIENT renamed away, -BUSY). Each subcommand is probed
+ * on its own, since an ACL can allow one and not the other
+ * (+client|list). A reply or a -NOPERM is kept per user and subcommand on
+ * this worker for ADMIN_CACHE_TTL_US, so polling doesn't probe every time;
+ * other errors aren't. Default-identity clients aren't checked. */
+static const char ADMIN_PROBE_LIST[] = "*4\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n$2\r\nID\r\n$19\r\n9223372036854775807\r\n";
+static const char ADMIN_PROBE_KILL[] = "*4\r\n$6\r\nCLIENT\r\n$4\r\nKILL\r\n$2\r\nID\r\n$19\r\n9223372036854775807\r\n";
 
-static AdminCheck *admin_cache_find(Worker *w, const ClientConn *client) {
+static AdminCheck *admin_cache_find(Worker *w, const ClientConn *client, int kind) {
     for (int i = 0; i < ADMIN_CACHE_SIZE; i++) {
         AdminCheck *e = &w->admin_cache[i];
-        if (e->until_us && e->userlen == client->acl_userlen && !memcmp(e->user, client->acl_user, (size_t)e->userlen))
+        if (e->until_us && e->kind == kind && e->userlen == client->acl_userlen &&
+            !memcmp(e->user, client->acl_user, (size_t)e->userlen))
             return e;
     }
     return NULL;
 }
 
-/* Returns 1 if the caller may answer CLIENT LIST now, 0 if not: the client
- * has been refused, or the probe has gone to acl_route_business_cmd() and
- * handle_client_list() runs once it's back (see admin_probe_done()). If the
- * probe couldn't start, that has already sent an error or closed the
- * client. Either way, on 0 the caller must return without touching client. */
-int acl_admin_check(Worker *w, ClientConn *client) {
+/* Returns 1 if the caller may answer CLIENT LIST (kind ADMIN_CHECK_LIST) or
+ * CLIENT KILL (ADMIN_CHECK_KILL) now, 0 if not: the client has been
+ * refused, or the probe has gone to acl_route_business_cmd() and
+ * handle_client_list() / handle_client_kill() runs once it's back (see
+ * admin_probe_done()). If the probe couldn't start, that has already sent
+ * an error or closed the client. Either way, on 0 the caller must return
+ * without touching client. */
+int acl_admin_check(Worker *w, ClientConn *client, int kind) {
     if (!client->acl_authenticated) return 1;
-    AdminCheck *e = admin_cache_find(w, client);
+    AdminCheck *e = admin_cache_find(w, client, kind);
     if (e && e->until_us > mono_us()) {
         if (e->allowed) return 1;
         client_reject_cmd(w, client, e->err, e->errlen);
         return 0;
     }
-    int len = (int)sizeof(ADMIN_PROBE) - 1;
+    const char *probe = kind == ADMIN_CHECK_KILL ? ADMIN_PROBE_KILL : ADMIN_PROBE_LIST;
+    int len = (int)strlen(probe);
     if (client->pbuf_cap < len) {
         /* Left to later multi-key commands too: don't make it tiny. */
         char *tmp = realloc(client->pbuf, 4096);
@@ -646,10 +654,10 @@ int acl_admin_check(Worker *w, ClientConn *client) {
         client->pbuf = tmp;
         client->pbuf_cap = 4096;
     }
-    memcpy(client->pbuf, ADMIN_PROBE, (size_t)len);
+    memcpy(client->pbuf, probe, (size_t)len);
     client->pbuf_len = len;
     client->using_pbuf = 1;
-    client->waiting_admin_check = 1;
+    client->waiting_admin_check = kind;
     acl_route_business_cmd(w, client, topo_first_master(w));
     return 0;
 }
@@ -660,8 +668,9 @@ static void admin_probe_done(Worker *w, PoolConn *conn, ClientConn *cl, int rlen
     int noperm = rlen >= 7 && !memcmp(conn->rbuf, "-NOPERM", 7);
 
     /* Other errors say nothing about permissions: don't remember them. */
+    int kind = cl->waiting_admin_check;
     if ((allowed || noperm) && rlen <= (int)sizeof(w->admin_cache[0].err)) {
-        AdminCheck *e = admin_cache_find(w, cl);
+        AdminCheck *e = admin_cache_find(w, cl, kind);
         if (!e) {
             e = &w->admin_cache[0];
             for (int i = 1; i < ADMIN_CACHE_SIZE; i++)
@@ -669,13 +678,14 @@ static void admin_probe_done(Worker *w, PoolConn *conn, ClientConn *cl, int rlen
         }
         memcpy(e->user, cl->acl_user, (size_t)cl->acl_userlen);
         e->userlen = cl->acl_userlen;
+        e->kind = kind;
         e->allowed = allowed;
         e->errlen = allowed ? 0 : rlen;
         if (!allowed) memcpy(e->err, conn->rbuf, (size_t)rlen);
         e->until_us = mono_us() + ADMIN_CACHE_TTL_US;
     }
 
-    /* The client goes back to its waiting CLIENT LIST. */
+    /* The client goes back to its waiting CLIENT LIST / CLIENT KILL. */
     cl->waiting_admin_check = 0;
     cl->pbuf_len = 0;
     cl->using_pbuf = 0;
@@ -684,10 +694,12 @@ static void admin_probe_done(Worker *w, PoolConn *conn, ClientConn *cl, int rlen
     fd_unwatch(w, conn->fd, EL_READABLE);
     cl->state = CS_READING_HDR;
     fd_watch(w, cl->fd, EL_READABLE);
-    if (allowed)
-        handle_client_list(w, cl);
-    else
+    if (!allowed)
         client_reject_cmd(w, cl, conn->rbuf, rlen);
+    else if (kind == ADMIN_CHECK_KILL)
+        handle_client_kill(w, cl);
+    else
+        handle_client_list(w, cl);
 }
 
 /* One reply for sub, from a client's own connection: followed to another

@@ -162,6 +162,18 @@ static unsigned long long sum_pool_field(const char *s, const char *field) {
     return total;
 }
 
+/* 1 if the proxy has closed fd (read sees EOF within 3 seconds). */
+static int peer_closed(int fd) {
+    struct timeval tv = {3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[256];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == 0) return 1;
+        if (n < 0) return 0;
+    }
+}
+
 /* Sends raw[0..len) on a new connection and reads until the proxy closes
  * it, into out (NUL-terminated). Returns the bytes read, or -1 if the
  * connection was still open after 3 seconds (or on any other error). */
@@ -1632,6 +1644,165 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
                   "CLIENT LIST while subscribed: refused, after the earlier replies", pass, fail);
             close(fd5);
         }
+    }
+
+    /* CLIENT KILL: closes the proxy's own clients, on every worker, and
+     * leaves its backend connections alone. */
+    {
+        static char big[65536];
+        char myid[32], cmdbuf[128];
+        proxy_cmd(fd, r, sizeof(r), 2, "CLIENT", "ID");
+        snprintf(myid, sizeof(myid), "%s", r + 1);
+        /* Enough connections to land on more than one worker. */
+        enum { NK = 8 };
+        int kfd[NK];
+        char kid[NK][32];
+        for (int i = 0; i < NK; i++) {
+            kfd[i] = proxy_connect(host, port);
+            kid[i][0] = '\0';
+            if (kfd[i] < 0) continue;
+            proxy_cmd(kfd[i], r, sizeof(r), 3, "CLIENT", "SETNAME", i < NK / 2 ? "tc:gn:killa" : "tc:gn:killb");
+            proxy_cmd(kfd[i], r, sizeof(r), 2, "CLIENT", "ID");
+            snprintf(kid[i], sizeof(kid[i]), "%s", r + 1);
+        }
+        const int pools_cap = 1 << 20;
+        char *pools = malloc((size_t)pools_cap);
+        int plen = pools ? resp_send_raw_reply(fd, pools, pools_cap, 2, "PROXY", "POOLS") : -1;
+        unsigned long long destroys_before = plen > 0 ? sum_pool_field(pools, "destroys=") : 0;
+        unsigned long long open_before = plen > 0 ? sum_pool_field(pools, "open=") : 0;
+
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", kid[0]);
+        CHECK(!strcmp(r, ":1"), "CLIENT KILL ID: kills one client", pass, fail);
+        CHECK(peer_closed(kfd[0]), "CLIENT KILL ID: the killed client's connection is closed", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", kid[0]);
+        CHECK(!strcmp(r, ":0"), "CLIENT KILL ID: 0 once it is gone", pass, fail);
+
+        /* NAME and NOT-ID together: every killa but kid[1] */
+        proxy_cmd(fd, r, sizeof(r), 6, "CLIENT", "KILL", "NAME", "tc:gn:killa", "NOT-ID", kid[1]);
+        snprintf(cmdbuf, sizeof(cmdbuf), ":%d", NK / 2 - 2);
+        CHECK(!strcmp(r, cmdbuf), "CLIENT KILL NAME NOT-ID: kills the others with that name", pass, fail);
+        int closed = 1;
+        for (int i = 2; i < NK / 2; i++) closed = closed && peer_closed(kfd[i]);
+        CHECK(closed, "CLIENT KILL NAME NOT-ID: their connections are closed", pass, fail);
+        proxy_cmd(kfd[1], r, sizeof(r), 1, "PING");
+        CHECK(!strcmp(r, "+PONG"), "CLIENT KILL NAME NOT-ID: the NOT-ID client lives on", pass, fail);
+
+        /* Several ids after one ID */
+        proxy_cmd(fd, r, sizeof(r), 5, "CLIENT", "KILL", "ID", kid[NK / 2], kid[NK / 2 + 1]);
+        CHECK(!strcmp(r, ":2"), "CLIENT KILL ID a b: kills both", pass, fail);
+        CHECK(peer_closed(kfd[NK / 2]) && peer_closed(kfd[NK / 2 + 1]),
+              "CLIENT KILL ID a b: both connections are closed", pass, fail);
+
+        /* The new form never kills the caller */
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "NAME", "tc:gn:myconn");
+        CHECK(!strcmp(r, ":0"), "CLIENT KILL NAME <own name>: skips the caller", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", myid);
+        CHECK(!strcmp(r, ":0"), "CLIENT KILL ID <own id>: skips the caller", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 1, "PING");
+        CHECK(!strcmp(r, "+PONG"), "CLIENT KILL: the caller lives on", pass, fail);
+
+        /* Errors */
+        proxy_cmd(fd, r, sizeof(r), 2, "CLIENT", "KILL");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL without arguments: syntax error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "TYPE", "normal");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL TYPE: not supported, syntax error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "SKIPME", "no");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL SKIPME: not supported, syntax error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "DB", "0");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL DB: not supported, syntax error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", "0");
+        CHECK(strstr(r, "client-id should be greater than 0") != NULL, "CLIENT KILL ID 0: error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "NOT-ID", "-1");
+        CHECK(strstr(r, "client-id should be greater than 0") != NULL, "CLIENT KILL NOT-ID -1: error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", "abc");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL ID abc: syntax error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "MAXAGE", "0");
+        CHECK(strstr(r, "maxage should be greater than 0") != NULL, "CLIENT KILL MAXAGE 0: error", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 5, "CLIENT", "KILL", "NAME", "x", "USER");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL option without a value: syntax error", pass, fail);
+
+        /* The old form: +OK, or "No such client" */
+        proxy_cmd(fd, r, sizeof(r), 3, "CLIENT", "KILL", "1.2.3.4:5");
+        CHECK(!strcmp(r, "-ERR No such client"), "CLIENT KILL <addr>: No such client", pass, fail);
+        int fo = proxy_connect(host, port);
+        char oaddr[300] = "";
+        if (fo >= 0) {
+            proxy_cmd(fo, r, sizeof(r), 2, "CLIENT", "INFO");
+            const char *a = strstr(r, " addr=");
+            if (a) sscanf(a + 6, "%299s", oaddr);
+        }
+        proxy_cmd(fd, r, sizeof(r), 3, "CLIENT", "KILL", oaddr);
+        CHECK(!strcmp(r, "+OK"), "CLIENT KILL <addr>: +OK", pass, fail);
+        CHECK(fo >= 0 && peer_closed(fo), "CLIENT KILL <addr>: that connection is closed", pass, fail);
+        if (fo >= 0) close(fo);
+        /* ... and it may kill the caller, after the reply */
+        fo = proxy_connect(host, port);
+        oaddr[0] = '\0';
+        if (fo >= 0) {
+            proxy_cmd(fo, r, sizeof(r), 2, "CLIENT", "INFO");
+            const char *a = strstr(r, " addr=");
+            if (a) sscanf(a + 6, "%299s", oaddr);
+            proxy_cmd(fo, r, sizeof(r), 3, "CLIENT", "KILL", oaddr);
+        }
+        CHECK(fo >= 0 && !strcmp(r, "+OK"), "CLIENT KILL <own addr>: +OK", pass, fail);
+        CHECK(fo >= 0 && peer_closed(fo), "CLIENT KILL <own addr>: then closed", pass, fail);
+        if (fo >= 0) close(fo);
+
+        /* The other killb clients, by NOT- filters */
+        proxy_cmd(fd, r, sizeof(r), 8, "CLIENT", "KILL", "NAME", "tc:gn:killb", "NOT-NAME", "tc:gn:killa", "NOT-USER",
+                  "nosuchuser");
+        snprintf(cmdbuf, sizeof(cmdbuf), ":%d", NK - NK / 2 - 2);
+        CHECK(!strcmp(r, cmdbuf), "CLIENT KILL NAME NOT-NAME NOT-USER: kills the rest", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 6, "CLIENT", "KILL", "ID", kid[1], "NOT-FLAGS", "N");
+        CHECK(!strcmp(r, ":0"), "CLIENT KILL NOT-FLAGS N: leaves out a normal client", pass, fail);
+        /* The ip the proxy sees for kfd[1]: not 127.0.0.1 when the tests
+         * reach the proxy on another address. */
+        char kip[300] = "";
+        if (kfd[1] >= 0) {
+            proxy_cmd(kfd[1], r, sizeof(r), 2, "CLIENT", "INFO");
+            const char *a = strstr(r, " addr=");
+            if (a) sscanf(a + 6, "%299s", kip);
+            char *colon = strrchr(kip, ':');
+            if (colon) *colon = '\0';
+        }
+        proxy_cmd(fd, r, sizeof(r), 6, "CLIENT", "KILL", "ID", kid[1], "NOT-IP", kip);
+        CHECK(!strcmp(r, ":0"), "CLIENT KILL NOT-IP: leaves out a client from that ip", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 6, "CLIENT", "KILL", "ID", kid[1], "IP", kip);
+        CHECK(!strcmp(r, ":1"), "CLIENT KILL IP: kills a client from that ip", pass, fail);
+
+        /* The backend connections stayed */
+        plen = pools ? resp_send_raw_reply(fd, pools, pools_cap, 2, "PROXY", "POOLS") : -1;
+        CHECK(plen > 0 && sum_pool_field(pools, "destroys=") == destroys_before &&
+                  sum_pool_field(pools, "open=") == open_before,
+              "CLIENT KILL: no backend connection was closed", pass, fail);
+        free(pools);
+        proxy_cmd(fd, r, sizeof(r), 3, "SET", "tc:gn:kill", "v");
+        proxy_cmd(fd, r, sizeof(r), 2, "GET", "tc:gn:kill");
+        CHECK(!strcmp(r, "v"), "CLIENT KILL: commands still go to the backends", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:kill");
+        for (int i = 0; i < NK; i++)
+            if (kfd[i] >= 0) close(kfd[i]);
+
+        /* CLIENT LIST takes the NOT- filters too */
+        int len = resp_send_raw_reply(fd, big, sizeof(big), 6, "CLIENT", "LIST", "ID", myid, "NOT-ID", myid);
+        CHECK(len > 0 && !strcmp(big, "$0\r\n\r\n"), "CLIENT LIST NOT-ID: leaves out that client", pass, fail);
+        len = resp_send_raw_reply(fd, big, sizeof(big), 6, "CLIENT", "LIST", "ID", myid, "NOT-NAME", "tc:gn:myconn");
+        CHECK(len > 0 && !strcmp(big, "$0\r\n\r\n"), "CLIENT LIST NOT-NAME: leaves out that name", pass, fail);
+        len = resp_send_raw_reply(fd, big, sizeof(big), 6, "CLIENT", "LIST", "ID", myid, "NOT-NAME", "tc:gn:other");
+        CHECK(len > 0 && strstr(big, "name=tc:gn:myconn "), "CLIENT LIST NOT-NAME: keeps other names", pass, fail);
+
+        /* CLIENT HELP lists what KILL takes, and only that */
+        resp_send(fd, 2, "CLIENT", "HELP");
+        resp_next_str(fd, r, sizeof(r));
+        int n = r[0] == '*' ? atoi(r + 1) : 0, has_not_id = 0, has_kill_type = 0, has_kill_skipme = 0;
+        for (int i = 0; i < n; i++) {
+            resp_next_str(fd, r, sizeof(r));
+            if (strstr(r, "Kill connections excluding the specified client IDs")) has_not_id = 1;
+            if (strstr(r, "Kill connections by type")) has_kill_type = 1;
+            if (strstr(r, "Skip killing current connection")) has_kill_skipme = 1;
+        }
+        CHECK(has_not_id && !has_kill_type && !has_kill_skipme, "CLIENT HELP: KILL lists NOT-ID, not TYPE or SKIPME",
+              pass, fail);
     }
 
     /* cleanup */
