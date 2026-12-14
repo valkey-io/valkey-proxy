@@ -37,13 +37,20 @@ void client_send_raw(ClientConn *client, const char *reply, int len) {
         return;
     }
     cmdlog_on_write(client, reply, len);
+    /* Even small RDMA replies need buffering while the peer has no receive credit. */
+    if (rdma_is_fd(client->fd)) {
+        (void)client_obuf_append(&g_workers[client->worker_id], client, reply, len);
+        /* Local replies must precede the next command's wbuf, even across partial batches. */
+        if (client->obuf_mark > 0 && client->wbuf_off == client->wbuf_len) client->obuf_mark = client->obuf_len;
+        return;
+    }
     /* Subscription output still unsent: go behind it, never inside one of
      * its frames. obuf is already watched for writing. */
     if (client->obuf_len > 0) {
         (void)client_obuf_put(client, reply, len);
         return;
     }
-    ssize_t wr = write(client->fd, reply, (size_t)len);
+    ssize_t wr = transport_write(client->fd, reply, (size_t)len);
     (void)wr;
 }
 
@@ -114,7 +121,7 @@ static ssize_t client_read(ClientConn *client, char *buf, size_t len) {
         if (client->qbuf_off == client->qbuf_len) client->qbuf_off = client->qbuf_len = 0;
         return n;
     }
-    ssize_t n = read(client->fd, buf, len);
+    ssize_t n = transport_read(client->fd, buf, len);
     client->read_eagain = n < 0 && errno == EAGAIN;
     return n;
 }
@@ -255,7 +262,7 @@ void close_client(Worker *w, ClientConn *client) {
         client->ssl = NULL;
     }
 #endif
-    close(fd);
+    transport_close(fd);
     free(client);
 }
 
@@ -450,7 +457,7 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
         fd_unwatch(w, conn->fd, EL_WRITABLE);
         return;
     }
-    ssize_t n = write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
+    ssize_t n = transport_write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
     if (n < 0) {
         if (errno == EAGAIN) return;
         if (conn->fanout_sub) {
@@ -538,21 +545,18 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
         txn_conn_readable(w, conn);
         return;
     }
+    ClientConn *cl = conn->waiting_client;
+    /* Idle connections must be destroyed before dispatching to the dedicated-pool handlers. */
+    if (!cl) {
+        pool_destroy_conn(w, conn);
+        return;
+    }
     if (conn->pool->type == POOL_SUBSCRIPTION) {
         handle_sub_conn_readable(w, conn);
         return;
     }
     if (conn->pool->type == POOL_ACL) {
         handle_acl_conn_readable(w, conn);
-        return;
-    }
-    ClientConn *cl = conn->waiting_client;
-    /* Idle CONN_AVAILABLE connection (nobody's waiting on a reply) just got
-     * EOF/error from the backend -- destroy it instead of merely unwatching:
-     * leaving it in p->conns[] still marked CONN_AVAILABLE would make the
-     * next pool_acquire_nb() hand out a connection that's already dead. */
-    if (!cl) {
-        pool_destroy_conn(w, conn);
         return;
     }
     if (cl->waiting_acl_help) {
@@ -582,7 +586,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = transport_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             client_recover_after_backend_error(w, cl, conn, "backend connection error");
@@ -637,7 +641,7 @@ static int client_obuf_flush(Worker *w, ClientConn *client) {
             /* Pushed messages aren't the reply of a command logged as
              * going elsewhere. */
             if (client->cmdlog.sub_path) cmdlog_on_write(client, p, left);
-            ssize_t n = write(client->fd, p, (size_t)left);
+            ssize_t n = transport_write(client->fd, p, (size_t)left);
             if (n < 0) {
                 if (errno == EAGAIN) return 0;
                 close_client(w, client);
@@ -678,17 +682,21 @@ void handle_client_writable(Worker *w, ClientConn *client) {
 }
 
 static void client_write_wbuf(Worker *w, ClientConn *client) {
-    cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
-    ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
-    if (n < 0) {
-        if (errno == EAGAIN) return;
-        close_client(w, client);
-        return;
+    if (client->wbuf_off < client->wbuf_len) {
+        cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
+        ssize_t n =
+            transport_write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
+        if (n < 0) {
+            if (errno == EAGAIN) return;
+            close_client(w, client);
+            return;
+        }
+        client->wbuf_off += (int)n;
     }
-    client->wbuf_off += (int)n;
     if (client->wbuf_off >= client->wbuf_len) {
-        /* QUIT's +OK, written out after everything owed before it. */
+        /* QUIT's +OK must complete on the wire before destroying the RDMA QP. */
         if (client->close_after_reply) {
+            if (rdma_is_fd(client->fd) && rdma_flush_fd(client->fd) == 0) return;
             close_client(w, client);
             return;
         }

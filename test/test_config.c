@@ -26,6 +26,8 @@ static void check_config(const char *host) {
     } else {
         parse_conf(path);
         assert(strcmp(g_config.server_ip, host) == 0);
+        assert(!g_config.frontend_rdma && !g_config.backend_rdma);
+        assert(g_config.backend_rdma_port_offset == 0);
     }
     assert(unlink(path) == 0);
 }
@@ -81,6 +83,41 @@ static void check_validation(void) {
     /* an option with no value */
     snprintf(buf, sizeof(buf), "%smax-connection\n", base);
     assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport tcp\nbackend-transport tcp\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport udp\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-transport invalid\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-rdma-port-offset 65535\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-rdma-port-offset 1abc\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-rdma-port-offset 1\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport rdma\ntls-enabled yes\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-transport rdma\nbackend-rdma-port-offset -6379\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport rdma\nbackend-transport rdma\nbackend-rdma-port-offset 1\n", base);
+#ifdef USE_RDMA
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport rdma\nbackend-transport tcp\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport tcp\nbackend-transport rdma\nbackend-rdma-port-offset 1\n", base);
+    assert(parse_status(buf) == 0);
+    g_config.backend_rdma = 1;
+    g_config.backend_rdma_port_offset = 1;
+    assert(backend_connect_timeout("127.0.0.1", 65535, 100) == -1 && errno == EINVAL);
+    assert(backend_connect_timeout("127.0.0.1", INT32_MAX, 100) == -1 && errno == EINVAL);
+    g_config.backend_rdma = g_config.backend_rdma_port_offset = 0;
+#else
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport rdma\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-transport rdma\n", base);
+    assert(parse_status(buf) == 1);
+#endif
 }
 
 int main(void) {

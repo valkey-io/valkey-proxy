@@ -11,13 +11,27 @@ POOL_CFLAGS  += -DUSE_TLS -I$(OPENSSL_PREFIX)/include
 POOL_LDFLAGS += -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto
 endif
 
+ifeq ($(USE_RDMA),1)
+ifneq ($(shell uname -s),Linux)
+$(error USE_RDMA=1 requires Linux)
+endif
+RDMA_CFLAGS = -DUSE_RDMA $(shell pkg-config --cflags librdmacm libibverbs 2>/dev/null)
+RDMA_LIBS   = $(shell pkg-config --libs librdmacm libibverbs 2>/dev/null || echo -lrdmacm -libverbs)
+RDMA_SRCS   = src/rdma.c
+POOL_CFLAGS  += $(RDMA_CFLAGS)
+POOL_LDFLAGS += $(RDMA_LIBS)
+endif
+
 POOL_TARGET = valkey-proxy
 POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
               src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c \
-              src/release.c
+              src/release.c $(RDMA_SRCS)
 BUILD_DIR   = build
+ifeq ($(USE_RDMA),1)
+BUILD_DIR   = build/rdma
+endif
 
 # build/release.h: git commit, dirty marker and build id (see src/release.c).
 # Regenerated on every make, rewritten only when the commit or dirty marker
@@ -33,7 +47,7 @@ else
 Q = @
 endif
 
-$(POOL_TARGET): $(POOL_OBJS)
+$(POOL_TARGET): $(POOL_OBJS) FORCE
 	@echo "    LINK $@"
 	$(Q)$(POOL_CC) -o $@ $(POOL_OBJS) $(POOL_LDFLAGS)
 
@@ -48,7 +62,7 @@ $(BUILD_DIR)/%.o: %.c
 
 # ── integration tests ────────────────────────────────────────────────────
 TEST_CC     = gcc
-TEST_CFLAGS = -O0 -g -Wall -Wextra -Itest -pthread
+TEST_CFLAGS = -O0 -g -Wall -Wextra -Itest -pthread $(RDMA_CFLAGS)
 
 TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitmap/test_bitmap.c \
             test/blocking/test_blocking.c \
@@ -89,8 +103,13 @@ test: run-test
 # Standalone configuration/network tests; no running Valkey cluster required.
 test-config:
 	@mkdir -p $(BUILD_DIR)/test
-	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c src/log.c
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c src/log.c $(RDMA_SRCS) $(RDMA_LIBS)
 	$(BUILD_DIR)/test/test_config
+
+run-transport: test/test_transport.c src/config.c src/log.c $(RDMA_SRCS) FORCE
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $@ test/test_transport.c src/config.c src/log.c $(RDMA_SRCS) $(RDMA_LIBS)
+
+test-transport: run-transport
 
 # Unit tests of the logging module (src/log.c), no cluster needed
 test-log:
@@ -99,7 +118,7 @@ test-log:
 	$(BUILD_DIR)/test/test_log
 
 clean:
-	rm -f $(POOL_TARGET) run-test
+	rm -f $(POOL_TARGET) run-test run-transport
 	rm -rf $(BUILD_DIR)
 
 # ── formatting ───────────────────────────────────────────────────────────
@@ -111,5 +130,7 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log format format-check
+FORCE:
+
+.PHONY: clean test test-config test-log test-transport format format-check FORCE
 

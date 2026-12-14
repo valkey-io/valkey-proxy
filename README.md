@@ -12,6 +12,33 @@ make NO_TLS=1   # build without TLS support
 make clean      # remove binary
 ```
 
+### RDMA (Linux only)
+
+The default build has no RDMA dependency. Install the `librdmacm` and `libibverbs`
+development packages and a driver for your RDMA NIC, then build with
+`make USE_RDMA=1` (optionally `NO_TLS=1`). Use a clean build when changing TLS flags.
+
+Client and backend transports are selected independently, both defaulting to `tcp`:
+
+```conf
+frontend-transport rdma
+backend-transport rdma
+backend-rdma-port-offset 1
+```
+
+`port` is the client RDMA listener when `frontend-transport` is `rdma`.
+`server-port` remains the seed's advertised TCP port: the offset is added to it
+and every port discovered by `CLUSTER NODES`, including replicas and refreshes.
+For example, Valkey TCP 6379 / RDMA 6380 requires offset 1. The default offset is 0.
+All backends must use the same offset. There is no TCP fallback on RDMA errors.
+TLS is available only with a TCP frontend; a Unix listener can still be enabled.
+
+The wire protocol is Valkey's native RDMA transport (`make BUILD_RDMA=yes`),
+not the large-object module. Clients can use `valkey-cli --rdma -h <proxy> -p <port>`.
+`make USE_RDMA=1 test-transport` builds `run-transport`; run it as
+`./run-transport <proxy> <port> tcp|rdma` for binary, pipeline, fan-out, transaction,
+RESP3 and Pub/Sub checks. Run this against all four frontend/backend combinations.
+
 ### Code style
 
 Sources are formatted with `clang-format` (config in `.clang-format`, based on Valkey's style).

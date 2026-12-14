@@ -7,8 +7,7 @@
  * but never answers (process hung, wrong service behind the port) would
  * otherwise block the caller forever. */
 static void set_recv_timeout(int fd, int ms) {
-    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    transport_recv_timeout(fd, ms);
 }
 
 /* Returns whatever arrived before EOF, an error or the receive timeout, so
@@ -33,7 +32,7 @@ static char *recv_bulk(int fd, size_t *out_len) {
             }
             buf = tmp;
         }
-        ssize_t n = read(fd, buf + len, cap - len - 1);
+        ssize_t n = transport_read(fd, buf + len, cap - len - 1);
         if (n <= 0) break;
         len += n;
         buf[len] = '\0';
@@ -139,16 +138,16 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
     for (int i = 0; i < count; i++) {
         if (!has_slots[i]) continue;
         asked++;
-        int fd = tcp_connect_timeout(nodes[i].ip, nodes[i].port, ms);
+        int fd = backend_connect_timeout(nodes[i].ip, nodes[i].port, ms);
         if (fd < 0) continue;
         set_recv_timeout(fd, ms);
-        if (write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
-            close(fd);
+        if (transport_write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
+            transport_close(fd);
             continue;
         }
         size_t len;
         char *resp = recv_bulk(fd, &len);
-        close(fd);
+        transport_close(fd);
         if (bulk_complete(resp, len)) {
             char v[32], r[32];
             info_field(resp, "valkey_version", v, sizeof(v));
@@ -335,19 +334,19 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
      * candidate -- at 5s that would stretch a single cycle out to 5+ seconds
      * per dead node, badly slowing down how fast a real failover gets
      * noticed. */
-    int fd = tcp_connect_timeout(ip, port, g_config.backend_connect_timeout_ms);
+    int fd = backend_connect_timeout(ip, port, g_config.backend_connect_timeout_ms);
     if (fd < 0) return -1;
     /* Without it, one node that accepts but never answers would stall this
      * thread for good, and no later failover would ever be noticed. */
     set_recv_timeout(fd, g_config.backend_connect_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = transport_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
-        close(fd);
+        transport_close(fd);
         return -1;
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    transport_close(fd);
     /* An error reply, a timeout or a cut-off reply: try the next source. */
     if (!bulk_complete(resp, len)) {
         free(resp);
@@ -374,22 +373,22 @@ void fetch_cluster_nodes(void) {
     LOG_INFO(LC_CLUSTER, "connecting to %s:%d to fetch cluster topology", g_config.server_ip, g_config.server_port);
     /* Startup discovery may wait longer than the refresh thread: nothing is
      * serving yet. startup-fetch-timeout-ms bounds the connect and each read. */
-    int fd = tcp_connect_timeout(g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms);
+    int fd = backend_connect_timeout(g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms);
     if (fd < 0) {
         LOG_CRITICAL(LC_CLUSTER, "can't reach the seed node %s:%d", g_config.server_ip, g_config.server_port);
         exit(1);
     }
     set_recv_timeout(fd, g_config.startup_fetch_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = transport_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
                      strerror(errno));
-        close(fd);
+        transport_close(fd);
         exit(1);
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    transport_close(fd);
     if (len > 0 && resp[0] == '-') {
         /* Up to the first CR/LF: the error line, without its terminator. */
         int elen = 0;

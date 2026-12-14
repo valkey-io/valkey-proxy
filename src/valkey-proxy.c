@@ -105,7 +105,7 @@ static void accept_and_dispatch(int listen_fd) {
      * of them must be drained here or the leftover ones never get another
      * edge and sit in the kernel backlog forever. */
     for (;;) {
-        int fd = accept(listen_fd, NULL, NULL);
+        int fd = transport_accept(listen_fd);
         if (fd < 0) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -118,11 +118,11 @@ static void accept_and_dispatch(int listen_fd) {
             return;
         }
         if (fd >= g_config.max_connection) {
-            close(fd);
+            transport_close(fd);
             continue;
         }
         set_nonblocking(fd);
-        if (listen_fd == g_tcp_fd) {
+        if (listen_fd == g_tcp_fd && !rdma_is_fd(fd)) {
             /* A pipelined batch is answered with several small writes in a
              * row; under Nagle each would wait out the client's delayed ACK. */
             int yes = 1;
@@ -131,7 +131,7 @@ static void accept_and_dispatch(int listen_fd) {
 
         int wi = pick_worker();
         if (wi < 0) {
-            close(fd);
+            transport_close(fd);
             continue;
         }
         Worker *w = &g_workers[wi];
@@ -146,7 +146,7 @@ static void accept_and_dispatch(int listen_fd) {
         if (wr != (ssize_t)sizeof(fd)) {
             LOG_ERROR(LC_MAIN, "write(handoff) to worker %d: %s", wi, strerror(errno));
             atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
-            close(fd);
+            transport_close(fd);
         }
     }
 }
@@ -223,7 +223,7 @@ static void shutdown_now(void) {
     while (read(g_shutdown_r, buf, sizeof(buf)) > 0) {
     }
     LOG_WARN(LC_MAIN, "received %s, shutting down", g_shutdown_sig == SIGINT ? "SIGINT" : "SIGTERM");
-    if (g_tcp_fd >= 0) close(g_tcp_fd);
+    if (g_tcp_fd >= 0) transport_close(g_tcp_fd);
     if (g_unix_fd >= 0) {
         close(g_unix_fd);
         unlink(g_config.unix_socket_path);
@@ -274,11 +274,12 @@ static void client_attach(Worker *w, int fd) {
     if (fd < 0 || fd >= g_config.max_connection) return; /* main never sends these */
     ClientConn *client = calloc(1, sizeof(ClientConn));
     if (!client) {
-        close(fd);
+        transport_close(fd);
         atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
         return;
     }
     client->fd = fd;
+    client->worker_id = w->thread_id;
     client->db = g_config.db;
     client->state = CS_READING_HDR;
     client->resp = 2;
@@ -290,13 +291,13 @@ static void client_attach(Worker *w, int fd) {
 
     struct sockaddr_storage sa;
     socklen_t salen = sizeof(sa);
-    if (getpeername(fd, (struct sockaddr *)&sa, &salen) != 0) sa.ss_family = AF_UNSPEC;
+    if (transport_sockname(fd, (struct sockaddr *)&sa, &salen, 1) != 0) sa.ss_family = AF_UNSPEC;
     if (!format_sockaddr(&sa, client->addr, sizeof(client->addr)))
         snprintf(client->addr, sizeof(client->addr), "%s:0", g_config.unix_socket_path);
 
     struct sockaddr_storage lsa;
     socklen_t lsalen = sizeof(lsa);
-    if (getsockname(fd, (struct sockaddr *)&lsa, &lsalen) != 0 ||
+    if (transport_sockname(fd, (struct sockaddr *)&lsa, &lsalen, 0) != 0 ||
         !format_sockaddr(&lsa, client->laddr, sizeof(client->laddr)))
         snprintf(client->laddr, sizeof(client->laddr), "%s:0", g_config.unix_socket_path);
 
@@ -312,7 +313,7 @@ static void client_attach(Worker *w, int fd) {
             LOG_WARN(LC_PROXY, "[worker %d] TLS handshake failed: %s fd=%d", w->thread_id, client->addr, fd);
             ERR_print_errors_fp(stderr);
             SSL_free(client->ssl);
-            close(fd);
+            transport_close(fd);
             free(client);
             atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
             return;
@@ -453,6 +454,7 @@ static void *worker_thread(void *arg) {
                 continue;
             }
             if (fd < 0 || fd >= g_config.max_connection) continue;
+            if (rdma_is_fd(fd)) mask = rdma_events(fd);
             if (w->client_map[fd]) {
                 ClientConn *cl = w->client_map[fd];
                 if (mask & EL_READABLE) handle_client_readable(w, cl);
@@ -568,6 +570,13 @@ int main(int argc, char **argv) {
     info_init(argv[0], conf_path);
     proxy_config_init();
     adjust_open_files_limit();
+    if ((g_config.frontend_rdma || g_config.backend_rdma) && rdma_init(g_config.max_connection) < 0) {
+        LOG_CRITICAL(LC_MAIN, "RDMA initialization failed: %s", strerror(errno));
+        exit(1);
+    }
+    LOG_INFO(LC_MAIN, "transports: frontend=%s backend=%s backend-rdma-port-offset=%d",
+             g_config.frontend_rdma ? "RDMA" : "TCP", g_config.backend_rdma ? "RDMA" : "TCP",
+             g_config.backend_rdma_port_offset);
 
     memset(g_slot_map, -1, sizeof(g_slot_map));
 
@@ -628,9 +637,14 @@ int main(int argc, char **argv) {
     install_shutdown_handlers();
     topology_start_refresh_thread();
 
-    g_tcp_fd = create_tcp_listener(g_config.bind_ip, g_config.proxy_port);
-    if (g_tcp_fd < 0) exit(1);
-    LOG_INFO(LC_MAIN, "listening on %s:%d (TCP)", g_config.bind_ip, g_config.proxy_port);
+    g_tcp_fd = g_config.frontend_rdma ? rdma_listen(g_config.bind_ip, g_config.proxy_port)
+                                      : create_tcp_listener(g_config.bind_ip, g_config.proxy_port);
+    if (g_tcp_fd < 0) {
+        LOG_CRITICAL(LC_MAIN, "listener failed: %s", strerror(errno));
+        exit(1);
+    }
+    LOG_INFO(LC_MAIN, "listening on %s:%d (%s)", g_config.bind_ip, g_config.proxy_port,
+             g_config.frontend_rdma ? "RDMA" : "TCP");
 
     if (g_config.unix_socket_path[0]) {
         g_unix_fd = create_unix_listener(g_config.unix_socket_path);

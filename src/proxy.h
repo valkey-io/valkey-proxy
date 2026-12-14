@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <time.h>
 #include "event_loop.h"
+#include "transport.h"
 #include "log.h"
 #include "version.h"
 
@@ -274,7 +275,7 @@ typedef struct {
 
 /* ── client connection ──────────────────────────────────────────────── */
 struct ClientConn {
-    int fd, db;
+    int fd, db, worker_id;
     CmdLog cmdlog; /* the command in progress, when debug logging is on */
     int in_transaction, in_subscribe;
     ClientState state;
@@ -568,6 +569,8 @@ typedef struct {
     int server_port;
     char bind_ip[64];
     int proxy_port;
+    int frontend_rdma, backend_rdma;
+    int backend_rdma_port_offset; /* Added to every advertised TCP port, including the seed. */
     int worker_thread_no, db;
     char unix_socket_path[256];
     int tls_enabled;
@@ -683,6 +686,7 @@ static inline void fd_unwatch(Worker *w, int fd, int events) {
 void parse_conf(const char *path);
 void set_nonblocking(int fd);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
+int backend_connect_timeout(const char *host, int advertised_port, int timeout_ms);
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
 #ifdef USE_TLS

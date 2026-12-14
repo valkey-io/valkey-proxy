@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include "event_loop.h"
+#include "rdma.h"
 
 /* Select the platform backend at compile time. */
 #if defined(__linux__)
@@ -34,11 +35,16 @@ void el_destroy(EventLoop *el) {
 }
 
 int el_add(EventLoop *el, int fd, int mask) {
+    if (rdma_is_fd(fd)) mask = rdma_watch(fd, mask);
     return el_api_add(el, fd, mask);
 }
 
 void el_del(EventLoop *el, int fd) {
-    el_api_del(el, fd);
+    /* Credit and disconnect completions must progress even with no business interest. */
+    if (rdma_is_fd(fd))
+        el_api_add(el, fd, rdma_watch(fd, 0));
+    else
+        el_api_del(el, fd);
 }
 
 int el_poll(EventLoop *el, int timeout_ms) {
