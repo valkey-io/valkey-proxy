@@ -12,6 +12,40 @@ make NO_TLS=1   # build without TLS support
 make clean      # remove binary
 ```
 
+### Memory-leak testing (sanitizer builds)
+
+```bash
+make SANITIZER=address    # ASan + LeakSanitizer: leaks, use-after-free, buffer overflows
+make SANITIZER=leak       # LeakSanitizer only: leaks, almost no slowdown
+make SANITIZER=undefined  # UBSan
+make SANITIZER=thread     # TSan: data races
+```
+
+Switching between a normal and a sanitizer build rebuilds every object automatically.
+
+To check for leaks in one step, against a running cluster:
+
+```bash
+make sanitizer-test CONF=proxy.conf                                    # run-test -h=<bind> -p=<port> from the config
+make sanitizer-test CONF=proxy.conf ARGS="-h=127.0.0.1 -p=7777 --acl"  # pass run-test arguments
+make sanitizer-test CONF=proxy.conf SANITIZER=leak                     # LeakSanitizer only
+```
+
+This builds `./valkey-proxy` with the sanitizer and `./run-test`, starts the proxy, runs the tests through it, stops it with SIGTERM and prints the leaks found (with stack traces) followed by a summary:
+
+```
+========================================
+Leak check: PASSED (no leaks, no sanitizer errors)
+run-test:   PASSED
+========================================
+```
+
+It exits non-zero when a leak, another sanitizer error or a failed test was found.
+
+To check by hand instead, run the sanitizer build as usual and stop it with `kill -TERM <pid>` or a single Ctrl+C (a second Ctrl+C exits at once, without the leak check). LeakSanitizer prints the leaks to stderr on exit, which is the log file when `log-path` is set.
+
+CI runs the same check in the `sanitizer` job of `.github/workflows/ci.yml`: the integration run of `tools/ci/integration.sh` with the proxies built with `SANITIZER=address`, then `tools/ci/integration.sh sanitizer`, which stops the proxies with SIGTERM and fails if any sanitizer report was written (they are printed in the log and uploaded with the job's artifacts). Locally, `make SANITIZER=address valkey-proxy run-test && tools/ci/integration.sh all` does the same.
+
 ### Code style
 
 Sources are formatted with `clang-format` (config in `.clang-format`, based on Valkey's style).
