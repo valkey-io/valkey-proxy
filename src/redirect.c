@@ -61,7 +61,7 @@ int redirect_parse(Worker *w, const char *buf, int len, int *slot, int *target) 
     *colon = '\0';
     int port = atoi(colon + 1);
     for (int i = 0; i < w->topo.node_count; i++)
-        if (w->topo.nodes[i].port == port && !strcmp(w->topo.nodes[i].ip, host)) {
+        if (!w->topo.nodes[i].removed && w->topo.nodes[i].port == port && !strcmp(w->topo.nodes[i].ip, host)) {
             *target = i;
             break;
         }

@@ -394,7 +394,7 @@ static int hello_protover_is_int(const char *s, int len) {
  * user/pass/name are already in client->hello_*. See
  * handle_hello_auth_reply() for the other half. */
 static void hello_start_auth_login(Worker *w, ClientConn *client) {
-    int ni = topo_first_master(w);
+    int ni = topo_first_primary(w);
     DbGroup *grp = db_group_get(w, client->db);
     if (!grp) {
         client_send_error(w, client, "db group error");
@@ -618,7 +618,7 @@ void handle_hello_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
     /* First "HELLO 3" anywhere in the process (or the previous probe
      * failed and this is a retry): probe one backend node for real. */
-    int ni = topo_first_master(w);
+    int ni = topo_first_primary(w);
     DbGroup *grp = db_group_get(w, client->db);
     if (!grp) {
         client_send_error(w, client, "db group error");

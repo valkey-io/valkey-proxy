@@ -11,9 +11,9 @@
  * Each section has one source:
  *   - LOCAL: answered from the proxy's own state, no backend round trip
  *     (server, tls, clients, replication, cluster, proxy, pools).
- *   - SUM: fanned out to every master and summed (keyspace), so it agrees
+ *   - SUM: fanned out to every primary and summed (keyspace), so it agrees
  *     with DBSIZE.
- *   - SHARDS: fanned out to every master and listed per shard, unmerged
+ *   - SHARDS: fanned out to every primary and listed per shard, unmerged
  *     (memory, persistence, stats, commandstats, errorstats, latencystats).
  *     Each shard starts with a "shard<idx>:addr=...,node_id=...,status=..."
  *     line and its own lines are prefixed "shard<idx>_", so the reply stays
@@ -74,7 +74,7 @@ static char g_run_id[41];
 static char g_executable[PATH_MAX];
 static char g_config_file[PATH_MAX];
 
-/* Lowest backend versions, and the modules loaded on every master, seen
+/* Lowest backend versions, and the modules loaded on every primary, seen
  * by the last topology probe (see probe_backend_versions() in cluster.c).
  * Written by the main thread at startup and later by the refresh thread,
  * read by every worker. */
@@ -300,9 +300,11 @@ static int append_clients(GrowBuf *g) {
 }
 
 static int append_proxy(Worker *w, GrowBuf *g, int queried, int ok) {
-    int unmapped = 0;
+    int unmapped = 0, shards = 0;
     for (int s = 0; s < CLUSTER_SLOTS; s++)
         if (w->topo.slot_map[s] < 0) unmapped++;
+    for (int i = 0; i < w->topo.node_count; i++)
+        if (!w->topo.nodes[i].removed) shards++;
     int rc = gb_append_fmt(g,
                            "# Proxy\r\n"
                            "proxy_workers:%d\r\n"
@@ -313,7 +315,7 @@ static int append_proxy(Worker *w, GrowBuf *g, int queried, int ok) {
                            "info_shards_queried:%d\r\n"
                            "info_shards_ok:%d\r\n"
                            "info_shards_failed:%d\r\n",
-                           g_config.worker_thread_no, w->topo.version, w->topo.node_count, unmapped,
+                           g_config.worker_thread_no, w->topo.version, shards, unmapped,
                            g_config.cluster_refresh_interval_ms, queried, ok, queried - ok);
     /* Per-worker client counts, to see how evenly accept() spread them. */
     for (int i = 0; i < g_config.worker_thread_no && rc == 0; i++)
@@ -599,7 +601,7 @@ void handle_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
     client->fanout_ctx = ctx;
 
     int targets[MAX_NODES];
-    int ntargets = topo_all_masters(w, targets);
+    int ntargets = topo_all_primaries(w, targets);
     fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
     free(built);
 }
@@ -610,7 +612,7 @@ char *info_aggregate(Worker *w, FanoutCtx *ctx, int *out_len) {
 
 /* ── PROXY INFO ─────────────────────────────────────────────────────── */
 /* Resolves a SHARD argument (a node index or "ip:port") against this
- * worker's topology; -1 if it matches no shard. */
+ * worker's topology; -1 if it matches no shard or only a removed one. */
 static int resolve_shard(Worker *w, const char *arg, int len) {
     char buf[96];
     if (len <= 0 || len >= (int)sizeof(buf)) return -1;
@@ -618,8 +620,9 @@ static int resolve_shard(Worker *w, const char *arg, int len) {
     buf[len] = '\0';
     char *end;
     long idx = strtol(buf, &end, 10);
-    if (*end == '\0') return idx >= 0 && idx < w->topo.node_count ? (int)idx : -1;
+    if (*end == '\0') return idx >= 0 && idx < w->topo.node_count && !w->topo.nodes[idx].removed ? (int)idx : -1;
     for (int i = 0; i < w->topo.node_count; i++) {
+        if (w->topo.nodes[i].removed) continue;
         char addr[96];
         snprintf(addr, sizeof(addr), "%s:%d", w->topo.nodes[i].ip, w->topo.nodes[i].port);
         if (!strcmp(addr, buf)) return i;
@@ -665,7 +668,7 @@ void handle_proxy_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
         nsections -= 2;
         a--;
     }
-    if (!ntargets) ntargets = topo_all_masters(w, targets);
+    if (!ntargets) ntargets = topo_all_primaries(w, targets);
 
     int built_len;
     char *built = build_resp_cmd("INFO", 4, sections, section_lens, nsections, &built_len);

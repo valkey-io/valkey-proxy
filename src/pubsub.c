@@ -532,7 +532,7 @@ static int sub_home_node(Worker *w, const ClientConn *cl) {
         if (any < 0) any = i;
     }
     if (inflight >= 0) return inflight;
-    return any >= 0 ? any : topo_first_master(w);
+    return any >= 0 ? any : topo_first_primary(w);
 }
 
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen) {

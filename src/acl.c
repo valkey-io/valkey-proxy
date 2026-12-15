@@ -8,8 +8,8 @@
  * already AUTH'd as that user, one per node, lazily opened the first time
  * its traffic touches that node:
  *   - a command for one node (keyed, same-slot multi-key, blocking, keyless
- *     ones sent to the first master) -- acl_route_business_cmd();
- *   - a fan-out's sub-requests (cross-slot multi-key, every-master and
+ *     ones sent to the first primary) -- acl_route_business_cmd();
+ *   - a fan-out's sub-requests (cross-slot multi-key, every-primary and
  *     replica fan-outs) -- acl_send_sub(), pipelined on the same connection
  *     when one node gets several;
  *   - SUBSCRIBE / PSUBSCRIBE -- its subscription connections log in as the
@@ -85,7 +85,7 @@ void acl_teardown_all(Worker *w, ClientConn *client) {
 }
 
 /* Where client keeps its own connection from pool p: acl_conns[] for a
- * master's pool, acl_replica_conns[] for a replica's. */
+ * primary's pool, acl_replica_conns[] for a replica's. */
 PoolConn **acl_conn_slot(ClientConn *client, const ConnPool *p) {
     return p->replica ? &client->acl_replica_conns[p->node_idx] : &client->acl_conns[p->node_idx];
 }
@@ -308,7 +308,7 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
 
     if (client->acl_authenticated) acl_teardown_all(w, client);
 
-    int ni = topo_first_master(w);
+    int ni = topo_first_primary(w);
 
     DbGroup *grp = db_group_get(w, client->db);
     if (!grp) {
@@ -437,7 +437,7 @@ int acl_route_business_cmd(Worker *w, ClientConn *client, int node_idx) {
  * acl_route_business_cmd() above) once it has AUTH'd as a non-default user,
  * so WHOAMI/permission-gated replies reflect that identity, not "default". */
 static void acl_forward_to_one_node(Worker *w, ClientConn *client) {
-    int ni = topo_first_master(w);
+    int ni = topo_first_primary(w);
     DbGroup *grp = db_group_get(w, client->db);
     if (!grp) {
         client_send_error(w, client, "db group error");
@@ -489,7 +489,7 @@ void handle_acl_cmd(Worker *w, ClientConn *client, int cmdlen) {
          * meaningless), so route through its pinned, already-authenticated
          * per-node connection instead of the shared default-identity pool. */
         if (client->acl_authenticated) {
-            int ni = topo_first_master(w);
+            int ni = topo_first_primary(w);
             acl_route_business_cmd(w, client, ni);
             return;
         }
@@ -658,7 +658,7 @@ int acl_admin_check(Worker *w, ClientConn *client, int kind) {
     client->pbuf_len = len;
     client->using_pbuf = 1;
     client->waiting_admin_check = kind;
-    acl_route_business_cmd(w, client, topo_first_master(w));
+    acl_route_business_cmd(w, client, topo_first_primary(w));
     return 0;
 }
 

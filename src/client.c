@@ -1273,7 +1273,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
     if (cls == CMD_CLASS_SINGLE_KEY) {
         if (!strcmp(cmd, "OBJECT")) {
             if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
-                int ni = topo_first_master(w);
+                int ni = topo_first_primary(w);
                 route_to_node(w, client, ni);
                 return;
             }
@@ -1293,7 +1293,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
 
         if (!strcmp(cmd, "XGROUP") || !strcmp(cmd, "XINFO")) {
             if (keylen == 4 && !strncasecmp(key, "HELP", 4)) {
-                int ni = topo_first_master(w);
+                int ni = topo_first_primary(w);
                 route_to_node(w, client, ni);
                 return;
             }
@@ -1344,7 +1344,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         }
         if (node_idx < 0 || node_idx >= w->topo.node_count) {
             /* Transient during a live topology change (slot briefly
-             * unmapped between an old master dropping out and its
+             * unmapped between an old primary dropping out and its
              * replacement being discovered) as well as a genuinely
              * unassigned slot -- either way this is just this one
              * command's problem, not the connection's; killing the whole
