@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "platform_cond.h"
 #include <time.h>
 #include <sys/time.h>
 
@@ -725,6 +726,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
  * and the condition variable the refresh thread waits on between cycles. */
 static pthread_mutex_t g_refresh_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_refresh_cv;
+static int g_refresh_started; /* Protected by g_refresh_mu, along with g_refresh_cv's lifetime. */
 static int g_refresh_requested;
 /* Fetches asked for this close to the previous one are held back until
  * this much time has passed: a slot migration sends a burst of -MOVED. */
@@ -733,8 +735,10 @@ static int g_refresh_requested;
 void topology_request_refresh(void) {
     if (__atomic_load_n(&g_refresh_requested, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&g_refresh_mu);
-    __atomic_store_n(&g_refresh_requested, 1, __ATOMIC_RELAXED);
-    pthread_cond_signal(&g_refresh_cv);
+    if (g_refresh_started) {
+        __atomic_store_n(&g_refresh_requested, 1, __ATOMIC_RELAXED);
+        pthread_cond_signal(&g_refresh_cv);
+    }
     pthread_mutex_unlock(&g_refresh_mu);
 }
 
@@ -763,8 +767,7 @@ static void refresh_wait(uint64_t last_fetch_ms) {
             until = last_fetch_ms + REFRESH_ON_DEMAND_MIN_GAP_MS;
         if (interval_ms > 0 && last_fetch_ms + (uint64_t)interval_ms < until)
             until = last_fetch_ms + (uint64_t)interval_ms;
-        struct timespec ts = {.tv_sec = (time_t)(until / 1000), .tv_nsec = (long)(until % 1000) * 1000000L};
-        pthread_cond_timedwait(&g_refresh_cv, &g_refresh_mu, &ts);
+        platform_cond_wait_until(&g_refresh_cv, &g_refresh_mu, until);
     }
     if (g_refresh_requested) LOG_DEBUG(LC_CLUSTER, "refresh requested on demand (MOVED)");
     __atomic_store_n(&g_refresh_requested, 0, __ATOMIC_RELAXED);
@@ -831,20 +834,27 @@ static void *topology_refresh_loop(void *arg) {
 }
 
 void topology_start_refresh_thread(void) {
-    static atomic_int started;
-    if (atomic_exchange(&started, 1)) return;
-    /* Waits with CLOCK_MONOTONIC deadlines (see refresh_wait()). */
-    pthread_condattr_t ca;
-    pthread_condattr_init(&ca);
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&g_refresh_cv, &ca);
-    pthread_condattr_destroy(&ca);
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, topology_refresh_loop, NULL) != 0) {
-        LOG_ERROR(LC_CLUSTER, "pthread_create(topology_refresh_loop) failed, topology refresh is off");
-        atomic_store(&started, 0);
+    pthread_mutex_lock(&g_refresh_mu);
+    if (g_refresh_started) {
+        pthread_mutex_unlock(&g_refresh_mu);
         return;
     }
+    /* Waits with CLOCK_MONOTONIC deadlines (see refresh_wait()). */
+    int rc = platform_cond_init_monotonic(&g_refresh_cv);
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_refresh_mu);
+        LOG_ERROR(LC_CLUSTER, "could not initialize topology refresh condition: %s", strerror(rc));
+        return;
+    }
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, topology_refresh_loop, NULL) != 0) {
+        pthread_cond_destroy(&g_refresh_cv);
+        pthread_mutex_unlock(&g_refresh_mu);
+        LOG_ERROR(LC_CLUSTER, "pthread_create(topology_refresh_loop) failed, topology refresh is off");
+        return;
+    }
+    g_refresh_started = 1;
+    pthread_mutex_unlock(&g_refresh_mu);
     pthread_detach(tid);
     if (g_config.cluster_refresh_interval_ms > 0)
         LOG_INFO(LC_CLUSTER, "topology refresh: every %dms and on MOVED (fail-grace=%dms)",

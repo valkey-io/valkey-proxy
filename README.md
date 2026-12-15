@@ -91,6 +91,7 @@ resolution uses the system resolver's timeout.
 
 Run `make test-config` for standalone configuration and hostname connection tests
 (no running Valkey cluster required).
+Run `make test-platform-cond` to check the topology refresh timer on the build host.
 
 Optional parameters:
 ```
