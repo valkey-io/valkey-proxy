@@ -42,19 +42,22 @@ static int fanout_init_subs(Worker *w, ClientConn *client, FanoutCtx *ctx, int n
  * HELP-style/keyless commands that must land on *some* node). */
 int topo_first_master(Worker *w) {
     for (int x = 0; x < w->topo.node_count; x++)
-        if (w->topo.nodes[x].is_master) return x;
+        if (w->topo.nodes[x].is_master && !w->topo.nodes[x].removed) return x;
     return 0;
 }
 
 /* Collects every master index into out (capacity MAX_NODES), falling back
  * to every known index if somehow none are flagged master (matches the
- * pre-existing broadcast-to-all-masters idiom). Returns the count. */
+ * pre-existing broadcast-to-all-masters idiom). Indices marked removed
+ * (gone from the cluster, see ClusterNode.removed) are always left out.
+ * Returns the count. */
 int topo_all_masters(Worker *w, int *out) {
     int n = 0;
     for (int i = 0; i < w->topo.node_count; i++)
-        if (w->topo.nodes[i].is_master) out[n++] = i;
+        if (w->topo.nodes[i].is_master && !w->topo.nodes[i].removed) out[n++] = i;
     if (n == 0)
-        for (int i = 0; i < w->topo.node_count; i++) out[n++] = i;
+        for (int i = 0; i < w->topo.node_count; i++)
+            if (!w->topo.nodes[i].removed) out[n++] = i;
     return n;
 }
 

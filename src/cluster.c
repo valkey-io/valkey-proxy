@@ -297,6 +297,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
         nd->port = nport;
         snprintf(nd->flags, sizeof(nd->flags), "%.127s", flags);
         nd->is_master = 1;
+        nd->removed = 0;
 
         /* parse slot ranges */
         const char *tp = p + nc;
@@ -568,6 +569,9 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     old_count = g_node_count;
     pthread_rwlock_unlock(&g_topology_lock);
     memcpy(orig_gen, gen, sizeof(gen));
+    int old_live = 0; /* for the log line only */
+    for (int i = 0; i < old_count; i++)
+        if (!nodes[i].removed) old_live++;
     if (!owner_idx_seeded) {
         memcpy(owner_idx, old_slot, sizeof(owner_idx));
         owner_idx_seeded = 1;
@@ -611,9 +615,13 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
             matched_old[idx] = 1;
             int addr_changed = strcmp(nodes[idx].node_id, dn[j].node_id) != 0 || strcmp(nodes[idx].ip, dn[j].ip) != 0 ||
                                nodes[idx].port != dn[j].port;
+            /* Back after being marked removed: its pools were flushed
+             * without reconnecting, so bump gen to have them warmed again. */
+            int was_removed = nodes[idx].removed;
             nodes[idx] = dn[j];
             nodes[idx].is_master = 1;
-            if (addr_changed) {
+            nodes[idx].removed = 0;
+            if (addr_changed || was_removed) {
                 gen[idx]++;
                 is_new[idx] = 1;
             }
@@ -624,6 +632,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
             int ni = count++;
             nodes[ni] = dn[j];
             nodes[ni].is_master = 1;
+            nodes[ni].removed = 0;
             gen[ni] = 0;
             fail_since[ni] = 0;
             grace_released[ni] = 0;
@@ -650,6 +659,13 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
                    difftime(now, fail_since[i]) * 1000.0 > (double)g_config.cluster_node_fail_grace_ms) {
             gen[i]++;
             grace_released[i] = 1;
+            /* Nobody took its slots over within the grace period: it was
+             * deleted from the cluster, or failed and was never replaced.
+             * Keep the index (indices are never reused) but stop treating
+             * it as a master: no fan-out, no listing, no MOVED target. */
+            nodes[i].removed = 1;
+            LOG_INFO(LC_CLUSTER, "master [%d] %s:%d <-- REMOVED (gone from CLUSTER NODES, slots not taken over)", i,
+                     nodes[i].ip, nodes[i].port);
         }
     }
 
@@ -698,11 +714,16 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     }
 
     /* Only printed when the master set/topology actually changed this
-     * round, with whatever's new/updated called out. */
-    LOG_INFO(LC_CLUSTER, "current master(s) (%d), source=%s:%d", count, src_ip, src_port);
+     * round, with whatever's new/updated called out. Removed indices are
+     * left out: they are no longer part of the cluster. */
+    int live = 0;
     for (int i = 0; i < count; i++)
-        LOG_INFO(LC_CLUSTER, "master [%d] %s:%d%s", i, nodes[i].ip, nodes[i].port,
-                 is_new[i] ? " <-- NEW/UPDATED MASTER" : "");
+        if (!nodes[i].removed) live++;
+    LOG_INFO(LC_CLUSTER, "current master(s) (%d), source=%s:%d", live, src_ip, src_port);
+    for (int i = 0; i < count; i++)
+        if (!nodes[i].removed)
+            LOG_INFO(LC_CLUSTER, "master [%d] %s:%d%s", i, nodes[i].ip, nodes[i].port,
+                     is_new[i] ? " <-- NEW/UPDATED MASTER" : "");
 
     pthread_rwlock_wrlock(&g_topology_lock);
     memcpy(g_nodes, nodes, sizeof(g_nodes));
@@ -718,7 +739,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     atomic_fetch_add_explicit(&g_topology_version, 1, memory_order_release);
     wake_all_workers();
 
-    LOG_INFO(LC_CLUSTER, "refresh published: %d node(s) (was %d), source=%s:%d", count, old_count, src_ip, src_port);
+    LOG_INFO(LC_CLUSTER, "refresh published: %d node(s) (was %d), source=%s:%d", live, old_live, src_ip, src_port);
     probe_backend_versions(nodes, count, has_slots);
 }
 
@@ -801,6 +822,7 @@ static void *topology_refresh_loop(void *arg) {
             memcpy(fallback, g_nodes, sizeof(fallback));
             pthread_rwlock_unlock(&g_topology_lock);
             for (int i = 0; i < fcount && ok < 0; i++) {
+                if (fallback[i].removed) continue;
                 if (fallback[i].port == last_port && strcmp(fallback[i].ip, last_ip) == 0) continue;
                 ok = fetch_cluster_nodes_from(fallback[i].ip, fallback[i].port, dn, &dcount, dslot, dr, &drcount);
                 if (ok == 0 && dcount > 0) {

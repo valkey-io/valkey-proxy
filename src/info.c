@@ -300,9 +300,11 @@ static int append_clients(GrowBuf *g) {
 }
 
 static int append_proxy(Worker *w, GrowBuf *g, int queried, int ok) {
-    int unmapped = 0;
+    int unmapped = 0, shards = 0;
     for (int s = 0; s < CLUSTER_SLOTS; s++)
         if (w->topo.slot_map[s] < 0) unmapped++;
+    for (int i = 0; i < w->topo.node_count; i++)
+        if (!w->topo.nodes[i].removed) shards++;
     int rc = gb_append_fmt(g,
                            "# Proxy\r\n"
                            "proxy_workers:%d\r\n"
@@ -313,7 +315,7 @@ static int append_proxy(Worker *w, GrowBuf *g, int queried, int ok) {
                            "info_shards_queried:%d\r\n"
                            "info_shards_ok:%d\r\n"
                            "info_shards_failed:%d\r\n",
-                           g_config.worker_thread_no, w->topo.version, w->topo.node_count, unmapped,
+                           g_config.worker_thread_no, w->topo.version, shards, unmapped,
                            g_config.cluster_refresh_interval_ms, queried, ok, queried - ok);
     /* Per-worker client counts, to see how evenly accept() spread them. */
     for (int i = 0; i < g_config.worker_thread_no && rc == 0; i++)
@@ -610,7 +612,7 @@ char *info_aggregate(Worker *w, FanoutCtx *ctx, int *out_len) {
 
 /* ── PROXY INFO ─────────────────────────────────────────────────────── */
 /* Resolves a SHARD argument (a node index or "ip:port") against this
- * worker's topology; -1 if it matches no shard. */
+ * worker's topology; -1 if it matches no shard or only a removed one. */
 static int resolve_shard(Worker *w, const char *arg, int len) {
     char buf[96];
     if (len <= 0 || len >= (int)sizeof(buf)) return -1;
@@ -618,8 +620,9 @@ static int resolve_shard(Worker *w, const char *arg, int len) {
     buf[len] = '\0';
     char *end;
     long idx = strtol(buf, &end, 10);
-    if (*end == '\0') return idx >= 0 && idx < w->topo.node_count ? (int)idx : -1;
+    if (*end == '\0') return idx >= 0 && idx < w->topo.node_count && !w->topo.nodes[idx].removed ? (int)idx : -1;
     for (int i = 0; i < w->topo.node_count; i++) {
+        if (w->topo.nodes[i].removed) continue;
         char addr[96];
         snprintf(addr, sizeof(addr), "%s:%d", w->topo.nodes[i].ip, w->topo.nodes[i].port);
         if (!strcmp(addr, buf)) return i;

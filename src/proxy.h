@@ -493,6 +493,12 @@ typedef struct {
     int port;
     char flags[128];
     int is_master;
+    /* Masters only: 1 once this index has been missing from CLUSTER NODES
+     * past cluster-node-fail-grace-ms with no other node taking over its
+     * slots (deleted from the cluster, or failed and never replaced). The
+     * index is kept so the others stay stable, but nothing is sent to it and
+     * it is left out of every listing. Cleared if its node_id comes back. */
+    int removed;
 } ClusterNode;
 
 /* A replica from CLUSTER NODES. Only CONFIG GET/SET use replicas (see
