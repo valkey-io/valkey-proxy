@@ -126,7 +126,7 @@ static int intersect_modules(BackendModule *mods, int n, const BackendModule *ot
  * each, for INFO and HELLO to report. The oldest shard bounds what clients
  * can rely on, e.g. during a rolling upgrade, and a module only some
  * shards have would fail for keys on the others. Only nodes that own slots
- * are asked: a dead master stays in nodes[] until its index is reused, and
+ * are asked: a dead primary stays in nodes[] until its index is reused, and
  * each one would cost a connect timeout on the refresh thread. The previous
  * values are kept if no node answers. Runs at startup and on every
  * topology publish only, so an in-place upgrade or a module load that
@@ -224,24 +224,24 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
             continue;
         }
 
-        char id[64], addr[128], flags[128], master[64], ping[32], pong[32], epoch[32], st[32];
+        char id[64], addr[128], flags[128], primary[64], ping[32], pong[32], epoch[32], st[32];
         int nc = 0;
-        if (sscanf(p, "%63s %127s %127s %63s %31s %31s %31s %31s%n", id, addr, flags, master, ping, pong, epoch, st,
+        if (sscanf(p, "%63s %127s %127s %63s %31s %31s %31s %31s%n", id, addr, flags, primary, ping, pong, epoch, st,
                    &nc) < 8) {
             if (eol) *eol = saved;
             p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
-        /* Only masters take live traffic; replicas are never routed to
-         * (the slot map only ever points at a master index), so skip them
+        /* Only primaries take live traffic; replicas are never routed to
+         * (the slot map only ever points at a primary index), so skip them
          * here rather than pooling/connecting to them for nothing. A
-         * master with confirmed FAIL has no reachable data either, so
+         * primary with confirmed FAIL has no reachable data either, so
          * skip it too -- its slots are left unmapped (-1) and any command
          * that hashes there gets the existing "slot not mapped" error
          * instead of a connection to a dead node. PFAIL ("fail?", not yet
          * confirmed by cluster consensus) is kept -- the node may still be
          * reachable. */
-        int is_master = (strstr(flags, "master") != NULL);
+        int is_primary = (strstr(flags, "master") != NULL);
         int is_failed = has_flag(flags, "fail");
         /* A reachable replica is kept apart, for CONFIG GET/SET only (see
          * handle_config_cmd() in fanout.c). */
@@ -261,13 +261,13 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
                     snprintf(r->node.node_id, sizeof(r->node.node_id), "%.63s", id);
                     snprintf(r->node.ip, sizeof(r->node.ip), "%.63s", raddr);
                     snprintf(r->node.flags, sizeof(r->node.flags), "%.127s", flags);
-                    r->node.is_master = 0;
+                    r->node.is_primary = 0;
                     r->node.port = rport;
-                    snprintf(r->master_id, sizeof(r->master_id), "%.63s", master);
+                    snprintf(r->primary_id, sizeof(r->primary_id), "%.63s", primary);
                 }
             }
         }
-        if (!is_master || is_failed) {
+        if (!is_primary || is_failed) {
             if (verbose) LOG_DEBUG(LC_CLUSTER, "skipping node %s %s (flags=%s)", id, addr, flags);
             if (eol) *eol = saved;
             p = eol ? eol + 1 : p + strlen(p);
@@ -296,7 +296,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
         snprintf(nd->ip, sizeof(nd->ip), "%.63s", addr);
         nd->port = nport;
         snprintf(nd->flags, sizeof(nd->flags), "%.127s", flags);
-        nd->is_master = 1;
+        nd->is_primary = 1;
         nd->removed = 0;
 
         /* parse slot ranges */
@@ -363,7 +363,7 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
     *out_count = 0;
     for (int i = 0; i < CLUSTER_SLOTS; i++) out_slot[i] = -1;
     /* Quiet by design: this runs every refresh cycle forever, and most
-     * cycles see the same handful of replicas/failed masters skipped again
+     * cycles see the same handful of replicas/failed primaries skipped again
      * -- logging each one would spam the log with no new information.
      * reconcile_and_publish() already prints whenever something actually
      * changes, which is the signal worth surfacing here. */
@@ -433,16 +433,16 @@ void fetch_cluster_nodes(void) {
     LOG_INFO(LC_CLUSTER, "discovered %d cluster node(s)", g_node_count);
     for (int i = 0; i < g_node_count; i++)
         LOG_INFO(LC_CLUSTER, "node [%d] %s:%d flags=%s %s", i, g_nodes[i].ip, g_nodes[i].port, g_nodes[i].flags,
-                 g_nodes[i].is_master ? "(master)" : "(replica)");
+                 g_nodes[i].is_primary ? "(primary)" : "(replica)");
     LOG_INFO(LC_CLUSTER, "discovered %d replica(s) (used by CONFIG GET/SET only)", g_replica_count);
     for (int i = 0; i < g_replica_count; i++)
         LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d replica of %.12s", i, g_replicas[i].node.ip, g_replicas[i].node.port,
-                 g_replicas[i].master_id);
+                 g_replicas[i].primary_id);
     probe_backend_versions(g_nodes, g_node_count, g_node_has_slots);
 }
 
 /* ── periodic topology refresh ──────────────────────────────────────── */
-/* How long (wall-clock seconds) index i's owning master has been missing
+/* How long (wall-clock seconds) index i's owning primary has been missing
  * from the latest discovery with nobody else having taken over its slots.
  * File-local: only ever touched from the single background refresh thread,
  * so it needs no locking of its own. */
@@ -453,7 +453,7 @@ static time_t fail_since[MAX_NODES];
 static int grace_released[MAX_NODES];
 
 /* Last known owning index for each slot, kept even after that index's
- * master has dropped out of discovery and g_slot_map has gone unmapped
+ * primary has dropped out of discovery and g_slot_map has gone unmapped
  * (-1) for it. This is deliberately a *different* array from g_slot_map:
  * g_slot_map must go unmapped immediately so routing fails fast instead of
  * hammering a dead address (see the design note above), but the fallback
@@ -500,7 +500,7 @@ void wake_all_workers(void) {
  * ones into reps/rgen/ralive/rcount: a node_id keeps its index; an address
  * change, or coming back, bumps gen; one no longer listed (failed or
  * removed) goes alive=0 with a gen bump; a new one is appended. Indices are
- * never reused, like the masters'. Returns 1 if anything changed. */
+ * never reused, like the primaries'. Returns 1 if anything changed. */
 static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *reps, int *rgen, int *ralive,
                               int *rcount) {
     pthread_rwlock_rdlock(&g_topology_lock);
@@ -538,7 +538,7 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
             ralive[idx] = 1;
             changed = 1;
         } else {
-            reps[idx] = dr[j]; /* master_id may have changed */
+            reps[idx] = dr[j]; /* primary_id may have changed */
         }
         seen[idx] = 1;
     }
@@ -581,7 +581,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     int matched_old[MAX_NODES] = {0};
     int disc_to_idx[MAX_NODES];
     /* Marks index i as "worth calling out to the user this cycle": either a
-     * brand new shard (scenario 1) or an existing shard's master address
+     * brand new shard (scenario 1) or an existing shard's primary address
      * changing under it (scenario 3, failover to a promoted replica). Not
      * set for scenario 2 (grace release) -- nothing new appeared there. */
     int is_new[MAX_NODES] = {0};
@@ -619,7 +619,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
              * without reconnecting, so bump gen to have them warmed again. */
             int was_removed = nodes[idx].removed;
             nodes[idx] = dn[j];
-            nodes[idx].is_master = 1;
+            nodes[idx].is_primary = 1;
             nodes[idx].removed = 0;
             if (addr_changed || was_removed) {
                 gen[idx]++;
@@ -631,7 +631,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
         } else if (count < MAX_NODES) {
             int ni = count++;
             nodes[ni] = dn[j];
-            nodes[ni].is_master = 1;
+            nodes[ni].is_primary = 1;
             nodes[ni].removed = 0;
             gen[ni] = 0;
             fail_since[ni] = 0;
@@ -662,9 +662,9 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
             /* Nobody took its slots over within the grace period: it was
              * deleted from the cluster, or failed and was never replaced.
              * Keep the index (indices are never reused) but stop treating
-             * it as a master: no fan-out, no listing, no MOVED target. */
+             * it as a primary: no fan-out, no listing, no MOVED target. */
             nodes[i].removed = 1;
-            LOG_INFO(LC_CLUSTER, "master [%d] %s:%d <-- REMOVED (gone from CLUSTER NODES, slots not taken over)", i,
+            LOG_INFO(LC_CLUSTER, "primary [%d] %s:%d <-- REMOVED (gone from CLUSTER NODES, slots not taken over)", i,
                      nodes[i].ip, nodes[i].port);
         }
     }
@@ -697,7 +697,7 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     int rchanged = reconcile_replicas(dr, drcount, reps, rgen, ralive, &rcount);
 
     if (!changed && !rchanged) {
-        LOG_DEBUG(LC_CLUSTER, "refresh from %s:%d: no change (%d master(s))", src_ip, src_port, count);
+        LOG_DEBUG(LC_CLUSTER, "refresh from %s:%d: no change (%d primary(s))", src_ip, src_port, count);
         return;
     }
     if (!changed) {
@@ -713,17 +713,17 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
         return;
     }
 
-    /* Only printed when the master set/topology actually changed this
+    /* Only printed when the primary set/topology actually changed this
      * round, with whatever's new/updated called out. Removed indices are
      * left out: they are no longer part of the cluster. */
     int live = 0;
     for (int i = 0; i < count; i++)
         if (!nodes[i].removed) live++;
-    LOG_INFO(LC_CLUSTER, "current master(s) (%d), source=%s:%d", live, src_ip, src_port);
+    LOG_INFO(LC_CLUSTER, "current primary(s) (%d), source=%s:%d", live, src_ip, src_port);
     for (int i = 0; i < count; i++)
         if (!nodes[i].removed)
-            LOG_INFO(LC_CLUSTER, "master [%d] %s:%d%s", i, nodes[i].ip, nodes[i].port,
-                     is_new[i] ? " <-- NEW/UPDATED MASTER" : "");
+            LOG_INFO(LC_CLUSTER, "primary [%d] %s:%d%s", i, nodes[i].ip, nodes[i].port,
+                     is_new[i] ? " <-- NEW/UPDATED PRIMARY" : "");
 
     pthread_rwlock_wrlock(&g_topology_lock);
     memcpy(g_nodes, nodes, sizeof(g_nodes));
@@ -840,7 +840,7 @@ static void *topology_refresh_loop(void *arg) {
         if (dcount == 0) {
             if (fail_streak++ == 0)
                 LOG_WARN(LC_CLUSTER,
-                         "refresh returned 0 master(s) from %s:%d, ignoring "
+                         "refresh returned 0 primary(s) from %s:%d, ignoring "
                          "(keeping last-known-good topology)",
                          last_ip, last_port);
             continue;

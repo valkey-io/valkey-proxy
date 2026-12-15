@@ -11,9 +11,9 @@
  * Each section has one source:
  *   - LOCAL: answered from the proxy's own state, no backend round trip
  *     (server, tls, clients, replication, cluster, proxy, pools).
- *   - SUM: fanned out to every master and summed (keyspace), so it agrees
+ *   - SUM: fanned out to every primary and summed (keyspace), so it agrees
  *     with DBSIZE.
- *   - SHARDS: fanned out to every master and listed per shard, unmerged
+ *   - SHARDS: fanned out to every primary and listed per shard, unmerged
  *     (memory, persistence, stats, commandstats, errorstats, latencystats).
  *     Each shard starts with a "shard<idx>:addr=...,node_id=...,status=..."
  *     line and its own lines are prefixed "shard<idx>_", so the reply stays
@@ -74,7 +74,7 @@ static char g_run_id[41];
 static char g_executable[PATH_MAX];
 static char g_config_file[PATH_MAX];
 
-/* Lowest backend versions, and the modules loaded on every master, seen
+/* Lowest backend versions, and the modules loaded on every primary, seen
  * by the last topology probe (see probe_backend_versions() in cluster.c).
  * Written by the main thread at startup and later by the refresh thread,
  * read by every worker. */
@@ -601,7 +601,7 @@ void handle_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
     client->fanout_ctx = ctx;
 
     int targets[MAX_NODES];
-    int ntargets = topo_all_masters(w, targets);
+    int ntargets = topo_all_primaries(w, targets);
     fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
     free(built);
 }
@@ -668,7 +668,7 @@ void handle_proxy_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
         nsections -= 2;
         a--;
     }
-    if (!ntargets) ntargets = topo_all_masters(w, targets);
+    if (!ntargets) ntargets = topo_all_primaries(w, targets);
 
     int built_len;
     char *built = build_resp_cmd("INFO", 4, sections, section_lens, nsections, &built_len);

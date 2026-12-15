@@ -492,8 +492,8 @@ typedef struct {
     char node_id[64], ip[64];
     int port;
     char flags[128];
-    int is_master;
-    /* Masters only: 1 once this index has been missing from CLUSTER NODES
+    int is_primary;
+    /* Primaries only: 1 once this index has been missing from CLUSTER NODES
      * past cluster-node-fail-grace-ms with no other node taking over its
      * slots (deleted from the cluster, or failed and never replaced). The
      * index is kept so the others stay stable, but nothing is sent to it and
@@ -504,8 +504,8 @@ typedef struct {
 /* A replica from CLUSTER NODES. Only CONFIG GET/SET use replicas (see
  * handle_config_cmd() in fanout.c); nothing is routed to them. */
 typedef struct {
-    ClusterNode node; /* is_master 0 */
-    char master_id[64];
+    ClusterNode node; /* is_primary 0 */
+    char primary_id[64];
 } ReplicaNode;
 
 /* Per-worker frozen view of the cluster topology, refreshed wholesale from
@@ -679,7 +679,7 @@ extern int g_node_count;
 extern int g_slot_map[CLUSTER_SLOTS];
 /* Parallel to g_nodes: bumped whenever index i's identity is reassigned
  * (new shard taking over a free index, failover to a different physical
- * node, or grace-period eviction after an unpromoted master fail). Workers
+ * node, or grace-period eviction after an unpromoted primary fail). Workers
  * compare their cached NodePools.gen against this to know which pools need
  * to be flushed/reconnected -- see worker_sync_topology() in pool.c. */
 extern int g_node_gen[MAX_NODES];
@@ -971,8 +971,8 @@ void handle_client_readable(Worker *w, ClientConn *client);
 void client_run_buffered_input(Worker *w);
 
 /* ── fan-out handlers ───────────────────────────────────────────────── */
-int topo_first_master(Worker *w);
-int topo_all_masters(Worker *w, int *out);
+int topo_first_primary(Worker *w);
+int topo_all_primaries(Worker *w, int *out);
 void fanout_ctx_free(FanoutCtx *ctx);
 void handle_fanout_sub_readable(Worker *w, PoolConn *conn);
 void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx);

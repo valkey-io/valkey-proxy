@@ -36,25 +36,25 @@ static int fanout_init_subs(Worker *w, ClientConn *client, FanoutCtx *ctx, int n
     return 0;
 }
 
-/* First master in this worker's current topology snapshot, or 0 if the
+/* First primary in this worker's current topology snapshot, or 0 if the
  * snapshot has no nodes at all -- matches every call site's pre-existing
- * "int ni = 0; for(...) if(is_master){ni=x;break;}" idiom (used for
+ * "int ni = 0; for(...) if(is_primary){ni=x;break;}" idiom (used for
  * HELP-style/keyless commands that must land on *some* node). */
-int topo_first_master(Worker *w) {
+int topo_first_primary(Worker *w) {
     for (int x = 0; x < w->topo.node_count; x++)
-        if (w->topo.nodes[x].is_master && !w->topo.nodes[x].removed) return x;
+        if (w->topo.nodes[x].is_primary && !w->topo.nodes[x].removed) return x;
     return 0;
 }
 
-/* Collects every master index into out (capacity MAX_NODES), falling back
- * to every known index if somehow none are flagged master (matches the
- * pre-existing broadcast-to-all-masters idiom). Indices marked removed
+/* Collects every primary index into out (capacity MAX_NODES), falling back
+ * to every known index if somehow none are flagged primary (matches the
+ * pre-existing broadcast-to-all-primaries idiom). Indices marked removed
  * (gone from the cluster, see ClusterNode.removed) are always left out.
  * Returns the count. */
-int topo_all_masters(Worker *w, int *out) {
+int topo_all_primaries(Worker *w, int *out) {
     int n = 0;
     for (int i = 0; i < w->topo.node_count; i++)
-        if (w->topo.nodes[i].is_master && !w->topo.nodes[i].removed) out[n++] = i;
+        if (w->topo.nodes[i].is_primary && !w->topo.nodes[i].removed) out[n++] = i;
     if (n == 0)
         for (int i = 0; i < w->topo.node_count; i++)
             if (!w->topo.nodes[i].removed) out[n++] = i;
@@ -1190,7 +1190,7 @@ static int resp2_pairs_to_map(const char *src, int len, int depth, char *dst) {
 }
 
 /* FUNCTION STATS fan-out: rather than merging every node's running_script/
- * engines into one summary, report one flat map per responding master
+ * engines into one summary, report one flat map per responding primary
  * (node-ip / running_script / engines), since each node's function
  * execution state is independent of the others. Nodes that errored or
  * didn't reply with the expected *4 array are skipped. sub->rbuf is always
@@ -2519,14 +2519,14 @@ bad:
     }
 }
 
-/* Fan-out a pre-built RESP command to a single arbitrary master node (same
- * "any one master" convention used by COMMAND HELP / MODULE LIST / etc.),
+/* Fan-out a pre-built RESP command to a single arbitrary primary node (same
+ * "any one primary" convention used by COMMAND HELP / MODULE LIST / etc.),
  * but through the FanoutCtx/FanoutSub pipeline so the reply lands in
  * ctx->subs[0] and gets run through fanout_aggregate_and_reply() for
  * custom post-processing instead of being relayed to the client raw.
  * ctx->cmd must be set by the caller before calling this. */
-static void fanout_one_master(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len) {
-    int ni = topo_first_master(w);
+static void fanout_one_primary(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len) {
+    int ni = topo_first_primary(w);
 
     if (fanout_init_subs(w, client, ctx, 1) < 0) return;
     ctx->ndone = 0;
@@ -2595,16 +2595,16 @@ static void fanout_one_master(Worker *w, ClientConn *client, FanoutCtx *ctx, con
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
 }
 
-/* Fan-out a pre-built RESP command to all master nodes.
+/* Fan-out a pre-built RESP command to all primary nodes.
  * cmd_buf/cmd_len is the RESP-encoded command to send to each node.
  * ctx->cmd must be set by the caller before calling this. */
-static void fanout_all_masters(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len) {
+static void fanout_all_primaries(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len) {
     int target_nodes[MAX_NODES];
-    int ntargets = topo_all_masters(w, target_nodes);
+    int ntargets = topo_all_primaries(w, target_nodes);
     fanout_to_nodes(w, client, ctx, cmd_buf, cmd_len, target_nodes, ntargets);
 }
 
-/* target_nodes holds master indices, or -1 - i for replica i (CONFIG,
+/* target_nodes holds primary indices, or -1 - i for replica i (CONFIG,
  * SCRIPT FLUSH / LOAD only, see fanout_primary_replica_targets()). */
 void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *cmd_buf, int cmd_len,
                      const int *target_nodes, int ntargets) {
@@ -2728,15 +2728,15 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* PUBSUB HELP — route to one master, no fan-out */
+    /* PUBSUB HELP — route to one primary, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
         client->using_pbuf = 1;
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* PUBSUB CHANNELS [pattern] — fan-out to all masters, dedup merge */
+    /* PUBSUB CHANNELS [pattern] — fan-out to all primaries, dedup merge */
     if (!strcmp(subcmd, "CHANNELS")) {
         const char *pattern = NULL;
         int patlen = 0;
@@ -2772,12 +2772,12 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         client->fanout_ctx = ctx;
 
         pubsub_inspect_done(w, client);
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* PUBSUB NUMPAT — fan-out to all masters, sum results */
+    /* PUBSUB NUMPAT — fan-out to all primaries, sum results */
     if (!strcmp(subcmd, "NUMPAT")) {
         const char *args[1] = {"NUMPAT"};
         int arglens[1] = {6};
@@ -2800,13 +2800,13 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         client->fanout_ctx = ctx;
 
         pubsub_inspect_done(w, client);
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
     /* PUBSUB NUMSUB [channel...]: the command goes to every
-     * master as it is, and the counts are summed per channel. */
+     * primary as it is, and the counts are summed per channel. */
     if (!strcmp(subcmd, "NUMSUB")) {
         const char *ch;
         int chl;
@@ -2826,7 +2826,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         client->fanout_ctx = ctx;
 
         pubsub_inspect_done(w, client); /* buf stays valid: fan-out copies it */
-        fanout_all_masters(w, client, ctx, buf, len);
+        fanout_all_primaries(w, client, ctx, buf, len);
         return;
     }
 
@@ -2847,14 +2847,14 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* SLOWLOG HELP — route to a single master node, no fan-out */
+    /* SLOWLOG HELP — route to a single primary node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* SLOWLOG LEN — fan-out to all master nodes, sum the per-node counts */
+    /* SLOWLOG LEN — fan-out to all primary nodes, sum the per-node counts */
     if (!strcmp(subcmd, "LEN")) {
         const char *args[1] = {"LEN"};
         int arglens[1] = {3};
@@ -2877,12 +2877,12 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "LEN");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* SLOWLOG GET [count] — fan-out to all master nodes, merge newest first.
+    /* SLOWLOG GET [count] — fan-out to all primary nodes, merge newest first.
      * The original request is forwarded verbatim so each node applies the
      * same count (default 10, -1 = all) and validates the argument itself;
      * an invalid count comes back as a backend error that is relayed as-is. */
@@ -2911,11 +2911,11 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "SLOWLOG_GET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
-    /* SLOWLOG RESET — fan-out to all master nodes, reply +OK if all succeed */
+    /* SLOWLOG RESET — fan-out to all primary nodes, reply +OK if all succeed */
     if (!strcmp(subcmd, "RESET")) {
         const char *args[1] = {"RESET"};
         int arglens[1] = {5};
@@ -2938,7 +2938,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "RESET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
@@ -2947,7 +2947,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     client->hbuf_len = 0;
 }
 
-/* HOTKEYS HELP goes to one master; GET and RESET to every master, since each
+/* HOTKEYS HELP goes to one primary; GET and RESET to every primary, since each
  * node tracks the keys of its own slots. See fanout_agg_hotkeys_get(). */
 void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
     const char *sub;
@@ -2963,14 +2963,14 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* HOTKEYS HELP — route to a single master node, no fan-out */
+    /* HOTKEYS HELP — route to a single primary node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* HOTKEYS GET — fan-out to all master nodes, merge by qps. The request
+    /* HOTKEYS GET — fan-out to all primary nodes, merge by qps. The request
      * is forwarded verbatim, so a node rejects extra arguments itself and
      * its error is relayed as-is. */
     if (!strcmp(subcmd, "GET")) {
@@ -2984,11 +2984,11 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "HOTKEYS_GET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
-    /* HOTKEYS RESET — fan-out to all master nodes, reply +OK if all succeed.
+    /* HOTKEYS RESET — fan-out to all primary nodes, reply +OK if all succeed.
      * Also forwarded verbatim, for the same arity check. */
     if (!strcmp(subcmd, "RESET")) {
         FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
@@ -3001,7 +3001,7 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "RESET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
@@ -3016,10 +3016,10 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
  * value: Valkey's CONFIG SET is all-or-nothing per node, not across them).
  * GET answers only if every node's reply is the same, see
  * fanout_agg_config_get(). The other subcommands stay unsupported. */
-/* CONFIG's and SCRIPT FLUSH / LOAD's targets: every master, then every live
+/* CONFIG's and SCRIPT FLUSH / LOAD's targets: every primary, then every live
  * replica with a pool (as -1 - i, see fanout_to_nodes()). Returns the count. */
 static int fanout_primary_replica_targets(Worker *w, int *out) {
-    int n = topo_all_masters(w, out);
+    int n = topo_all_primaries(w, out);
     for (int i = 0; i < w->topo.replica_count && n < MAX_FANOUT_SUBS; i++)
         if (w->topo.replica_alive[i] && w->replica_pool_gen[i]) out[n++] = -1 - i;
     return n;
@@ -3069,14 +3069,14 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* COMMANDLOG HELP — route to a single master node, no fan-out */
+    /* COMMANDLOG HELP — route to a single primary node, no fan-out */
     if (!strcmp(subcmd, "HELP")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* COMMANDLOG LEN <slow|large-request|large-reply> — fan-out to all master
+    /* COMMANDLOG LEN <slow|large-request|large-reply> — fan-out to all primary
      * nodes, sum the per-node counts. The type argument is forwarded verbatim
      * from the client's original request; the backend validates it. */
     if (!strcmp(subcmd, "LEN")) {
@@ -3090,12 +3090,12 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "LEN");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
     /* COMMANDLOG GET <count> <slow|large-request|large-reply> — fan-out to all
-     * master nodes, merge newest first. Entries have the same shape as
+     * primary nodes, merge newest first. Entries have the same shape as
      * SLOWLOG GET's, so the same aggregator is reused. The request is
      * forwarded verbatim so each node applies the same count (-1 = all) and
      * validates count/type itself; errors are relayed as-is. */
@@ -3124,12 +3124,12 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "COMMANDLOG_GET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
     /* COMMANDLOG RESET <slow|large-request|large-reply> — fan-out to all
-     * master nodes, reply +OK if all succeed. */
+     * primary nodes, reply +OK if all succeed. */
     if (!strcmp(subcmd, "RESET")) {
         FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
         if (!ctx) {
@@ -3141,7 +3141,7 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "RESET");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, client->hbuf, cmdlen);
+        fanout_all_primaries(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
@@ -3164,9 +3164,9 @@ void handle_module_cmd(Worker *w, ClientConn *client, int cmdlen) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* MODULE LIST — forward to any one master node, relay the reply as-is */
+    /* MODULE LIST — forward to any one primary node, relay the reply as-is */
     if (!strcmp(subcmd, "LIST")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
@@ -3500,7 +3500,7 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
 }
 
 /* CLUSTER — KEYSLOT is answered locally with key_slot() (cluster.c);
- * SLOTS is forwarded verbatim to one master node and the backend's raw
+ * SLOTS is forwarded verbatim to one primary node and the backend's raw
  * reply (the real cluster topology) is relayed back unchanged. Every other
  * subcommand gets the same error as any other unsupported command and
  * never reaches a backend. */
@@ -3522,7 +3522,7 @@ void handle_cluster_cmd(Worker *w, ClientConn *client, int cmdlen) {
             client->hbuf_len = 0;
             return;
         }
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
@@ -3602,16 +3602,16 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    /* SCRIPT EXISTS / SCRIPT SHOW — forwarded verbatim to a single master
+    /* SCRIPT EXISTS / SCRIPT SHOW — forwarded verbatim to a single primary
      * node; the backend's raw response is relayed straight back to the
      * client, same convention as OBJECT HELP / PUBSUB HELP. */
     if (!strcmp(subcmd, "EXISTS") || !strcmp(subcmd, "SHOW")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* SCRIPT KILL — fan-out to all master nodes; the client sees success if
+    /* SCRIPT KILL — fan-out to all primary nodes; the client sees success if
      * ANY node reports success, and failure only if ALL nodes fail. */
     if (!strcmp(subcmd, "KILL")) {
         const char *args[1] = {"KILL"};
@@ -3635,7 +3635,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "SCRIPT_KILL");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
@@ -3769,16 +3769,16 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    /* FUNCTION LIST — forwarded verbatim to a single master node; the
+    /* FUNCTION LIST — forwarded verbatim to a single primary node; the
      * backend's raw response is relayed straight back to the client, same
      * convention as SCRIPT EXISTS / SCRIPT SHOW / MODULE LIST. */
     if (!strcmp(subcmd, "LIST")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* FUNCTION KILL — fan-out to all master nodes; success if ANY node
+    /* FUNCTION KILL — fan-out to all primary nodes; success if ANY node
      * reports success (only one shard can have a script actually running
      * for a given client at a time), failure only if ALL nodes fail. */
     if (!strcmp(subcmd, "KILL")) {
@@ -3803,13 +3803,13 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "FUNCTION_KILL");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
     /* FUNCTION FLUSH [ASYNC|SYNC] — regardless of the client's original
-     * argument, always forwarded as FUNCTION FLUSH ASYNC to every master
+     * argument, always forwarded as FUNCTION FLUSH ASYNC to every primary
      * node, and the client always sees success. */
     if (!strcmp(subcmd, "FLUSH")) {
         const char *args[2] = {"FLUSH", "ASYNC"};
@@ -3833,12 +3833,12 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "FUNCTION_FLUSH");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* FUNCTION DELETE <library-name> — fan-out to all master nodes so the
+    /* FUNCTION DELETE <library-name> — fan-out to all primary nodes so the
      * library is removed everywhere; the client sees success only if every
      * node succeeds, keeping library state identical across shards. */
     if (!strcmp(subcmd, "DELETE")) {
@@ -3870,12 +3870,12 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "FUNCTION_DELETE");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* FUNCTION STATS — fan-out to all master nodes; each node's execution
+    /* FUNCTION STATS — fan-out to all primary nodes; each node's execution
      * state is reported separately rather than merged (see
      * fanout_agg_function_stats). */
     if (!strcmp(subcmd, "STATS")) {
@@ -3900,12 +3900,12 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "FUNCTION_STATS");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
-    /* FUNCTION LOAD [REPLACE] <code> — fan-out to all master nodes so any
+    /* FUNCTION LOAD [REPLACE] <code> — fan-out to all primary nodes so any
      * subsequent FCALL on any shard finds the library; the client sees
      * success only if every node succeeds. */
     if (!strcmp(subcmd, "LOAD")) {
@@ -3958,7 +3958,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "FUNCTION_LOAD");
         client->fanout_ctx = ctx;
 
-        fanout_all_masters(w, client, ctx, built, built_len);
+        fanout_all_primaries(w, client, ctx, built, built_len);
         free(built);
         return;
     }
@@ -4007,7 +4007,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDINFO_ALL");
         client->fanout_ctx = ctx;
 
-        fanout_one_master(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
     char subcmd[32];
@@ -4016,14 +4016,14 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
     subcmd[sclen] = '\0';
     for (int i = 0; subcmd[i]; i++) subcmd[i] = (char)toupper((unsigned char)subcmd[i]);
 
-    /* COMMAND HELP — forward to any one master node, relay the reply as-is */
+    /* COMMAND HELP — forward to any one primary node, relay the reply as-is */
     if (!strcmp(subcmd, "HELP")) {
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
-    /* COMMAND INFO [command-name ...] — forwarded to any one master node;
+    /* COMMAND INFO [command-name ...] — forwarded to any one primary node;
      * the reply is post-processed so it only reflects what this proxy
      * itself supports (see fanout_agg_command_info_all/_named). */
     if (!strcmp(subcmd, "INFO")) {
@@ -4041,11 +4041,11 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), has_args ? "CMDINFO_NAMED" : "CMDINFO_ALL");
         client->fanout_ctx = ctx;
 
-        fanout_one_master(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
-    /* COMMAND DOCS [command-name ...] — forwarded to any one master node;
+    /* COMMAND DOCS [command-name ...] — forwarded to any one primary node;
      * the reply is post-processed so it only reflects what this proxy
      * itself supports (see fanout_agg_command_docs). */
     if (!strcmp(subcmd, "DOCS")) {
@@ -4059,11 +4059,11 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDDOCS");
         client->fanout_ctx = ctx;
 
-        fanout_one_master(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
-    /* COMMAND LIST [FILTERBY ...] — forwarded to any one master node as-is;
+    /* COMMAND LIST [FILTERBY ...] — forwarded to any one primary node as-is;
      * the reply is post-processed so it only lists commands this proxy
      * itself supports (see fanout_agg_command_list). */
     if (!strcmp(subcmd, "LIST")) {
@@ -4077,12 +4077,12 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDLIST");
         client->fanout_ctx = ctx;
 
-        fanout_one_master(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
         return;
     }
 
     /* COMMAND COUNT — the client's request carries no forwardable command,
-     * so a fresh "COMMAND LIST" is built and sent to a master node instead;
+     * so a fresh "COMMAND LIST" is built and sent to a primary node instead;
      * the reply is post-processed into a count of proxy-supported commands
      * (see fanout_agg_command_count). */
     if (!strcmp(subcmd, "COUNT")) {
@@ -4107,14 +4107,14 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDCOUNT");
         client->fanout_ctx = ctx;
 
-        fanout_one_master(w, client, ctx, built, built_len);
+        fanout_one_primary(w, client, ctx, built, built_len);
         free(built);
         return;
     }
 
     /* COMMAND GETKEYS / COMMAND GETKEYSANDFLAGS <command> [<arg> ...] — the
      * target command must be one this proxy supports; if it is, forward the
-     * request verbatim to any one master node and relay the reply as-is,
+     * request verbatim to any one primary node and relay the reply as-is,
      * otherwise reject the client without a backend round-trip. */
     if (!strcmp(subcmd, "GETKEYS") || !strcmp(subcmd, "GETKEYSANDFLAGS")) {
         const char *tgt;
@@ -4136,7 +4136,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
@@ -4355,13 +4355,13 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
             client->using_pbuf = 1;
             free(built);
         }
-        int ni = topo_first_master(w);
+        int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
         return;
     }
 
     int target_nodes[MAX_NODES];
-    int ntargets = topo_all_masters(w, target_nodes);
+    int ntargets = topo_all_primaries(w, target_nodes);
 
     FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
     if (!ctx) {
@@ -4460,7 +4460,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
     }
 
     int target_nodes[MAX_NODES];
-    int ntargets = topo_all_masters(w, target_nodes);
+    int ntargets = topo_all_primaries(w, target_nodes);
 
     uint64_t node_cursor[MAX_NODES];
     memset(node_cursor, 0, sizeof(node_cursor));
@@ -4670,9 +4670,9 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd) {
 
     int node_idx;
     if (is_keyless_script) {
-        /* No key to hash a slot from; route to the first master, same
+        /* No key to hash a slot from; route to the first primary, same
          * convention as OBJECT HELP / XGROUP HELP. */
-        node_idx = topo_first_master(w);
+        node_idx = topo_first_primary(w);
     } else {
         int slot = key_slot(kp[0], kl[0]);
         for (int i = 1; i < nkeys; i++) {

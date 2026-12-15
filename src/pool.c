@@ -37,7 +37,7 @@ static void pool_stats_handoff(ConnPool *p, ClientConn *client) {
 }
 
 /* ── connection pool ────────────────────────────────────────────────── */
-/* The node p connects to: a master in topo.nodes, or a replica's. */
+/* The node p connects to: a primary in topo.nodes, or a replica's. */
 const ClusterNode *pool_node(const Worker *w, const ConnPool *p) {
     return p->replica ? &w->topo.replicas[p->node_idx].node : &w->topo.nodes[p->node_idx];
 }
