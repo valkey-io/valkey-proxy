@@ -66,12 +66,33 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Build proxy and test runner
         run: make -j4 valkey-proxy run-test
-      - name: Start Valkey cluster (3 masters + 3 replicas)
+      - name: Start Valkey cluster (3 primaries + 3 replicas)
+        id: cluster
         run: tools/ci/integration.sh cluster
-      - name: Start proxies
-        run: tools/ci/integration.sh proxies
-      - name: Run integration tests
-        run: tools/ci/integration.sh test
+      # One step per test group, each against freshly started proxies; each
+      # ends with its Passed / Failed counts. They all run once the cluster
+      # is up, whichever of them fails.
+      - name: "Step 1: default tests (base)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base
+      - name: "Step 2: --cluster tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test cluster
+      - name: "Step 3: --reported tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test reported
+      - name: "Step 4: replica tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test replica
+      - name: "Step 5: proxy-config tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test proxy-config
+      - name: Module tests (bloomfilter / json / search)
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test modules
+      - name: Test summary
+        if: always()
+        run: tools/ci/integration.sh summary
       - name: Stop
         if: always()
         run: tools/ci/integration.sh stop
@@ -91,8 +112,8 @@ jobs:
   # LeakSanitizer (make SANITIZER=address): fails on any memory leak or
   # memory error the proxies hit while serving the suites. Leaks are
   # reported when the proxies exit, so they are stopped with SIGTERM.
-  sanitizer:
-    name: sanitizer (address + leak)
+  test-sanitizer-address:
+    name: test-sanitizer-address
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -105,15 +126,36 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Build proxy (SANITIZER=address) and test runner
         run: make -j4 SANITIZER=address valkey-proxy run-test
-      - name: Start Valkey cluster (3 masters + 3 replicas)
+      - name: Start Valkey cluster (3 primaries + 3 replicas)
+        id: cluster
         run: tools/ci/integration.sh cluster
-      - name: Start proxies
-        run: tools/ci/integration.sh proxies
-      - name: Run integration tests
-        run: tools/ci/integration.sh test
+      # One step per test group, each against freshly started proxies; each
+      # ends with its Passed / Failed counts. They all run once the cluster
+      # is up, whichever of them fails.
+      - name: "Step 1: default tests (base)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base
+      - name: "Step 2: --cluster tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test cluster
+      - name: "Step 3: --reported tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test reported
+      - name: "Step 4: replica tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test replica
+      - name: "Step 5: proxy-config tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test proxy-config
+      - name: Module tests (bloomfilter / json / search)
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test modules
       - name: Check for leaks and memory errors
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: tools/ci/integration.sh sanitizer
+      - name: Test summary
+        if: always()
+        run: tools/ci/integration.sh summary
       - name: Stop
         if: always()
         run: tools/ci/integration.sh stop

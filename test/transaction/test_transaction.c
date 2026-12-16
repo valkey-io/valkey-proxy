@@ -314,38 +314,53 @@ void run_transaction_tests(const char *host, int port, int *pass, int *fail) {
         CHECK(okc == NTX, msg, pass, fail);
     }
 
-    /* ── as a real ACL user: runs on the user's own connection ─────────── */
-    if (g_test_acl_user) {
-        int fa = proxy_connect(host, port);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 3, "AUTH", g_test_acl_user, g_test_acl_pass);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "v");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "ACL");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
-        CHECK(!strncmp(raw, "-EXECABORT", 10), "ACL user: ACL inside MULTI aborts the transaction", pass, fail);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "v");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
-        CHECK(!strcmp(raw, "*2\r\n+OK\r\n$1\r\nv\r\n"), "ACL user: WATCH / MULTI / SET / GET / EXEC", pass, fail);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
-        resp_send_raw_reply(fd2, raw, sizeof(raw), 3, "SET", K("k"), "acl-other");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "w");
-        resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
-        CHECK(!strcmp(raw, "*-1\r\n"), "ACL user: WATCH abort answers nil", pass, fail);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
-        CHECK(!strcmp(raw, "$1\r\nv\r\n"), "ACL user: still usable after the transactions", pass, fail);
-        resp_send_raw_reply(fa, raw, sizeof(raw), 2, "DEL", K("acl"));
-        close(fa);
-    } else {
-        SKIP("transactions as a real ACL user");
-    }
-
     resp_send_raw_reply(fd, raw, sizeof(raw), 7, "DEL", K("foo"), K("bar"), K("a"), K("k"), K("big"), K("n"));
     close(fd);
+    close(fd2);
+}
+
+/* The transaction tests that need run-test's --cluster: a real ACL user,
+ * created on the backend by test/acl/acl_fixture.c (run-test --group=cluster). */
+void run_transaction_cluster_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== Transaction Tests (--cluster) ===\n");
+
+    /* ── as a real ACL user: runs on the user's own connection ─────────── */
+    if (!g_test_acl_user) {
+        SKIP("transactions as a real ACL user");
+        return;
+    }
+    int fd2 = proxy_connect(host, port);
+    if (fd2 < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    char raw[65536];
+    int fa = proxy_connect(host, port);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 3, "AUTH", g_test_acl_user, g_test_acl_pass);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "v");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "ACL");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strncmp(raw, "-EXECABORT", 10), "ACL user: ACL inside MULTI aborts the transaction", pass, fail);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "v");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strcmp(raw, "*2\r\n+OK\r\n$1\r\nv\r\n"), "ACL user: WATCH / MULTI / SET / GET / EXEC", pass, fail);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "WATCH", K("k"));
+    resp_send_raw_reply(fd2, raw, sizeof(raw), 3, "SET", K("k"), "acl-other");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 3, "SET", K("acl"), "w");
+    resp_send_raw_reply(fa, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strcmp(raw, "*-1\r\n"), "ACL user: WATCH abort answers nil", pass, fail);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "GET", K("acl"));
+    CHECK(!strcmp(raw, "$1\r\nv\r\n"), "ACL user: still usable after the transactions", pass, fail);
+    resp_send_raw_reply(fa, raw, sizeof(raw), 2, "DEL", K("acl"));
+    close(fa);
+    resp_send_raw_reply(fd2, raw, sizeof(raw), 2, "DEL", K("k"));
     close(fd2);
 }

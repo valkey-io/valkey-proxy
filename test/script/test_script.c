@@ -178,6 +178,21 @@ void run_script_tests(const char *host, int port, int *pass, int *fail) {
 
     proxy_cmd(fd, r, sizeof(r), 3, "SCRIPT", "FLUSH", "SYNC");
     CHECK(strcmp(r, "+OK") == 0, "SCRIPT FLUSH SYNC: returns +OK", pass, fail);
+    close(fd);
+}
+
+/* SCRIPT LOAD / FLUSH checked on every node, replicas included: needs
+ * run-test's --cluster and a cluster with replicas (run-test --group=replica). */
+void run_script_replica_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== Script Tests (replicas) ===\n");
+
+    int fd = proxy_connect(host, port);
+    if (fd < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    char r[512];
 
     /* ── SCRIPT LOAD / FLUSH reach every primary and every replica ───── */
     {
@@ -201,4 +216,5 @@ void run_script_tests(const char *host, int port, int *pass, int *fail) {
                   pass, fail);
         }
     }
+    close(fd);
 }

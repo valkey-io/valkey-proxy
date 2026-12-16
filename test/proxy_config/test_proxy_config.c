@@ -189,6 +189,33 @@ void run_proxy_config_tests(const char *host, int port, int *pass, int *fail) {
               strstr(big, "CONFIG HELP"),
           "PROXY HELP: lists the CONFIG subcommands (not restricted)", pass, fail);
 
+    free(big);
+    close(fd);
+}
+
+/* PROXY CONFIG as the users proxy.conf allows (proxy-config-admin-users
+ * tc-proxy-acl, proxy-config-readonly-users tc-proxy-acl-ro), and the CONFIG
+ * passthrough their admin turns on: needs run-test's --cluster for the users
+ * and a proxy started with those lists (run-test --group=proxy-config). */
+void run_proxy_config_admin_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== PROXY CONFIG Tests (proxy-config users) ===\n");
+
+    int fd = proxy_connect(host, port);
+    if (fd < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    char r[512];
+    const int cap = 1 << 16;
+    char *big = malloc((size_t)cap);
+    if (!big) {
+        close(fd);
+        (*fail)++;
+        return;
+    }
+    int n;
+
     if (!g_test_acl_user) {
         SKIP("PROXY CONFIG as an authenticated ACL user");
         free(big);
@@ -573,6 +600,86 @@ void run_proxy_config_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 2, "CONFIG", "RESETSTAT");
     CHECK(strcmp(r, "-ERR unsupport command") == 0, "CONFIG RESETSTAT: still unsupported", pass, fail);
 
+    /* a transaction is bound to one node, CONFIG to every primary */
+    proxy_cmd(fd, r, sizeof(r), 1, "MULTI");
+    proxy_cmd(fd, r, sizeof(r), 3, "CONFIG", "GET", "maxmemory-policy");
+    CHECK(strcmp(r, "-ERR Command not allowed inside a transaction") == 0, "CONFIG GET inside MULTI: refused", pass,
+          fail);
+    proxy_cmd(fd, r, sizeof(r), 1, "EXEC");
+    CHECK(strncmp(r, "-EXECABORT", 10) == 0, "EXEC after CONFIG inside MULTI: -EXECABORT", pass, fail);
+
+    /* RESP3: the pairs come back as a map */
+    {
+        int f3 = proxy_connect(host, port);
+        n = resp_send_raw_reply(f3, big, cap, 5, "HELLO", "3", "AUTH", g_test_acl_user, g_test_acl_pass);
+        n = resp_send_raw_reply(f3, big, cap, 3, "CONFIG", "GET", "maxmemory-policy");
+        CHECK(n > 0 && !strncmp(big, "%1\r\n", 4) && strstr(big, "maxmemory-policy"),
+              "CONFIG GET over RESP3: a one-entry map", pass, fail);
+        close(f3);
+    }
+
+    snprintf(val, sizeof(val), "%d", orig_cce);
+    proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "config-command-enable", val);
+    CHECK(strcmp(r, "+OK") == 0 && proxy_config_get_int(fd, "config-command-enable") == orig_cce,
+          "SET config-command-enable: original value restored", pass, fail);
+
+    /* ── put everything back ──────────────────────────────────────────── */
+    char s1[16], s2[16], s3[16], s4[16];
+    snprintf(s1, sizeof(s1), "%d", orig_inflight);
+    snprintf(s2, sizeof(s2), "%d", orig_refresh);
+    snprintf(s3, sizeof(s3), "%d", orig_bmin);
+    snprintf(s4, sizeof(s4), "%d", orig_bmax);
+    proxy_cmd(fd, r, sizeof(r), 11, "PROXY", "CONFIG", "SET", "max-pipeline-inflight", s1,
+              "cluster-refresh-interval-ms", s2, "max-blocking-connection", s4, "min-blocking-connection", s3);
+    CHECK(strcmp(r, "+OK") == 0 && proxy_config_get_int(fd, "max-pipeline-inflight") == orig_inflight &&
+              proxy_config_get_int(fd, "max-blocking-connection") == orig_bmax &&
+              proxy_config_get_int(fd, "min-blocking-connection") == orig_bmin,
+          "SET: original values restored", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:pcfg:k");
+
+    free(big);
+    close(fd);
+}
+
+/* CONFIG reaching the replicas: SET on every node, a replica that differs
+ * seen by GET. Needs run-test's --cluster, a cluster with replicas and the
+ * admin user of run_proxy_config_admin_tests() to turn CONFIG on
+ * (run-test --group=replica). */
+void run_proxy_config_replica_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== PROXY CONFIG Tests (replicas) ===\n");
+
+    if (!g_test_acl_user) {
+        SKIP("CONFIG on replicas");
+        return;
+    }
+    int fd = proxy_connect(host, port);
+    if (fd < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    char r[512];
+    const int cap = 1 << 16;
+    char *big = malloc((size_t)cap);
+    if (!big) {
+        close(fd);
+        (*fail)++;
+        return;
+    }
+    int n;
+
+    /* CONFIG goes through only with config-command-enable 1, which only an
+     * admin of proxy.conf can set: turned on here, put back at the end. */
+    proxy_cmd(fd, r, sizeof(r), 3, "AUTH", g_test_acl_user, g_test_acl_pass);
+    int orig_cce = proxy_config_get_int(fd, "config-command-enable");
+    proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "config-command-enable", "1");
+    if (strcmp(r, "+OK") != 0) {
+        printf("  [SKIP] CONFIG on replicas (start the proxy with \"proxy-config-admin-users %s\")\n", g_test_acl_user);
+        free(big);
+        close(fd);
+        return;
+    }
+
     /* replicas get CONFIG too: SET reaches every node, and a replica that
      * differs makes GET disagree. slowlog-max-len is changed only briefly
      * and put back. */
@@ -615,43 +722,9 @@ void run_proxy_config_tests(const char *host, int port, int *pass, int *fail) {
         }
     }
 
-    /* a transaction is bound to one node, CONFIG to every primary */
-    proxy_cmd(fd, r, sizeof(r), 1, "MULTI");
-    proxy_cmd(fd, r, sizeof(r), 3, "CONFIG", "GET", "maxmemory-policy");
-    CHECK(strcmp(r, "-ERR Command not allowed inside a transaction") == 0, "CONFIG GET inside MULTI: refused", pass,
-          fail);
-    proxy_cmd(fd, r, sizeof(r), 1, "EXEC");
-    CHECK(strncmp(r, "-EXECABORT", 10) == 0, "EXEC after CONFIG inside MULTI: -EXECABORT", pass, fail);
-
-    /* RESP3: the pairs come back as a map */
-    {
-        int f3 = proxy_connect(host, port);
-        n = resp_send_raw_reply(f3, big, cap, 5, "HELLO", "3", "AUTH", g_test_acl_user, g_test_acl_pass);
-        n = resp_send_raw_reply(f3, big, cap, 3, "CONFIG", "GET", "maxmemory-policy");
-        CHECK(n > 0 && !strncmp(big, "%1\r\n", 4) && strstr(big, "maxmemory-policy"),
-              "CONFIG GET over RESP3: a one-entry map", pass, fail);
-        close(f3);
-    }
-
+    char val[16];
     snprintf(val, sizeof(val), "%d", orig_cce);
     proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "config-command-enable", val);
-    CHECK(strcmp(r, "+OK") == 0 && proxy_config_get_int(fd, "config-command-enable") == orig_cce,
-          "SET config-command-enable: original value restored", pass, fail);
-
-    /* ── put everything back ──────────────────────────────────────────── */
-    char s1[16], s2[16], s3[16], s4[16];
-    snprintf(s1, sizeof(s1), "%d", orig_inflight);
-    snprintf(s2, sizeof(s2), "%d", orig_refresh);
-    snprintf(s3, sizeof(s3), "%d", orig_bmin);
-    snprintf(s4, sizeof(s4), "%d", orig_bmax);
-    proxy_cmd(fd, r, sizeof(r), 11, "PROXY", "CONFIG", "SET", "max-pipeline-inflight", s1,
-              "cluster-refresh-interval-ms", s2, "max-blocking-connection", s4, "min-blocking-connection", s3);
-    CHECK(strcmp(r, "+OK") == 0 && proxy_config_get_int(fd, "max-pipeline-inflight") == orig_inflight &&
-              proxy_config_get_int(fd, "max-blocking-connection") == orig_bmax &&
-              proxy_config_get_int(fd, "min-blocking-connection") == orig_bmin,
-          "SET: original values restored", pass, fail);
-    proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:pcfg:k");
-
     free(big);
     close(fd);
 }

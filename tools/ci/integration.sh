@@ -1,20 +1,33 @@
 #!/usr/bin/env bash
 # Bring up a local Valkey cluster plus two valkey-proxy instances and run the
 # integration test suites against them. Used by .github/workflows/ci.yml and
-# meant to be run the same way locally (see README "Continuous integration").
+# meant to be run the same way locally (see README "Test groups (--group) and
+# CI steps").
 #
 # Usage: tools/ci/integration.sh <command>
 #   cluster   start NODES valkey-server processes (cluster mode, modules
 #             loaded when MODULE_DIR has them) and create the cluster
 #   proxies   start the main proxy (PROXY_PORT) and the "reported identity"
 #             proxy (REPORTED_PORT)
-#   test      run the default suites (+ --cluster/--reported), then the
-#             module suites (bloomfilter / json / search)
+#   test <step>
+#             start both proxies, run one step of the tests against them,
+#             stop them (SIGTERM) and print the step's passed / failed counts
+#             (also kept for "summary"); a sanitizer build also fails the
+#             step on a report its proxies wrote. The steps, in CI's order:
+#               base          the default suites' tests that need only the proxy
+#               cluster       the ones that need --cluster
+#               reported      the ones that need --reported
+#               replica       the ones that need replicas
+#               proxy-config  the ones that need proxy-config-*-users
+#               modules       the module suites (bloomfilter / json / search)
+#             "test" alone runs every step
+#   summary   print the table of every step run so far (and add it to the
+#             GitHub job summary)
 #   sanitizer stop the proxies with SIGTERM and fail if a sanitizer build
 #             (make SANITIZER=...) reported leaks or memory errors
 #   stop      shut everything down
-#   all       cluster + proxies + test (+ sanitizer when ./valkey-proxy is a
-#             sanitizer build), always followed by stop
+#   all       cluster + test (+ sanitizer when ./valkey-proxy is a sanitizer
+#             build) + summary, always followed by stop
 #
 # Needs: valkey-server and valkey-cli on PATH (or VALKEY_SERVER/VALKEY_CLI),
 # ./valkey-proxy and ./run-test already built (make && make test).
@@ -39,6 +52,8 @@ MODULE_SUITES="${MODULE_SUITES-bloomfilter json search}"
 # would hang the run forever; cap each run-test invocation instead.
 TEST_TIMEOUT="${TEST_TIMEOUT:-600}"
 SAN_DIR="$CI_DIR/sanitizer"
+SUMMARY="$CI_DIR/summary.tsv"
+STEPS="base cluster reported replica proxy-config modules"
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -65,6 +80,7 @@ module_conf() {
 
 start_cluster() {
     mkdir -p "$CI_DIR"
+    rm -rf "$SAN_DIR" "$SUMMARY" # left by an earlier run
     local mods addrs="" i port dir
     mods="$(module_conf)"
     if [ -n "$mods" ]; then log "modules:" && echo "$mods"; else log "no modules found in $MODULE_DIR"; fi
@@ -136,7 +152,6 @@ EOF
 
 start_proxies() {
     mkdir -p "$CI_DIR"
-    rm -rf "$SAN_DIR" # reports of an earlier run
     # The users run-test --cluster creates (test/acl/acl_fixture.c), for the
     # PROXY CONFIG suite.
     start_proxy "$PROXY_PORT" "proxy-config-admin-users     tc-proxy-acl
@@ -146,47 +161,130 @@ reported-role     replica
 reported-modules  search:10002,json"
 }
 
-run_tests() {
-    local rc=0 s args=""
-    # stdbuf: line-buffered output so a hang shows the last test that ran
-    log "default suites"
-    timeout "$TEST_TIMEOUT" stdbuf -oL "$ROOT/run-test" -h="$HOST" -p="$PROXY_PORT" \
-        --cluster="$HOST:$BASE_PORT" --reported="$HOST:$REPORTED_PORT" 2>&1 |
-        tee "$CI_DIR/run-test-default.log" || rc=1
-    for s in $MODULE_SUITES; do args="$args --$s"; done
-    if [ -n "$args" ]; then
-        log "module suites:$args"
-        # shellcheck disable=SC2086
-        timeout "$TEST_TIMEOUT" stdbuf -oL "$ROOT/run-test" -h="$HOST" -p="$PROXY_PORT" $args 2>&1 |
-            tee "$CI_DIR/run-test-modules.log" || rc=1
+# run-test's arguments for one step (empty for modules without MODULE_SUITES)
+step_args() {
+    local s args=""
+    case "$1" in
+    base) echo "--group=base" ;;
+    cluster) echo "--group=cluster --cluster=$HOST:$BASE_PORT" ;;
+    reported) echo "--group=reported --reported=$HOST:$REPORTED_PORT" ;;
+    replica) echo "--group=replica --cluster=$HOST:$BASE_PORT" ;;
+    proxy-config) echo "--group=proxy-config --cluster=$HOST:$BASE_PORT" ;;
+    modules)
+        for s in $MODULE_SUITES; do args="$args --$s"; done
+        echo "$args"
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+# One step: fresh proxies (so every step starts on a proxy that has never
+# negotiated RESP3, see README "RESP3 ordering note"), run-test, proxies
+# stopped, counts printed and kept in SUMMARY.
+run_step() {
+    local step=$1 args logf rc=0 port passed failed skipped reports before
+    if ! args="$(step_args "$step")"; then
+        echo "error: unknown step '$step' (steps: $STEPS)" >&2
+        return 2
     fi
+    if [ "$step" = modules ] && [ -z "$args" ]; then
+        log "step $step: MODULE_SUITES is empty, nothing to run"
+        return 0
+    fi
+    logf="$CI_DIR/run-test-$step.log"
+    before="$(ls "$SAN_DIR" 2>/dev/null | sort || true)"
+    start_proxies
+    log "step $step: run-test$([ -n "$args" ] && echo " $args")"
+    # stdbuf: line-buffered output so a hang shows the last test that ran
+    # shellcheck disable=SC2086
+    timeout "$TEST_TIMEOUT" stdbuf -oL "$ROOT/run-test" -h="$HOST" -p="$PROXY_PORT" $args 2>&1 |
+        tee "$logf" || rc=1
     # A proxy that died mid-run would otherwise only show up as failed tests.
-    for s in "$PROXY_PORT" "$REPORTED_PORT"; do
-        if ! kill -0 "$(cat "$CI_DIR/proxy-$s.pid")" 2>/dev/null; then
-            echo "error: valkey-proxy on port $s is no longer running (see $CI_DIR/proxy-$s.log)" >&2
+    for port in "$PROXY_PORT" "$REPORTED_PORT"; do
+        if ! running "$(cat "$CI_DIR/proxy-$port.pid")"; then
+            echo "error: valkey-proxy on port $port is no longer running (see $CI_DIR/proxy-$port.log)" >&2
             rc=1
         fi
     done
+    stop_proxies || rc=1
+    # The sanitizer reports this step's proxies wrote on their way out.
+    reports="$(comm -13 <(echo "$before") <(ls "$SAN_DIR" 2>/dev/null | sort || true) | sed '/^$/d' | wc -l)"
+    if [ "$reports" -gt 0 ]; then
+        echo "error: step $step: sanitizer reported leaks or memory errors ($reports report(s) in $SAN_DIR)" >&2
+        rc=1
+    fi
+    passed="$(sed -n 's/^Total: Passed: \([0-9]*\), Failed: \([0-9]*\)$/\1/p' "$logf")"
+    failed="$(sed -n 's/^Total: Passed: \([0-9]*\), Failed: \([0-9]*\)$/\2/p' "$logf")"
+    skipped="$(grep -c '\[SKIP\]' "$logf" || true)"
+    if [ -z "$passed" ]; then
+        passed="?"
+        failed="?"
+        rc=1
+        echo "error: step $step: run-test printed no Total line (timed out or crashed?)" >&2
+    fi
+    [ "$failed" != 0 ] && rc=1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$step" "$passed" "$failed" "$skipped" "$([ $rc = 0 ] && echo ok || echo FAILED)" \
+        >>"$SUMMARY"
+    echo "========================================"
+    echo "Step $step: Passed: $passed, Failed: $failed, Skipped: $skipped$([ "$reports" -gt 0 ] && echo ", sanitizer reports: $reports")"
+    echo "========================================"
     return $rc
 }
 
-# True while pid runs. A proxy started by an earlier CI step is no longer
-# our child and, in a container whose init doesn't reap, stays a zombie
-# after it exits: kill -0 alone would still see it.
+run_tests() {
+    local rc=0 step
+    if [ $# -gt 0 ]; then
+        for step in "$@"; do run_step "$step" || rc=1; done
+    else
+        for step in $STEPS; do run_step "$step" || rc=1; done
+    fi
+    return $rc
+}
+
+# The table of the steps run so far, in the log and, on GitHub Actions, in
+# the job's summary page.
+print_summary() {
+    local table
+    [ -s "$SUMMARY" ] || {
+        log "no test step has run"
+        return 0
+    }
+    table="$(
+        echo "| Step | Passed | Failed | Skipped | Result |"
+        echo "|---|---:|---:|---:|---|"
+        awk -F'\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5 }' "$SUMMARY"
+        awk -F'\t' '$2 ~ /^[0-9]+$/ { p += $2; f += $3; s += $4 } END { printf "| **total** | %d | %d | %d | |\n", p, f, s }' "$SUMMARY"
+    )"
+    echo "$table"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            echo "### Integration tests"
+            echo
+            echo "$table"
+        } >>"$GITHUB_STEP_SUMMARY"
+    fi
+}
+
+# True while pid runs. An exited proxy stays a zombie until it is reaped
+# (never, for one an earlier CI step started in a container whose init
+# doesn't reap): kill -0 alone would still see it. One this shell started
+# is reaped by it at any moment, so /proc/<pid>/stat may vanish between
+# kill -0 and reading it: that too means it's gone.
 running() {
-    local st=""
+    local st
     kill -0 "$1" 2>/dev/null || return 1
-    [ -r "/proc/$1/stat" ] && read -r _ _ st _ <"/proc/$1/stat"
-    [ "$st" != Z ]
+    [ -d /proc/self ] || return 0 # no procfs (macOS): kill -0 is all there is
+    st="$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)" || return 1
+    [ -n "$st" ] && [ "$st" != Z ]
 }
 
 is_sanitizer_build() {
     ldd "$ROOT/valkey-proxy" 2>/dev/null | grep -qE 'lib(a|l|ub|t)san'
 }
 
-# LeakSanitizer only runs when the proxy exits normally, so stop the proxies
-# with SIGTERM and wait for them before looking at the reports.
-check_sanitizer() {
+# Stops the proxies with SIGTERM and waits for them: LeakSanitizer only
+# runs when the proxy exits normally. Fails if one doesn't exit in 30s.
+stop_proxies() {
     local f pid rc=0
     for f in "$CI_DIR"/proxy-*.pid; do
         [ -f "$f" ] || continue
@@ -201,6 +299,14 @@ check_sanitizer() {
             rc=1
         fi
     done
+    return $rc
+}
+
+# Fails if a sanitizer build (make SANITIZER=...) of the proxies wrote any
+# report, in any step: stops the ones still running first.
+check_sanitizer() {
+    local f rc=0
+    stop_proxies || rc=1
     if ls "$SAN_DIR"/proxy-* >/dev/null 2>&1; then
         for f in "$SAN_DIR"/proxy-*; do
             log "sanitizer report: $f"
@@ -225,20 +331,24 @@ stop_all() {
 case "${1:-}" in
 cluster) start_cluster ;;
 proxies) start_proxies ;;
-test) run_tests ;;
+test)
+    shift
+    run_tests "$@"
+    ;;
+summary) print_summary ;;
 sanitizer) check_sanitizer ;;
 stop) stop_all ;;
 all)
     trap stop_all EXIT
     start_cluster
-    start_proxies
     rc=0
     run_tests || rc=1
     if is_sanitizer_build; then check_sanitizer || rc=1; fi
+    print_summary
     exit $rc
     ;;
 *)
-    sed -n '2,24p' "$0" >&2
+    sed -n '2,35p' "$0" >&2
     exit 2
     ;;
 esac

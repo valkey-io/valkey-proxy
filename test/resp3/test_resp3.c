@@ -120,22 +120,6 @@ static void run_resp3_subscriber_any_cmd_tests(const char *host, int port, int *
     /* ── fan-out commands are aggregated over every primary: the same
      * answer a client that isn't subscribed gets ── */
     {
-        /* With --cluster, one more subscriber on every primary, straight to
-         * the node: only the aggregate over all of them counts them all. */
-        int direct[16], ndirect = 0;
-        for (int i = 0; i < test_cluster_node_count() && ndirect < 16; i++) {
-            int nport, replica;
-            const char *nh = test_cluster_node(i, &nport, &replica);
-            if (replica) continue;
-            int fd = proxy_connect(nh, nport);
-            if (fd < 0) continue;
-            any_set_timeout(fd);
-            n = resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SUBSCRIBE", ANY_CHAN);
-            if (n > 0)
-                direct[ndirect++] = fd;
-            else
-                close(fd);
-        }
         int plain = proxy_connect(host, port);
         any_set_timeout(plain);
         resp_send_raw_reply(plain, raw, sizeof(raw), 2, "HELLO", "3");
@@ -144,19 +128,10 @@ static void run_resp3_subscriber_any_cmd_tests(const char *host, int port, int *
         int got = resp_send_raw_reply(s, raw, sizeof(raw), 3, "PUBSUB", "NUMSUB", ANY_CHAN);
         CHECK(n > 0 && got == n && !memcmp(raw, want, (size_t)n),
               "RESP3 subscriber: PUBSUB NUMSUB is the aggregate a plain client gets", pass, fail);
-        if (ndirect > 0) {
-            char cnt[32];
-            snprintf(cnt, sizeof(cnt), ":%d\r\n", ndirect + 1);
-            CHECK(got > 0 && strstr(raw, cnt), "RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary",
-                  pass, fail);
-        } else {
-            SKIP("RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary");
-        }
         n = resp_send_raw_reply(plain, want, sizeof(want), 1, "DBSIZE");
         got = resp_send_raw_reply(s, raw, sizeof(raw), 1, "DBSIZE");
         CHECK(n > 0 && raw[0] == ':' && got == n && !memcmp(raw, want, (size_t)n),
               "RESP3 subscriber: DBSIZE is the cluster-wide sum", pass, fail);
-        for (int i = 0; i < ndirect; i++) close(direct[i]);
         if (plain >= 0) close(plain);
     }
 
@@ -427,60 +402,7 @@ void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
      * actually asks the backend and flips g_backend_resp3_active ─────────
      * for the rest of this process's life. A fresh connection, so the
      * "before" fd above (fd_before) is untouched by it. */
-    /* ── HELLO 2 AUTH as a real, read-only user (still pre-probe, RESP2):
-     * a SET coming back -NOPERM proves the client's business traffic moved
-     * onto its own ACL connections instead of the shared default-identity
-     * pools; a failed re-login must keep it there (atomic HELLO). ─────── */
-    if (g_test_acl_ro_user) {
-        int fdr = proxy_connect(host, port);
-        n = resp_send_raw_reply(fdr, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", g_test_acl_ro_user, g_test_acl_ro_pass,
-                                "SETNAME", "tc-ro");
-        CHECK(n > 0 && raw[0] == '*' && atoi(raw + 1) == 14, "HELLO 2 AUTH read-only user SETNAME: returns *14", pass,
-              fail);
-        proxy_cmd(fdr, r, sizeof(r), 2, "ACL", "WHOAMI");
-        CHECK(strcmp(r, g_test_acl_ro_user) == 0, "HELLO 2 AUTH read-only user: ACL WHOAMI", pass, fail);
-        proxy_cmd(fdr, r, sizeof(r), 2, "GET", "tc:resp3:k1");
-        CHECK(strcmp(r, "v1") == 0, "HELLO 2 AUTH read-only user: GET allowed", pass, fail);
-        proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "denied");
-        CHECK(strncmp(r, "-NOPERM", 7) == 0, "HELLO 2 AUTH read-only user: SET is -NOPERM (runs as that user)", pass,
-              fail);
-
-        n = resp_send_raw_reply(fdr, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", g_test_acl_user, "tc-wrong-pass",
-                                "SETNAME", "tc-other");
-        CHECK(n > 0 && strncmp(raw, "-WRONGPASS", 10) == 0, "HELLO 2 AUTH other user, wrong password: -WRONGPASS", pass,
-              fail);
-        proxy_cmd(fdr, r, sizeof(r), 2, "ACL", "WHOAMI");
-        CHECK(strcmp(r, g_test_acl_ro_user) == 0, "failed HELLO AUTH: read-only user kept", pass, fail);
-        proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "denied");
-        CHECK(strncmp(r, "-NOPERM", 7) == 0, "failed HELLO AUTH: still on the read-only user's connections", pass,
-              fail);
-        proxy_cmd(fdr, r, sizeof(r), 2, "CLIENT", "GETNAME");
-        CHECK(strcmp(r, "tc-ro") == 0, "failed HELLO AUTH: name unchanged", pass, fail);
-
-        /* Switching user in place: the old user's pinned conns are replaced. */
-        n = resp_send_raw_reply(fdr, raw, sizeof(raw), 5, "HELLO", "2", "AUTH", g_test_acl_user, g_test_acl_pass);
-        CHECK(n > 0 && raw[0] == '*', "HELLO 2 AUTH full user while logged in as read-only: *14", pass, fail);
-        proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "v1");
-        CHECK(strcmp(r, "+OK") == 0, "after switching to the full user: SET allowed", pass, fail);
-        close(fdr);
-    } else {
-        SKIP("HELLO 2 AUTH as a real read-only ACL user");
-    }
-
     printf("\n--- REAL HELLO 3 PROBE (flips process-wide RESP3 state) ---\n");
-    /* With a real user available, the first HELLO 3 of this run carries
-     * AUTH: on a fresh proxy that exercises the combined path, where the
-     * login's own "HELLO 3 AUTH ..." doubles as the process-wide probe. */
-    if (g_test_acl_user) {
-        int fdp = proxy_connect(host, port);
-        n = resp_send_raw_reply(fdp, raw, sizeof(raw), 5, "HELLO", "3", "AUTH", g_test_acl_user, g_test_acl_pass);
-        CHECK(n > 0 && raw[0] == '%' && atoi(raw + 1) == 7 && strstr(raw, "proto\r\n:3\r\n") != NULL,
-              "HELLO 3 AUTH as the first HELLO 3: login + RESP3 in one step, %7 map", pass, fail);
-        n = resp_send_raw_reply(fdp, raw, sizeof(raw), 2, "HGETALL", "tc:resp3:nosuchhash");
-        CHECK(n > 0 && strncmp(raw, "%0", 2) == 0, "HELLO 3 AUTH: replies on the ACL connection are native RESP3", pass,
-              fail);
-        close(fdp);
-    }
     int fd3 = proxy_connect(host, port);
     n = resp_send_raw_reply(fd3, raw, sizeof(raw), 2, "HELLO", "3");
     CHECK(n > 0 && raw[0] == '%' && atoi(raw + 1) == 7, "HELLO 3 (first plain HELLO 3): returns RESP3 %7 map", pass,
@@ -501,54 +423,6 @@ void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd3b, r, sizeof(r), 2, "CLIENT", "GETNAME");
     CHECK(strcmp(r, "tc-hello3") == 0, "HELLO 3 SETNAME: CLIENT GETNAME returns the name", pass, fail);
     close(fd3b);
-
-    /* ── HELLO 3 AUTH as a real non-default ACL user (needs run-test
-     * --cluster=..., see test/acl/acl_fixture.c). ────────────────────── */
-    const char *acl_user = g_test_acl_user;
-    const char *acl_pass = g_test_acl_pass;
-    if (acl_user) {
-        int fda = proxy_connect(host, port);
-        n = resp_send_raw_reply(fda, raw, sizeof(raw), 7, "HELLO", "3", "AUTH", acl_user, acl_pass, "SETNAME",
-                                "tc-acl");
-        CHECK(n > 0 && raw[0] == '%' && atoi(raw + 1) == 7, "HELLO 3 AUTH user pass SETNAME: returns RESP3 %7 map",
-              pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
-        CHECK(strcmp(r, acl_user) == 0, "HELLO 3 AUTH: ACL WHOAMI reports the new user", pass, fail);
-        n = resp_send_raw_reply(fda, raw, sizeof(raw), 2, "CLIENT", "INFO");
-        {
-            char want[128];
-            snprintf(want, sizeof(want), "user=%s ", acl_user);
-            CHECK(n > 0 && strstr(raw, want) != NULL && strstr(raw, "name=tc-acl ") != NULL &&
-                      strstr(raw, "resp=3") != NULL,
-                  "HELLO 3 AUTH: CLIENT INFO shows user, name and resp=3", pass, fail);
-        }
-        proxy_cmd(fda, r, sizeof(r), 3, "SET", "tc:resp3:acl", "v-acl");
-        CHECK(strcmp(r, "+OK") == 0, "HELLO 3 AUTH: SET via the ACL connection", pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "GET", "tc:resp3:acl");
-        CHECK(strcmp(r, "v-acl") == 0, "HELLO 3 AUTH: GET via the ACL connection", pass, fail);
-
-        /* Atomicity: a failed re-login keeps the current identity, name
-         * and protocol -- unlike a failed AUTH command. */
-        n = resp_send_raw_reply(fda, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", acl_user, "tc-wrong-pass", "SETNAME",
-                                "tc-other");
-        CHECK(n > 0 && strncmp(raw, "-WRONGPASS", 10) == 0, "HELLO 2 AUTH wrong password while logged in: -WRONGPASS",
-              pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
-        CHECK(strcmp(r, acl_user) == 0, "failed HELLO AUTH: previous user kept", pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "CLIENT", "GETNAME");
-        CHECK(strcmp(r, "tc-acl") == 0, "failed HELLO AUTH: name unchanged", pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "GET", "tc:resp3:acl");
-        CHECK(strcmp(r, "v-acl") == 0, "failed HELLO AUTH: ACL connection still usable", pass, fail);
-
-        n = resp_send_raw_reply(fda, raw, sizeof(raw), 5, "HELLO", "2", "AUTH", "default", "x");
-        CHECK(n > 0 && raw[0] == '*' && atoi(raw + 1) == 14, "HELLO 2 AUTH default: back to RESP2 *14", pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
-        CHECK(strcmp(r, "default") == 0, "HELLO 2 AUTH default: identity back to default", pass, fail);
-        proxy_cmd(fda, r, sizeof(r), 2, "DEL", "tc:resp3:acl");
-        close(fda);
-    } else {
-        SKIP("HELLO 3 AUTH as a real ACL user");
-    }
 
     /* ── RESP3 native passthrough: fd3 talks RESP3 now, backend replies
      * relayed verbatim, no downgrade applied ──────────────────────────── */
@@ -883,5 +757,156 @@ void run_resp3_tests(const char *host, int port, int *pass, int *fail) {
 
     close(fd_before);
     close(fd3);
+    close(fd2);
+}
+
+/* The RESP3 tests that need run-test's --cluster: HELLO ... AUTH as real
+ * ACL users (test/acl/acl_fixture.c), and a subscriber straight on every
+ * primary (run-test --group=cluster). Like run_resp3_tests(), best run on a
+ * freshly started proxy: the first HELLO 3 below is then the process-wide
+ * RESP3 probe. */
+void run_resp3_cluster_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== RESP3 Support Tests (--cluster) ===\n");
+
+    if (!g_test_acl_user) {
+        SKIP("HELLO 2 AUTH as a real read-only ACL user");
+        SKIP("HELLO 3 AUTH as a real ACL user");
+        SKIP("RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary");
+        return;
+    }
+    char raw[65536];
+    char r[1024];
+    int n;
+    int fd2 = proxy_connect(host, port);
+    if (fd2 < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    proxy_cmd(fd2, r, sizeof(r), 3, "SET", "tc:resp3:k1", "v1");
+
+    /* ── HELLO 2 AUTH as a real, read-only user (still pre-probe, RESP2):
+     * a SET coming back -NOPERM proves the client's business traffic moved
+     * onto its own ACL connections instead of the shared default-identity
+     * pools; a failed re-login must keep it there (atomic HELLO). ─────── */
+    int fdr = proxy_connect(host, port);
+    n = resp_send_raw_reply(fdr, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", g_test_acl_ro_user, g_test_acl_ro_pass,
+                            "SETNAME", "tc-ro");
+    CHECK(n > 0 && raw[0] == '*' && atoi(raw + 1) == 14, "HELLO 2 AUTH read-only user SETNAME: returns *14", pass,
+          fail);
+    proxy_cmd(fdr, r, sizeof(r), 2, "ACL", "WHOAMI");
+    CHECK(strcmp(r, g_test_acl_ro_user) == 0, "HELLO 2 AUTH read-only user: ACL WHOAMI", pass, fail);
+    proxy_cmd(fdr, r, sizeof(r), 2, "GET", "tc:resp3:k1");
+    CHECK(strcmp(r, "v1") == 0, "HELLO 2 AUTH read-only user: GET allowed", pass, fail);
+    proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "denied");
+    CHECK(strncmp(r, "-NOPERM", 7) == 0, "HELLO 2 AUTH read-only user: SET is -NOPERM (runs as that user)", pass, fail);
+
+    n = resp_send_raw_reply(fdr, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", g_test_acl_user, "tc-wrong-pass", "SETNAME",
+                            "tc-other");
+    CHECK(n > 0 && strncmp(raw, "-WRONGPASS", 10) == 0, "HELLO 2 AUTH other user, wrong password: -WRONGPASS", pass,
+          fail);
+    proxy_cmd(fdr, r, sizeof(r), 2, "ACL", "WHOAMI");
+    CHECK(strcmp(r, g_test_acl_ro_user) == 0, "failed HELLO AUTH: read-only user kept", pass, fail);
+    proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "denied");
+    CHECK(strncmp(r, "-NOPERM", 7) == 0, "failed HELLO AUTH: still on the read-only user's connections", pass, fail);
+    proxy_cmd(fdr, r, sizeof(r), 2, "CLIENT", "GETNAME");
+    CHECK(strcmp(r, "tc-ro") == 0, "failed HELLO AUTH: name unchanged", pass, fail);
+
+    /* Switching user in place: the old user's pinned conns are replaced. */
+    n = resp_send_raw_reply(fdr, raw, sizeof(raw), 5, "HELLO", "2", "AUTH", g_test_acl_user, g_test_acl_pass);
+    CHECK(n > 0 && raw[0] == '*', "HELLO 2 AUTH full user while logged in as read-only: *14", pass, fail);
+    proxy_cmd(fdr, r, sizeof(r), 3, "SET", "tc:resp3:k1", "v1");
+    CHECK(strcmp(r, "+OK") == 0, "after switching to the full user: SET allowed", pass, fail);
+    close(fdr);
+
+    printf("\n--- REAL HELLO 3 PROBE (flips process-wide RESP3 state) ---\n");
+    /* With a real user available, the first HELLO 3 of this run carries
+     * AUTH: on a fresh proxy that exercises the combined path, where the
+     * login's own "HELLO 3 AUTH ..." doubles as the process-wide probe. */
+    int fdp = proxy_connect(host, port);
+    n = resp_send_raw_reply(fdp, raw, sizeof(raw), 5, "HELLO", "3", "AUTH", g_test_acl_user, g_test_acl_pass);
+    CHECK(n > 0 && raw[0] == '%' && atoi(raw + 1) == 7 && strstr(raw, "proto\r\n:3\r\n") != NULL,
+          "HELLO 3 AUTH as the first HELLO 3: login + RESP3 in one step, %7 map", pass, fail);
+    n = resp_send_raw_reply(fdp, raw, sizeof(raw), 2, "HGETALL", "tc:resp3:nosuchhash");
+    CHECK(n > 0 && strncmp(raw, "%0", 2) == 0, "HELLO 3 AUTH: replies on the ACL connection are native RESP3", pass,
+          fail);
+    close(fdp);
+
+    /* ── HELLO 3 AUTH as a real non-default ACL user (see
+     * test/acl/acl_fixture.c). ──────────────────────────────────────── */
+    const char *acl_user = g_test_acl_user;
+    const char *acl_pass = g_test_acl_pass;
+    int fda = proxy_connect(host, port);
+    n = resp_send_raw_reply(fda, raw, sizeof(raw), 7, "HELLO", "3", "AUTH", acl_user, acl_pass, "SETNAME", "tc-acl");
+    CHECK(n > 0 && raw[0] == '%' && atoi(raw + 1) == 7, "HELLO 3 AUTH user pass SETNAME: returns RESP3 %7 map", pass,
+          fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
+    CHECK(strcmp(r, acl_user) == 0, "HELLO 3 AUTH: ACL WHOAMI reports the new user", pass, fail);
+    n = resp_send_raw_reply(fda, raw, sizeof(raw), 2, "CLIENT", "INFO");
+    {
+        char want[128];
+        snprintf(want, sizeof(want), "user=%s ", acl_user);
+        CHECK(n > 0 && strstr(raw, want) != NULL && strstr(raw, "name=tc-acl ") != NULL &&
+                  strstr(raw, "resp=3") != NULL,
+              "HELLO 3 AUTH: CLIENT INFO shows user, name and resp=3", pass, fail);
+    }
+    proxy_cmd(fda, r, sizeof(r), 3, "SET", "tc:resp3:acl", "v-acl");
+    CHECK(strcmp(r, "+OK") == 0, "HELLO 3 AUTH: SET via the ACL connection", pass, fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "GET", "tc:resp3:acl");
+    CHECK(strcmp(r, "v-acl") == 0, "HELLO 3 AUTH: GET via the ACL connection", pass, fail);
+
+    /* Atomicity: a failed re-login keeps the current identity, name
+     * and protocol -- unlike a failed AUTH command. */
+    n = resp_send_raw_reply(fda, raw, sizeof(raw), 7, "HELLO", "2", "AUTH", acl_user, "tc-wrong-pass", "SETNAME",
+                            "tc-other");
+    CHECK(n > 0 && strncmp(raw, "-WRONGPASS", 10) == 0, "HELLO 2 AUTH wrong password while logged in: -WRONGPASS", pass,
+          fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
+    CHECK(strcmp(r, acl_user) == 0, "failed HELLO AUTH: previous user kept", pass, fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "CLIENT", "GETNAME");
+    CHECK(strcmp(r, "tc-acl") == 0, "failed HELLO AUTH: name unchanged", pass, fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "GET", "tc:resp3:acl");
+    CHECK(strcmp(r, "v-acl") == 0, "failed HELLO AUTH: ACL connection still usable", pass, fail);
+
+    n = resp_send_raw_reply(fda, raw, sizeof(raw), 5, "HELLO", "2", "AUTH", "default", "x");
+    CHECK(n > 0 && raw[0] == '*' && atoi(raw + 1) == 14, "HELLO 2 AUTH default: back to RESP2 *14", pass, fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "ACL", "WHOAMI");
+    CHECK(strcmp(r, "default") == 0, "HELLO 2 AUTH default: identity back to default", pass, fail);
+    proxy_cmd(fda, r, sizeof(r), 2, "DEL", "tc:resp3:acl");
+    close(fda);
+
+    /* ── a RESP3 subscriber's PUBSUB NUMSUB is aggregated over every
+     * primary: one more subscriber on each, straight to the node, and only
+     * the sum over all of them counts them all ── */
+    {
+        int s = any_subscriber(host, port);
+        int direct[16], ndirect = 0;
+        for (int i = 0; i < test_cluster_node_count() && ndirect < 16; i++) {
+            int nport, replica;
+            const char *nh = test_cluster_node(i, &nport, &replica);
+            if (replica) continue;
+            int fd = proxy_connect(nh, nport);
+            if (fd < 0) continue;
+            any_set_timeout(fd);
+            n = resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SUBSCRIBE", ANY_CHAN);
+            if (n > 0)
+                direct[ndirect++] = fd;
+            else
+                close(fd);
+        }
+        if (s < 0 || ndirect == 0) {
+            SKIP("RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary");
+        } else {
+            char cnt[32];
+            snprintf(cnt, sizeof(cnt), ":%d\r\n", ndirect + 1);
+            int got = resp_send_raw_reply(s, raw, sizeof(raw), 3, "PUBSUB", "NUMSUB", ANY_CHAN);
+            CHECK(got > 0 && strstr(raw, cnt), "RESP3 subscriber: PUBSUB NUMSUB counts subscribers on every primary",
+                  pass, fail);
+        }
+        for (int i = 0; i < ndirect; i++) close(direct[i]);
+        if (s >= 0) close(s);
+    }
+
+    proxy_cmd(fd2, r, sizeof(r), 2, "DEL", "tc:resp3:k1");
     close(fd2);
 }
