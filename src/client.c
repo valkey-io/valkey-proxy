@@ -87,6 +87,12 @@ void client_reject_error(Worker *w, ClientConn *client, const char *msg) {
 }
 
 int client_buffer_cmd(Worker *w, ClientConn *client) {
+    int max_payload = __atomic_load_n(&g_config.max_multikey_payload, __ATOMIC_RELAXED);
+    if (client->total_cmd_len > max_payload) {
+        if (client->in_transaction) client->txn_dirty = 1;
+        client_reject_error(w, client, "command too large");
+        return -1;
+    }
     client->state = CS_BUFFERING_CMD;
     if (client->pbuf_cap < client->hbuf_len) {
         char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
@@ -1029,20 +1035,22 @@ static void client_process_input(Worker *w, ClientConn *client) {
 
     /* ── CS_BUFFERING_CMD: accumulate multi-key command ── */
     if (client->state == CS_BUFFERING_CMD) {
+        int max_payload = __atomic_load_n(&g_config.max_multikey_payload, __ATOMIC_RELAXED);
+        if (client->total_cmd_len > max_payload) {
+            /* pbuf may hold bytes read after the initial hbuf prefix. */
+            client->hbuf_len = client->pbuf_len;
+            if (client->in_transaction) client->txn_dirty = 1;
+            client_reject_error(w, client, "command too large");
+            return;
+        }
         /* Drain everything already buffered for this client fd in one go
          * (edge-triggered epoll won't re-notify for a burst that already
          * arrived just because our per-call cap didn't fully consume it). */
         int rlen;
         for (;;) {
-            if (client->pbuf_cap - client->pbuf_len < 4096) {
-                int nc = client->pbuf_cap ? client->pbuf_cap * 2 : 4096;
-                if (nc > g_config.max_multikey_payload) {
-                    client_send_error(w, client, "command too large");
-                    client->pbuf_len = 0;
-                    client->state = CS_READING_HDR;
-                    fd_watch(w, client->fd, EL_READABLE);
-                    return;
-                }
+            if (client->pbuf_cap - client->pbuf_len < 4096 && client->pbuf_cap < max_payload) {
+                long long grown = client->pbuf_cap ? (long long)client->pbuf_cap * 2 : 4096;
+                int nc = grown > max_payload ? max_payload : (int)grown;
                 char *tmp = realloc(client->pbuf, (size_t)nc);
                 if (!tmp) {
                     close_client(w, client);
@@ -1050,6 +1058,11 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 }
                 client->pbuf = tmp;
                 client->pbuf_cap = nc;
+            }
+            if (client->pbuf_len >= client->pbuf_cap) {
+                client_send_error(w, client, "protocol error");
+                close_client(w, client);
+                return;
             }
             ssize_t n =
                 client_read(client, client->pbuf + client->pbuf_len, (size_t)(client->pbuf_cap - client->pbuf_len));
@@ -1237,6 +1250,16 @@ static void client_process_input(Worker *w, ClientConn *client) {
      * MULTI: src/txn.c owns all of them, the multi=/watch= counters too. */
     if (pt == POOL_TRANSACTION || client->in_transaction) {
         txn_dispatch(w, client, cmd, key, keylen, argc);
+        return;
+    }
+
+    /* These paths keep the entire command in pbuf; the limit is on the
+     * command length, not the next allocation's doubled capacity. */
+    int max_payload = __atomic_load_n(&g_config.max_multikey_payload, __ATOMIC_RELAXED);
+    if (total_cmd_len > max_payload &&
+        (!strcmp(cmd, "AUTH") || (cls == CMD_CLASS_NO_SLOT && !strcmp(cmd, "PUBSUB")) || cls == CMD_CLASS_MULTI_KEY ||
+         (cls == CMD_CLASS_BLOCKING && strcmp(cmd, "WAIT") != 0 && strcmp(cmd, "WAITAOF") != 0))) {
+        client_reject_error(w, client, "command too large");
         return;
     }
 

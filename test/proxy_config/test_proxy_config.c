@@ -15,6 +15,8 @@
 #define ADMIN_LIST "proxy-config-admin-users"
 #define BOTH_LISTS "proxy-config-admin-users or proxy-config-readonly-users"
 
+void run_multikey_payload_tests(int admin_fd, const char *host, int port, int *pass, int *fail);
+
 static void sleep_ms(int ms) {
     struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
@@ -622,6 +624,8 @@ void run_proxy_config_admin_tests(const char *host, int port, int *pass, int *fa
     proxy_cmd(fd, r, sizeof(r), 5, "PROXY", "CONFIG", "SET", "config-command-enable", val);
     CHECK(strcmp(r, "+OK") == 0 && proxy_config_get_int(fd, "config-command-enable") == orig_cce,
           "SET config-command-enable: original value restored", pass, fail);
+
+    run_multikey_payload_tests(fd, host, port, pass, fail);
 
     /* ── put everything back ──────────────────────────────────────────── */
     char s1[16], s2[16], s3[16], s4[16];
