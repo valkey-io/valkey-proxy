@@ -87,6 +87,9 @@ jobs:
       - name: "Step 5: proxy-config tests"
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: tools/ci/integration.sh test proxy-config
+      - name: "Step 6: default tests, backend-multiplexing off (base-nomux)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base-nomux
       - name: Module tests (bloomfilter / json / search)
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: tools/ci/integration.sh test modules
@@ -147,6 +150,9 @@ jobs:
       - name: "Step 5: proxy-config tests"
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: tools/ci/integration.sh test proxy-config
+      - name: "Step 6: default tests, backend-multiplexing off (base-nomux)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base-nomux
       - name: Module tests (bloomfilter / json / search)
         if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
         run: tools/ci/integration.sh test modules
