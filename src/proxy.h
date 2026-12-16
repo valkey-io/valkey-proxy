@@ -284,6 +284,10 @@ struct ConnPool {
     pthread_mutex_t lock;
     ClientConn **wait_queue;
     int wait_len, wait_cap;
+    /* POOL_NORMAL: fan-out sub-requests waiting for a connection (see
+     * fanout_send_sub_pooled()), served before wait_queue. */
+    FanoutSub **sub_wait;
+    int sub_wait_len, sub_wait_cap;
     PoolStats stats;
 };
 
@@ -463,6 +467,10 @@ struct FanoutSub {
     char *cmd;
     int cmd_len;
     int redirects;
+    /* Waiting in this pool's sub_wait for a connection, to send cmd (after
+     * an ASKING when wait_asking is set); NULL otherwise. */
+    ConnPool *wait_pool;
+    int wait_asking;
 };
 
 struct FanoutCtx {
@@ -823,6 +831,9 @@ int pool_new_fd(Worker *w, ConnPool *p);
 PoolConn *pool_acquire_nb(Worker *w, ConnPool *p);
 void pool_enqueue_waiter(ConnPool *p, ClientConn *client);
 void pool_remove_waiter(ConnPool *p, ClientConn *client);
+int pool_enqueue_sub(ConnPool *p, FanoutSub *sub);
+void pool_remove_sub(ConnPool *p, FanoutSub *sub);
+void pool_kick_sub_waiters(Worker *w, ConnPool *p);
 void pool_release(Worker *w, PoolConn *c);
 void pool_destroy_conn(Worker *w, PoolConn *c);
 /* Brings this worker's pools in line with g_pool_min/g_pool_max after PROXY
@@ -976,6 +987,8 @@ int topo_all_primaries(Worker *w, int *out);
 void fanout_ctx_free(FanoutCtx *ctx);
 void handle_fanout_sub_readable(Worker *w, PoolConn *conn);
 void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx);
+void fanout_sub_resume(Worker *w, FanoutSub *sub, PoolConn *conn);
+void fanout_sub_abort(Worker *w, FanoutSub *sub);
 /* A multiplexed fan-out sub's reply (buf == NULL: it failed). */
 void fanout_sub_complete(Worker *w, FanoutSub *sub, const char *buf, int len, int backend_resp3);
 void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd);

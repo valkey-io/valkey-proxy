@@ -62,6 +62,7 @@ int topo_all_primaries(Worker *w, int *out) {
 }
 
 static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking);
+static void fanout_sub_fail(FanoutCtx *ctx, FanoutSub *sub);
 
 /* A -MOVED/-ASK in sub->rbuf, the reply to a sub sent over a POOL_NORMAL
  * connection (conn): resends the sub to the node it names (see
@@ -100,13 +101,8 @@ static int fanout_sub_redirect(Worker *w, FanoutSub *sub, PoolConn *conn) {
     sub->conn = NULL;
 
     sub->node_idx = target;
-    if (fanout_send_sub_pooled(w, sub, ctx->db, sub->cmd, sub->cmd_len, kind == REDIR_ASK) < 0) {
-        sub->error = 1;
-        sub->done = 1;
-        ctx->had_error = 1;
-        ctx->ndone++;
-        if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
-    }
+    if (fanout_send_sub_pooled(w, sub, ctx->db, sub->cmd, sub->cmd_len, kind == REDIR_ASK) < 0)
+        fanout_sub_abort(w, sub);
     return 1;
 }
 
@@ -1953,20 +1949,49 @@ static void fanout_sub_fail(FanoutCtx *ctx, FanoutSub *sub) {
     ctx->ndone++;
 }
 
+/* Counts sub as failed, and replies if it was the last one out. */
+void fanout_sub_abort(Worker *w, FanoutSub *sub) {
+    FanoutCtx *ctx = sub->ctx;
+    fanout_sub_fail(ctx, sub);
+    if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
+}
+
+static int fanout_sub_write(Worker *w, FanoutSub *sub, PoolConn *conn, const char *buf, int len, int asking);
+
 /* Sends buf as sub's request over a POOL_NORMAL connection to
  * sub->node_idx in db, preceded by an ASKING when asking is set (a -ASK
- * redirect; its reply is dropped, see conn->skip_replies). -1 if it
- * couldn't be sent: no connection free (fan-out never waits for one), or
- * out of memory. */
+ * redirect; its reply is dropped, see conn->skip_replies). When every
+ * connection of the pool is busy, the sub waits in the pool's sub_wait for
+ * the next one given back (see pool_release()), and goes out then from
+ * sub->cmd. -1 if it couldn't be sent nor queued (out of memory). */
 static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking) {
-    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
     /* An ACL client's subs run as its user, on its own connections. */
     if (sub->ctx->client && sub->ctx->client->acl_authenticated) return acl_send_sub(w, sub, buf, len, asking);
     DbGroup *grp = db_group_get(w, db);
     if (!grp) return -1;
     ConnPool *pool = &grp->node_pools[sub->node_idx].pools[POOL_NORMAL];
     PoolConn *conn = pool_acquire_nb(w, pool);
-    if (!conn) return -1;
+    if (!conn) {
+        /* Only a sub that kept its command can be sent later; queue it only
+         * while a connection is out, so one is sure to come back. */
+        if (!sub->cmd || buf != sub->cmd || pool->in_use == 0) return -1;
+        if (pool_enqueue_sub(pool, sub) < 0) return -1;
+        sub->wait_asking = asking;
+        return 0;
+    }
+    return fanout_sub_write(w, sub, conn, buf, len, asking);
+}
+
+/* conn, from sub's pool, was handed to sub, which was waiting for one. */
+void fanout_sub_resume(Worker *w, FanoutSub *sub, PoolConn *conn) {
+    sub->wait_pool = NULL;
+    if (fanout_sub_write(w, sub, conn, sub->cmd, sub->cmd_len, sub->wait_asking) < 0) fanout_sub_abort(w, sub);
+}
+
+/* Writes buf (after an ASKING when asking is set) on conn, a POOL_NORMAL
+ * connection checked out for sub. -1 (conn given back) on failure. */
+static int fanout_sub_write(Worker *w, FanoutSub *sub, PoolConn *conn, const char *buf, int len, int asking) {
+    static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
     conn->waiting_client = NULL;
     conn->fanout_sub = sub;
     sub->conn = conn;
@@ -2029,7 +2054,9 @@ static void fanout_dispatch_sub(Worker *w, FanoutCtx *ctx, int sub_idx, const ch
         if (mux_send_sub(w, sub, ctx->db, cmdbuf, cmdlen) < 0) fanout_sub_fail(ctx, sub);
         return;
     }
-    if (fanout_send_sub_pooled(w, sub, ctx->db, cmdbuf, cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
+    /* sub->cmd, so the sub can wait for a connection (see above). */
+    const char *buf = sub->cmd ? sub->cmd : cmdbuf;
+    if (fanout_send_sub_pooled(w, sub, ctx->db, buf, cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
 }
 
 static void fanout_route_single(Worker *w, ClientConn *client, int node_idx, int slot) {

@@ -237,9 +237,13 @@ The first five pools give each connection to one user at a time. At startup each
 if it's below `max`. A connection that is given back goes to the next waiting client, or becomes
 idle. Idle connections are never closed, so a pool doesn't shrink once it has grown.
 
-`POOL_NORMAL` serves one command at a time: a single-key command, or one node's part of a fan-out
-command. The connection is given back as soon as the reply has been read. When the pool is full, a
-single-key command waits for a free connection, while a fan-out command fails. With
+`POOL_NORMAL` serves one command at a time: a single-key command, or one piece of a fan-out command
+(a cross-slot multi-key command is split into one piece per slot). The connection is given back as
+soon as the reply has been read. When the pool is full, a single-key command waits for a free
+connection. A piece of a cross-slot multi-key command also waits (in `ConnPool.sub_wait`, served
+before waiting clients, see `fanout_send_sub_pooled()`), so a command with more slots on one node
+than `max-normal-connection` goes out a pool's worth at a time. A piece of a command sent to every
+primary (`DBSIZE`, `SCAN`, ...) fails instead. With
 `backend-multiplexing` on, these commands use `POOL_SHARED` instead, and `POOL_NORMAL` is only used
 for the rest (keyless commands, `HELP` subcommands, commands too large to buffer, ...).
 

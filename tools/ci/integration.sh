@@ -19,6 +19,8 @@
 #               reported      the ones that need --reported
 #               replica       the ones that need replicas
 #               proxy-config  the ones that need proxy-config-*-users
+#               base-nomux    base again, on proxies with backend-multiplexing
+#                             off (POOL_NORMAL connections instead of shared)
 #               modules       the module suites (bloomfilter / json / search)
 #             "test" alone runs every step
 #   summary   print the table of every step run so far (and add it to the
@@ -53,7 +55,7 @@ MODULE_SUITES="${MODULE_SUITES-bloomfilter json search}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-600}"
 SAN_DIR="$CI_DIR/sanitizer"
 SUMMARY="$CI_DIR/summary.tsv"
-STEPS="base cluster reported replica proxy-config modules"
+STEPS="base cluster reported replica proxy-config base-nomux modules"
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -150,22 +152,31 @@ EOF
     log "valkey-proxy listening on $HOST:$port"
 }
 
-start_proxies() {
+start_proxies() { # [extra config for both]
     mkdir -p "$CI_DIR"
     # The users run-test --cluster creates (test/acl/acl_fixture.c), for the
     # PROXY CONFIG suite.
     start_proxy "$PROXY_PORT" "proxy-config-admin-users     tc-proxy-acl
-proxy-config-readonly-users  tc-proxy-acl-ro"
+proxy-config-readonly-users  tc-proxy-acl-ro
+${1:-}"
     start_proxy "$REPORTED_PORT" "reported-version  8.0.2
 reported-role     replica
-reported-modules  search:10002,json"
+reported-modules  search:10002,json
+${1:-}"
+}
+
+# Extra proxy config for one step
+step_config() {
+    case "$1" in
+    base-nomux) echo "backend-multiplexing  no" ;;
+    esac
 }
 
 # run-test's arguments for one step (empty for modules without MODULE_SUITES)
 step_args() {
     local s args=""
     case "$1" in
-    base) echo "--group=base" ;;
+    base | base-nomux) echo "--group=base" ;;
     cluster) echo "--group=cluster --cluster=$HOST:$BASE_PORT" ;;
     reported) echo "--group=reported --reported=$HOST:$REPORTED_PORT" ;;
     replica) echo "--group=replica --cluster=$HOST:$BASE_PORT" ;;
@@ -193,7 +204,7 @@ run_step() {
     fi
     logf="$CI_DIR/run-test-$step.log"
     before="$(ls "$SAN_DIR" 2>/dev/null | sort || true)"
-    start_proxies
+    start_proxies "$(step_config "$step")"
     log "step $step: run-test$([ -n "$args" ] && echo " $args")"
     # stdbuf: line-buffered output so a hang shows the last test that ran
     # shellcheck disable=SC2086

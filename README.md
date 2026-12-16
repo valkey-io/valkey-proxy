@@ -202,8 +202,10 @@ counts:
 | 4 | `replica` | `--cluster`, a cluster with replicas | SCRIPT LOAD / FLUSH and CONFIG reaching the replicas |
 | 5 | `proxy-config` | `--cluster`, a proxy started with `proxy-config-admin-users tc-proxy-acl` and `proxy-config-readonly-users tc-proxy-acl-ro` | PROXY CONFIG as allowed users, and the CONFIG passthrough their admin turns on |
 
-The module suites run after them, in a step of their own. `tools/ci/integration.sh test <group>`
-(or `modules`) runs one step locally as CI does: it starts both proxies, runs the step, stops the
+Step 6 (`base-nomux`) runs the `base` group again, on proxies started with
+`backend-multiplexing no`, so single-key and fan-out commands go over `POOL_NORMAL` connections
+instead of the shared ones. The module suites run after them, in a step of their own.
+`tools/ci/integration.sh test <group>` (or `base-nomux`, `modules`) runs one step locally as CI does: it starts both proxies, runs the step, stops the
 proxies and prints `Step <group>: Passed: N, Failed: N, Skipped: N`; `tools/ci/integration.sh summary`
 prints the table of the steps run so far, which CI also adds to the job's summary page. Every step
 starts on fresh proxies, so each one runs on a proxy that has never negotiated RESP3 (see

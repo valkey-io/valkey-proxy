@@ -180,7 +180,8 @@ static int acl_wbuf_append(Worker *w, PoolConn *conn, const char *a, int alen, c
 /* Sends buf as sub's request on the client's own connection to sub's node
  * (a replica's when sub->replica), opening and logging it in first if
  * needed, preceded by an ASKING when asking is set. -1 if it couldn't be
- * sent: no connection free (fan-out never waits for one), or out of memory. */
+ * sent: no connection free (an ACL client's connection is its own, one per
+ * node, so nothing is queued for it), or out of memory. */
 int acl_send_sub(Worker *w, FanoutSub *sub, const char *buf, int len, int asking) {
     static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
     ClientConn *cl = sub->ctx->client;

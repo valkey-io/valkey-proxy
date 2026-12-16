@@ -36,6 +36,24 @@ static void pool_stats_handoff(ConnPool *p, ClientConn *client) {
     stat_max(&p->stats.wait_us_max, waited);
 }
 
+/* Hands c, checked out of p, to the fan-out sub that has waited longest in
+ * p->sub_wait. 0 if none is waiting. */
+static int pool_handoff_sub(Worker *w, ConnPool *p, PoolConn *c) {
+    if (p->sub_wait_len == 0) return 0;
+    FanoutSub *sub = p->sub_wait[0];
+    memmove(p->sub_wait, p->sub_wait + 1, (size_t)(p->sub_wait_len - 1) * sizeof(FanoutSub *));
+    p->sub_wait_len--;
+    LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] fd=%d -> reassigned to a waiting fan-out sub-request (queue=%d)",
+              w->thread_id, POOL_NAME[p->type], c->fd, p->sub_wait_len);
+    c->waiting_client = NULL;
+    c->epoch++;
+    stat_add(&p->stats.acquires, 1);
+    stat_add(&p->stats.handoffs, 1);
+    pool_stats_publish(p);
+    fanout_sub_resume(w, sub, c);
+    return 1;
+}
+
 /* ── connection pool ────────────────────────────────────────────────── */
 /* The node p connects to: a primary in topo.nodes, or a replica's. */
 const ClusterNode *pool_node(const Worker *w, const ConnPool *p) {
@@ -130,6 +148,11 @@ static void pool_fill_to(Worker *w, ConnPool *p, int want) {
         LOG_DEBUG(LC_POOL, "[worker %d] [pool:%s] new conn fd=%d node=%s:%d db=%d (%d/%d)", w->thread_id,
                   POOL_NAME[p->type], fd, node->ip, node->port, p->db, p->count + 1, p->max);
         p->count++;
+        if (p->sub_wait_len > 0) {
+            conn_set_state(p, c, CONN_IN_USE);
+            pool_handoff_sub(w, p, c);
+            continue;
+        }
         /* Hand this brand-new connection straight to whoever's been parked
          * in wait_queue the longest instead of leaving it CONN_AVAILABLE --
          * otherwise a client that queued up while this pool had zero live
@@ -174,6 +197,9 @@ void pool_init_sized(Worker *w, ConnPool *p, PoolType type, int node_idx, int db
     p->wait_queue = NULL;
     p->wait_len = 0;
     p->wait_cap = 0;
+    p->sub_wait = NULL;
+    p->sub_wait_len = 0;
+    p->sub_wait_cap = 0;
     pthread_mutex_init(&p->lock, NULL);
     /* p->stats needs no reset: pool_init() only ever runs on a NodePools
      * fresh from db_group_create()'s calloc (gen == -1), so it's still all
@@ -279,6 +305,59 @@ void pool_remove_waiter(ConnPool *p, ClientConn *client) {
     }
 }
 
+/* Parks sub until one of p's connections is free (see
+ * fanout_send_sub_pooled()). -1 if out of memory. */
+int pool_enqueue_sub(ConnPool *p, FanoutSub *sub) {
+    if (p->sub_wait_len == p->sub_wait_cap) {
+        int nc = p->sub_wait_cap ? p->sub_wait_cap * 2 : 16;
+        FanoutSub **tmp = realloc(p->sub_wait, (size_t)nc * sizeof(FanoutSub *));
+        if (!tmp) return -1;
+        p->sub_wait = tmp;
+        p->sub_wait_cap = nc;
+    }
+    p->sub_wait[p->sub_wait_len++] = sub;
+    sub->wait_pool = p;
+    stat_add(&p->stats.waits, 1);
+    pool_stats_publish(p);
+    return 0;
+}
+
+void pool_remove_sub(ConnPool *p, FanoutSub *sub) {
+    for (int i = 0; i < p->sub_wait_len; i++) {
+        if (p->sub_wait[i] == sub) {
+            memmove(&p->sub_wait[i], &p->sub_wait[i + 1], (size_t)(p->sub_wait_len - i - 1) * sizeof(FanoutSub *));
+            p->sub_wait_len--;
+            stat_add(&p->stats.wait_abandoned, 1);
+            pool_stats_publish(p);
+            break;
+        }
+    }
+    sub->wait_pool = NULL;
+}
+
+/* After one of p's connections was destroyed instead of given back: opens
+ * new ones for the subs still waiting, which nothing else would wake. If
+ * none can be opened and p has none left, they're failed. */
+void pool_kick_sub_waiters(Worker *w, ConnPool *p) {
+    while (p->sub_wait_len > 0) {
+        PoolConn *c = pool_acquire_nb(w, p);
+        if (!c) break;
+        pool_handoff_sub(w, p, c);
+    }
+    if (p->sub_wait_len > 0 && p->count == 0) {
+        LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d: no connection can be opened, failing %d waiting fan-out "
+                          "sub-request(s)",
+                 w->thread_id, POOL_NAME[p->type], pool_node(w, p)->ip, pool_node(w, p)->port, p->sub_wait_len);
+        while (p->sub_wait_len > 0) {
+            FanoutSub *sub = p->sub_wait[--p->sub_wait_len];
+            sub->wait_pool = NULL;
+            stat_add(&p->stats.wait_failed, 1);
+            fanout_sub_abort(w, sub);
+        }
+        pool_stats_publish(p);
+    }
+}
+
 /* A pool's node has been confirmed permanently gone (grace period elapsed,
  * nobody else claimed its slots -- see worker_sync_topology()'s
  * !still_owns_slots branch): no future pool_release()/pool_fill_to() will
@@ -286,6 +365,12 @@ void pool_remove_waiter(ConnPool *p, ClientConn *client) {
  * is no live or prospective connection left for this pool. Fail every
  * queued waiter with a clear error instead of leaving it hung forever. */
 static void pool_fail_all_waiters(Worker *w, ConnPool *p, const char *msg) {
+    while (p->sub_wait_len > 0) {
+        FanoutSub *sub = p->sub_wait[--p->sub_wait_len];
+        sub->wait_pool = NULL;
+        stat_add(&p->stats.wait_failed, 1);
+        fanout_sub_abort(w, sub);
+    }
     for (int i = 0; i < p->wait_len; i++) {
         ClientConn *client = p->wait_queue[i];
         if (p->type == POOL_TRANSACTION) txn_cmd_failed(w, client);
@@ -375,6 +460,9 @@ void pool_release(Worker *w, PoolConn *c) {
 
     ConnPool *p = c->pool;
     const ClusterNode *nd = pool_node(w, p);
+    /* A fan-out sub waiting here belongs to a request that already holds
+     * other connections: it goes first, so they're all given back sooner. */
+    if (pool_handoff_sub(w, p, c)) return;
     if (p->wait_len > 0) {
         ClientConn *next = p->wait_queue[0];
         memmove(p->wait_queue, p->wait_queue + 1, (size_t)(p->wait_len - 1) * sizeof(ClientConn *));
@@ -481,6 +569,10 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
     memset(&p->conns[p->count], 0, sizeof(PoolConn));
     stat_add(&p->stats.destroys, 1);
     pool_stats_publish(p);
+    /* Fan-out subs waiting here are only woken by a connection given back:
+     * this one won't be, so open another for them. Not to a node that
+     * lost its slots: pool_flush_for_gen() fails them. */
+    if (p->sub_wait_len > 0 && (p->replica || w->topo.node_has_slots[p->node_idx])) pool_kick_sub_waiters(w, p);
 }
 
 /* ── db group ───────────────────────────────────────────────────────── */
@@ -617,7 +709,7 @@ static void pool_flush_for_gen(Worker *w, ConnPool *p, int still_owns_slots, int
          * client whose backend connection died before the node
          * was confirmed unreachable) would otherwise hang
          * forever. Fail them now instead. */
-    else if (p->wait_len > 0)
+    else if (p->wait_len > 0 || p->sub_wait_len > 0)
         pool_fail_all_waiters(w, p, "backend node unavailable");
 }
 
@@ -786,7 +878,8 @@ void worker_apply_pool_config(Worker *w) {
                 pool_fill_to(w, p, nmin);
                 /* Clients parked for want of a connection get the new room
                  * now rather than whenever someone releases one. */
-                if (p->wait_len > 0) pool_fill_to(w, p, p->count + p->wait_len);
+                if (p->wait_len > 0 || p->sub_wait_len > 0)
+                    pool_fill_to(w, p, p->count + p->wait_len + p->sub_wait_len);
                 pool_stats_publish(p);
             }
         }

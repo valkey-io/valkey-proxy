@@ -228,6 +228,10 @@ void close_client(Worker *w, ClientConn *client) {
     txn_client_free(w, client);
     if (client->fanout_ctx) {
         FanoutCtx *ctx = client->fanout_ctx;
+        /* First take its subs out of the pools they wait in, so the
+         * connections destroyed below can't be handed to one of them. */
+        for (int i = 0; i < ctx->nsubs; i++)
+            if (ctx->subs[i].wait_pool) pool_remove_sub(ctx->subs[i].wait_pool, &ctx->subs[i]);
         for (int i = 0; i < ctx->nsubs; i++) {
             FanoutSub *sub = &ctx->subs[i];
             if (sub->conn) {
