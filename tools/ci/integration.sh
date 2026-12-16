@@ -265,14 +265,17 @@ print_summary() {
     fi
 }
 
-# True while pid runs. A proxy started by an earlier CI step is no longer
-# our child and, in a container whose init doesn't reap, stays a zombie
-# after it exits: kill -0 alone would still see it.
+# True while pid runs. An exited proxy stays a zombie until it is reaped
+# (never, for one an earlier CI step started in a container whose init
+# doesn't reap): kill -0 alone would still see it. One this shell started
+# is reaped by it at any moment, so /proc/<pid>/stat may vanish between
+# kill -0 and reading it: that too means it's gone.
 running() {
-    local st=""
+    local st
     kill -0 "$1" 2>/dev/null || return 1
-    [ -r "/proc/$1/stat" ] && read -r _ _ st _ <"/proc/$1/stat"
-    [ "$st" != Z ]
+    [ -d /proc/self ] || return 0 # no procfs (macOS): kill -0 is all there is
+    st="$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)" || return 1
+    [ -n "$st" ] && [ "$st" != Z ]
 }
 
 is_sanitizer_build() {
