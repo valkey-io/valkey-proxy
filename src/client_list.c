@@ -139,6 +139,19 @@ static int parse_ids(ClientConn *client, int i, long long **ids, int *nids, char
     return j - 1;
 }
 
+/* Valkey options the proxy doesn't take: neither command takes the first
+ * list, CLIENT KILL also not the second. They get "unsupported CLIENT ...
+ * option" rather than "syntax error", which stays for unknown words. */
+static const char *const UNSUPPORTED_OPTS[] = {"not-type", "not-db",       "capa",    "not-capa",
+                                               "lib-name", "not-lib-name", "lib-ver", "not-lib-ver"};
+static const char *const UNSUPPORTED_KILL_OPTS[] = {"type", "skipme", "db"};
+
+static int arg_in(const char *a, int len, const char *const *words, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (arg_eq(a, len, words[i])) return 1;
+    return 0;
+}
+
 /* Parses CLIENT LIST's (kill = 0) or CLIENT KILL's (kill = 1) options,
  * with Valkey's error messages. CLIENT KILL takes no TYPE, SKIPME or DB,
  * and never matches the caller. Returns 0, or -1 after copying the error
@@ -225,6 +238,11 @@ static int parse_filter(ClientConn *client, ClientListFilter *f, int kill, char 
                 return -1;
             }
             f->db = (int)n;
+        } else if (arg_in(a, al, UNSUPPORTED_OPTS, sizeof(UNSUPPORTED_OPTS) / sizeof(UNSUPPORTED_OPTS[0])) ||
+                   (kill && arg_in(a, al, UNSUPPORTED_KILL_OPTS,
+                                   sizeof(UNSUPPORTED_KILL_OPTS) / sizeof(UNSUPPORTED_KILL_OPTS[0])))) {
+            snprintf(err, errcap, "unsupported CLIENT %s option", kill ? "KILL" : "LIST");
+            return -1;
         } else {
             goto syntax;
         }
