@@ -75,7 +75,7 @@ static int fanout_sub_redirect(Worker *w, FanoutSub *sub, PoolConn *conn) {
     int kind = redirect_parse(w, sub->rbuf, sub->rbuf_len, &slot, &target);
     if (kind == REDIR_NONE) return 0;
     if (kind == REDIR_MOVED) redirect_on_moved(w, slot, target);
-    if (!sub->cmd || target < 0 || sub->redirects >= MAX_REDIRECTS) {
+    if (!sub->cmd || sub->no_redirect || target < 0 || sub->redirects >= MAX_REDIRECTS) {
         redirect_log(w, kind, slot, target, sub->redirects, 1);
         if (sub->rbuf_cap < REDIRECT_TRYAGAIN_LEN) {
             char *tmp = realloc(sub->rbuf, (size_t)REDIRECT_TRYAGAIN_LEN);
@@ -1958,18 +1958,13 @@ void fanout_sub_abort(Worker *w, FanoutSub *sub) {
 
 static int fanout_sub_write(Worker *w, FanoutSub *sub, PoolConn *conn, const char *buf, int len, int asking);
 
-/* Sends buf as sub's request over a POOL_NORMAL connection to
- * sub->node_idx in db, preceded by an ASKING when asking is set (a -ASK
- * redirect; its reply is dropped, see conn->skip_replies). When every
- * connection of the pool is busy, the sub waits in the pool's sub_wait for
- * the next one given back (see pool_release()), and goes out then from
- * sub->cmd. -1 if it couldn't be sent nor queued (out of memory). */
-static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking) {
-    /* An ACL client's subs run as its user, on its own connections. */
-    if (sub->ctx->client && sub->ctx->client->acl_authenticated) return acl_send_sub(w, sub, buf, len, asking);
-    DbGroup *grp = db_group_get(w, db);
-    if (!grp) return -1;
-    ConnPool *pool = &grp->node_pools[sub->node_idx].pools[POOL_NORMAL];
+/* Sends buf as sub's request over a connection of pool, preceded by an
+ * ASKING when asking is set (a -ASK redirect; its reply is dropped, see
+ * conn->skip_replies). When every connection of the pool is busy, the sub
+ * waits in the pool's sub_wait for the next one given back (see
+ * pool_release()), and goes out then from sub->cmd. -1 if it couldn't be
+ * sent nor queued (out of memory). */
+static int fanout_send_sub_on_pool(Worker *w, FanoutSub *sub, ConnPool *pool, const char *buf, int len, int asking) {
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
         /* Only a sub that kept its command can be sent later; queue it only
@@ -1980,6 +1975,30 @@ static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char 
         return 0;
     }
     return fanout_sub_write(w, sub, conn, buf, len, asking);
+}
+
+/* fanout_send_sub_on_pool() on the POOL_NORMAL pool of sub->node_idx in
+ * db, or, for an ACL client, on the client's own connections. */
+static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char *buf, int len, int asking) {
+    /* An ACL client's subs run as its user, on its own connections. */
+    if (sub->ctx->client && sub->ctx->client->acl_authenticated) return acl_send_sub(w, sub, buf, len, asking);
+    DbGroup *grp = db_group_get(w, db);
+    if (!grp) return -1;
+    return fanout_send_sub_on_pool(w, sub, &grp->node_pools[sub->node_idx].pools[POOL_NORMAL], buf, len, asking);
+}
+
+/* Sends cmd_buf as sub's request on pool, for a fan-out to chosen nodes
+ * (fanout_to_nodes(), fanout_one_primary()). The command is kept in
+ * sub->cmd so the sub can wait for a connection when the pool is full;
+ * such a sub never follows a -MOVED/-ASK (see sub->no_redirect). */
+static int fanout_send_sub_queued(Worker *w, FanoutSub *sub, ConnPool *pool, const char *cmd_buf, int cmd_len) {
+    sub->no_redirect = 1;
+    sub->cmd = malloc((size_t)cmd_len);
+    if (sub->cmd) {
+        memcpy(sub->cmd, cmd_buf, (size_t)cmd_len);
+        sub->cmd_len = cmd_len;
+    }
+    return fanout_send_sub_on_pool(w, sub, pool, sub->cmd ? sub->cmd : cmd_buf, cmd_len, 0);
 }
 
 /* conn, from sub's pool, was handed to sub, which was waiting for one. */
@@ -2584,40 +2603,8 @@ static void fanout_one_primary(Worker *w, ClientConn *client, FanoutCtx *ctx, co
         return;
     }
 
-    ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
-    PoolConn *conn = pool_acquire_nb(w, pool);
-    if (!conn) {
-        sub->error = 1;
-        sub->done = 1;
-        ctx->had_error = 1;
-        ctx->ndone++;
-    } else {
-        int ok = 1;
-        if (conn->wbuf_cap < cmd_len) {
-            char *tmp = realloc(conn->wbuf, (size_t)cmd_len);
-            if (!tmp) {
-                pool_release(w, conn);
-                sub->error = 1;
-                sub->done = 1;
-                ctx->had_error = 1;
-                ctx->ndone++;
-                ok = 0;
-            } else {
-                conn->wbuf = tmp;
-                conn->wbuf_cap = cmd_len;
-            }
-        }
-        if (ok) {
-            memcpy(conn->wbuf, cmd_buf, (size_t)cmd_len);
-            conn->wbuf_len = cmd_len;
-            conn->wbuf_off = 0;
-            conn->waiting_client = NULL;
-            conn->fanout_sub = sub;
-            sub->conn = conn;
-            if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
-            fd_watch(w, conn->fd, EL_WRITABLE);
-        }
-    }
+    if (fanout_send_sub_queued(w, sub, &grp->node_pools[ni].pools[POOL_NORMAL], cmd_buf, cmd_len) < 0)
+        fanout_sub_fail(ctx, sub);
 
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
 }
@@ -2669,36 +2656,7 @@ void fanout_to_nodes(Worker *w, ClientConn *client, FanoutCtx *ctx, const char *
         }
 
         ConnPool *pool = replica ? &w->replica_pools[ni] : &grp->node_pools[ni].pools[POOL_NORMAL];
-        PoolConn *conn = pool_acquire_nb(w, pool);
-        if (!conn) {
-            sub->error = 1;
-            sub->done = 1;
-            ctx->had_error = 1;
-            ctx->ndone++;
-            continue;
-        }
-
-        if (conn->wbuf_cap < cmd_len) {
-            char *tmp = realloc(conn->wbuf, (size_t)cmd_len);
-            if (!tmp) {
-                pool_release(w, conn);
-                sub->error = 1;
-                sub->done = 1;
-                ctx->had_error = 1;
-                ctx->ndone++;
-                continue;
-            }
-            conn->wbuf = tmp;
-            conn->wbuf_cap = cmd_len;
-        }
-        memcpy(conn->wbuf, cmd_buf, (size_t)cmd_len);
-        conn->wbuf_len = cmd_len;
-        conn->wbuf_off = 0;
-        conn->waiting_client = NULL;
-        conn->fanout_sub = sub;
-        sub->conn = conn;
-        if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
-        fd_watch(w, conn->fd, EL_WRITABLE);
+        if (fanout_send_sub_queued(w, sub, pool, cmd_buf, cmd_len) < 0) fanout_sub_fail(ctx, sub);
     }
 
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
