@@ -1705,11 +1705,25 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
         proxy_cmd(fd, r, sizeof(r), 2, "CLIENT", "KILL");
         CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL without arguments: syntax error", pass, fail);
         proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "TYPE", "normal");
-        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL TYPE: not supported, syntax error", pass, fail);
+        CHECK(strstr(r, "unsupported CLIENT KILL option") != NULL, "CLIENT KILL TYPE: unsupported option", pass, fail);
         proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "SKIPME", "no");
-        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL SKIPME: not supported, syntax error", pass, fail);
+        CHECK(strstr(r, "unsupported CLIENT KILL option") != NULL, "CLIENT KILL SKIPME: unsupported option", pass,
+              fail);
         proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "DB", "0");
-        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL DB: not supported, syntax error", pass, fail);
+        CHECK(strstr(r, "unsupported CLIENT KILL option") != NULL, "CLIENT KILL DB: unsupported option", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "LIB-NAME", "x");
+        CHECK(strstr(r, "unsupported CLIENT KILL option") != NULL, "CLIENT KILL LIB-NAME: unsupported option", pass,
+              fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "NOT-CAPA", "r");
+        CHECK(strstr(r, "unsupported CLIENT KILL option") != NULL, "CLIENT KILL NOT-CAPA: unsupported option", pass,
+              fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "LIST", "CAPA", "r");
+        CHECK(strstr(r, "unsupported CLIENT LIST option") != NULL, "CLIENT LIST CAPA: unsupported option", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "LIST", "NOT-TYPE", "normal");
+        CHECK(strstr(r, "unsupported CLIENT LIST option") != NULL, "CLIENT LIST NOT-TYPE: unsupported option", pass,
+              fail);
+        proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "FOO", "bar");
+        CHECK(strstr(r, "syntax error") != NULL, "CLIENT KILL FOO: unknown option, syntax error", pass, fail);
         proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "ID", "0");
         CHECK(strstr(r, "client-id should be greater than 0") != NULL, "CLIENT KILL ID 0: error", pass, fail);
         proxy_cmd(fd, r, sizeof(r), 4, "CLIENT", "KILL", "NOT-ID", "-1");
