@@ -215,6 +215,33 @@ void run_script_replica_tests(const char *host, int port, int *pass, int *fail) 
             CHECK(strcmp(r, "+OK") == 0 && have == 0, "SCRIPT FLUSH: every primary and replica dropped the script",
                   pass, fail);
         }
+
+        /* ── many SCRIPT LOADs at once (issue #49) ─────────────────────
+         * Each one needs a connection to every replica, whose pool holds
+         * only REPLICA_POOL_MAX (4) per worker: the rest must wait for one
+         * instead of failing. All are sent before any reply is read, so
+         * they are in flight together on every worker. */
+        if (nrep > 0) {
+            enum { NCONC = 64 };
+            int fds[NCONC], ok = 0, sent = 0;
+            char exp[512] = "";
+            for (int i = 0; i < NCONC; i++) {
+                fds[i] = proxy_connect(host, port);
+                if (fds[i] >= 0 && resp_send(fds[i], 3, "SCRIPT", "LOAD", "return 'tc:sc:concurrent'") == 0) sent++;
+            }
+            for (int i = 0; i < NCONC; i++) {
+                if (fds[i] < 0) continue;
+                resp_next_str(fds[i], r, sizeof(r));
+                if (!exp[0] && strlen(r) == 40) snprintf(exp, sizeof(exp), "%s", r);
+                if (exp[0] && !strcmp(r, exp))
+                    ok++;
+                else
+                    printf("    concurrent SCRIPT LOAD #%d: %s\n", i, r);
+                close(fds[i]);
+            }
+            CHECK(sent == NCONC && ok == NCONC, "SCRIPT LOAD: 64 at once all succeed (issue #49)", pass, fail);
+            proxy_cmd(fd, r, sizeof(r), 2, "SCRIPT", "FLUSH");
+        }
     }
     close(fd);
 }

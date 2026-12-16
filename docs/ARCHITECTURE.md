@@ -242,8 +242,12 @@ idle. Idle connections are never closed, so a pool doesn't shrink once it has gr
 soon as the reply has been read. When the pool is full, a single-key command waits for a free
 connection. A piece of a cross-slot multi-key command also waits (in `ConnPool.sub_wait`, served
 before waiting clients, see `fanout_send_sub_pooled()`), so a command with more slots on one node
-than `max-normal-connection` goes out a pool's worth at a time. A piece of a command sent to every
-primary (`DBSIZE`, `SCAN`, ...) fails instead. With
+than `max-normal-connection` goes out a pool's worth at a time. A piece of a command sent to chosen
+nodes (`fanout_to_nodes()`: every primary, or for `CONFIG` and `SCRIPT FLUSH`/`LOAD` every replica
+too) waits the same way, in that node's `POOL_NORMAL` or in the replica's pool, which holds only
+`REPLICA_POOL_MAX` (4) connections per worker. Such a piece takes a `-MOVED`/`-ASK` as `TRYAGAIN`
+instead of following it. `SCAN` and keyless commands sent to every primary (`handle_noslot_cmd()`)
+still fail when the pool is full. With
 `backend-multiplexing` on, these commands use `POOL_SHARED` instead, and `POOL_NORMAL` is only used
 for the rest (keyless commands, `HELP` subcommands, commands too large to buffer, ...).
 

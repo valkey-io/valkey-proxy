@@ -462,11 +462,15 @@ struct FanoutSub {
     char *rbuf;
     int rbuf_len, rbuf_cap;
     int done, error;
-    /* Multiplexed subs only: the command as sent, kept to resend it after a
-     * -MOVED/-ASK (see mux.c), and the redirects followed so far. */
+    /* The command as sent, kept to resend it after a -MOVED/-ASK (see mux.c,
+     * fanout_sub_redirect()) or once a pool connection frees up (wait_pool
+     * below), and the redirects followed so far. no_redirect: a sub sent to
+     * a chosen node (fanout_to_nodes()) keeps cmd only for the wait, and
+     * takes a -MOVED/-ASK as TRYAGAIN, as it did before it kept one. */
     char *cmd;
     int cmd_len;
     int redirects;
+    int no_redirect;
     /* Waiting in this pool's sub_wait for a connection, to send cmd (after
      * an ASKING when wait_asking is set); NULL otherwise. */
     ConnPool *wait_pool;
