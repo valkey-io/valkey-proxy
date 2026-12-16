@@ -293,7 +293,13 @@ on one backend connection, pinned to the client from its first `WATCH` or first 
   then replayed on the new node from the queued commands, and the client sees the normal replies.
   Replay is skipped, and the `-MOVED` returned, when the transaction has more than
   `transaction-replay-buffer-size` bytes of queued commands, the new node isn't in the proxy's
-  topology yet, or it has already been redirected twice. With `WATCH`, `EXEC` returns nil instead.
+  topology yet, or it has already been redirected twice. A transaction's first `WATCH` that gets
+  `-MOVED` is sent again to the new owner (the client sees `+OK`; `-TRYAGAIN` when the new node isn't
+  in the topology yet, or after two redirects). Once a `WATCH` is in place it stays on the node it ran
+  on: if the slot moves after it, `EXEC` returns nil instead (a later `WATCH` that gets `-MOVED` is
+  answered `+OK`), and the client retries, as after any `WATCH` abort. Every `-MOVED` also updates the
+  proxy's slot map and triggers a topology refresh, so only the first transaction after a move pays
+  for it.
   `-ASK` and `-TRYAGAIN` (a slot migration in progress) are returned as-is. Outside transactions,
   `-MOVED` and `-ASK` are followed by the proxy (see §11).
 - **RESP3**: a RESP2 client gets each element of `EXEC`'s reply converted like the reply to the

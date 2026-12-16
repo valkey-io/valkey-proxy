@@ -175,6 +175,13 @@ static int rdr_bulk_is(const char *r, const char *val) {
 }
 
 /* Commands checked in both phases. acl_fd may be -1 (no ACL fixture). */
+/* Lets an on-demand topology refresh still pending from an earlier -MOVED
+ * finish (it may wait REFRESH_ON_DEMAND_MIN_GAP_MS) before the next move,
+ * so the proxy's slot map is surely stale right after it. */
+static void rdr_settle(void) {
+    usleep(300000);
+}
+
 static void rdr_check_phase(const char *phase, int fd, int acl_fd, int *pass, int *fail) {
     char r[4096], label[160];
 
@@ -400,6 +407,79 @@ void run_redirect_tests(const char *host, int port, int *pass, int *fail) {
         }
         rdr_get(fd, RDR_KEY, r, sizeof(r));
         CHECK(rdr_bulk_is(r, "v0"), "slot back on its first owner: GET returns the value", pass, fail);
+    }
+
+    /* ── transactions after a move (issue #90): a first WATCH follows the
+     * -MOVED, a queued command without WATCH is replayed, and a WATCH taken
+     * before the move makes EXEC answer nil ── */
+    printf("\n--- transactions after a move ---\n");
+    {
+        RdrNode *from = src, *to = dst;
+        rdr_settle();
+        rdr_start_migration(from, to, slot);
+        rdr_finish_migration(from, to, slot);
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
+        CHECK(!strcmp(r, "+OK\r\n"), "MOVED first hit by WATCH: +OK, not -MOVED", pass, fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "MULTI");
+        resp_send_raw_reply(fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w1");
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "EXEC");
+        CHECK(!strcmp(r, "*1\r\n+OK\r\n"), "WATCH followed the move: MULTI / SET / EXEC succeeds", pass, fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
+        CHECK(!strcmp(r, "+OK\r\n"), "WATCH again after the move: +OK", pass, fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "UNWATCH");
+
+        from = dst;
+        to = src;
+        rdr_settle();
+        rdr_start_migration(from, to, slot);
+        rdr_finish_migration(from, to, slot);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "MULTI");
+        resp_send_raw_reply(fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w2");
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "GET", RDR_KEY2);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "EXEC");
+        CHECK(!strcmp(r, "*2\r\n+OK\r\n$2\r\nw2\r\n"), "MOVED first hit by a transaction without WATCH: replayed", pass,
+              fail);
+
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
+        from = src;
+        to = dst;
+        rdr_settle();
+        rdr_start_migration(from, to, slot);
+        rdr_finish_migration(from, to, slot);
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY2);
+        CHECK(!strcmp(r, "+OK\r\n"), "second WATCH after the slot moved: +OK", pass, fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "MULTI");
+        resp_send_raw_reply(fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w3");
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "EXEC");
+        CHECK(!strcmp(r, "*-1\r\n"), "WATCH taken before the move: EXEC answers nil", pass, fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "MULTI");
+        resp_send_raw_reply(fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w3");
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "EXEC");
+        CHECK(!strcmp(r, "*1\r\n+OK\r\n"), "the client's retry goes through", pass, fail);
+
+        if (acl_fd >= 0) {
+            from = dst;
+            to = src;
+            rdr_settle();
+            rdr_start_migration(from, to, slot);
+            rdr_finish_migration(from, to, slot);
+            resp_send_raw_reply(acl_fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
+            CHECK(!strcmp(r, "+OK\r\n"), "MOVED first hit by an ACL user's WATCH: +OK", pass, fail);
+            resp_send_raw_reply(acl_fd, r, sizeof(r), 1, "MULTI");
+            resp_send_raw_reply(acl_fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w4");
+            resp_send_raw_reply(acl_fd, r, sizeof(r), 1, "EXEC");
+            CHECK(!strcmp(r, "*1\r\n+OK\r\n"), "ACL user: WATCH followed the move, EXEC succeeds", pass, fail);
+        } else {
+            SKIP("MOVED first hit by an ACL user's WATCH");
+        }
+        /* Back on src, where it started. */
+        if (to != src) {
+            rdr_start_migration(to, src, slot);
+            rdr_finish_migration(to, src, slot);
+        }
+        rdr_get(fd, RDR_KEY, r, sizeof(r));
+        CHECK(rdr_bulk_is(r, "v0"), "slot back on its first owner after the transactions", pass, fail);
     }
 
     resp_send_raw_reply(fd, r, sizeof(r), 7, "DEL", RDR_KEY, RDR_KEY2, RDR_NEW, RDR_LIST, RDR_QUEUE, RDR_OTHER);
