@@ -196,7 +196,6 @@ void run_acl_tests(const char *host, int port, int *pass, int *fail) {
     /* ── AUTH: argument handling and the default identity (never checked
      * against the backend, which is assumed nopass) ────────────────────── */
     int fa = proxy_connect(host, port);
-    char big[4096];
     proxy_cmd(fa, r, sizeof(r), 3, "AUTH", "tc-nosuchuser", "badpass");
     CHECK(strncmp(r, "-WRONGPASS", 10) == 0, "AUTH bad credentials: backend -WRONGPASS relayed", pass, fail);
     proxy_cmd(fa, r, sizeof(r), 4, "AUTH", "a", "b", "c");
@@ -208,6 +207,26 @@ void run_acl_tests(const char *host, int port, int *pass, int *fail) {
     CHECK(strcmp(r, "+OK") == 0, "AUTH default <password>: accepted", pass, fail);
     proxy_cmd(fa, r, sizeof(r), 2, "ACL", "WHOAMI");
     CHECK(strcmp(r, "default") == 0, "AUTH default: ACL WHOAMI is default", pass, fail);
+    close(fa);
+}
+
+/* The ACL tests that need run-test's --cluster: real non-default users,
+ * created on the backend by test/acl/acl_fixture.c (run-test --group=cluster). */
+void run_acl_cluster_tests(const char *host, int port, int *pass, int *fail) {
+    printf("\n=== ACL Tests (--cluster) ===\n");
+
+    int fa = proxy_connect(host, port);
+    if (fa < 0) {
+        printf("  [FAIL] Cannot connect to proxy at %s:%d\n", host, port);
+        (*fail)++;
+        return;
+    }
+    char r[1024];
+    char big[4096];
+    /* A failed AUTH with a longer user name first, as run_acl_tests() leaves
+     * behind: the CLIENT INFO check below guards against it leaking into
+     * the new name. */
+    proxy_cmd(fa, r, sizeof(r), 3, "AUTH", "tc-nosuchuser", "badpass");
 
     /* ── AUTH as a real non-default user: business commands must run as
      * that user on its own ACL connections, not on the shared pools. ──── */

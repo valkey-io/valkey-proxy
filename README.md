@@ -44,7 +44,7 @@ It exits non-zero when a leak, another sanitizer error or a failed test was foun
 
 To check by hand instead, run the sanitizer build as usual and stop it with `kill -TERM <pid>` or a single Ctrl+C (a second Ctrl+C exits at once, without the leak check). LeakSanitizer prints the leaks to stderr on exit, which is the log file when `log-path` is set.
 
-CI runs the same check in the `sanitizer` job of `.github/workflows/ci.yml`: the integration run of `tools/ci/integration.sh` with the proxies built with `SANITIZER=address`, then `tools/ci/integration.sh sanitizer`, which stops the proxies with SIGTERM and fails if any sanitizer report was written (they are printed in the log and uploaded with the job's artifacts). Locally, `make SANITIZER=address valkey-proxy run-test && tools/ci/integration.sh all` does the same.
+CI runs the same check in the `test-sanitizer-address` job of `.github/workflows/ci.yml`: the same test steps as the integration job (see [CI steps](#test-groups---group-and-ci-steps)) with the proxies built with `SANITIZER=address`. Every step stops its proxies with SIGTERM and fails if they wrote a sanitizer report; `tools/ci/integration.sh sanitizer` then fails the job if any step's proxies did (the reports are printed in the log and uploaded with the job's artifacts). Locally, `make SANITIZER=address valkey-proxy run-test && tools/ci/integration.sh all` does the same.
 
 ### Code style
 
@@ -178,6 +178,7 @@ Example:
 | `-p=<port>` | proxy port (default `7777`) |
 | `--cluster=<host:port>` | **optional**, any *backend* cluster node (not the proxy) — enables the tests that need a real non-default ACL user, see below |
 | `--reported=<host:port>` | **optional**, a second proxy whose config sets `reported-version 8.0.2`, `reported-role replica` and `reported-modules search:10002,json`: checks that HELLO and INFO report the overrides (without it those tests SKIP) |
+| `--group=<group>[,<group>...]` | **optional**, run only these groups of the default suites (default: all), see [below](#test-groups---group-and-ci-steps) |
 | `--bloomfilter` / `--json` / `--search` | run that module suite |
 | `--string` / `--pubsub` | run only that suite |
 | `--redirect` | run only the MOVED / ASK suite (also part of the default run), see below |
@@ -186,6 +187,27 @@ Giving any suite option (`--bloomfilter`, `--json`, `--search`, `--string`, `--p
 **only** the selected suites — the default suites are skipped. Several can be combined, e.g.
 `./run-test --bloomfilter --json -h=... -p=...`. `--cluster` and `--reported` are not suite
 options and can be added to any run.
+
+### Test groups (`--group`) and CI steps
+
+The default suites' tests fall into five groups, by what they need besides the proxy.
+`--group` runs only the ones given; CI runs one group per step, so each step reports its own
+counts:
+
+| CI step | `--group` | Needs | Tests |
+|---|---|---|---|
+| 1 | `base` | nothing but the proxy | every test the run without options runs |
+| 2 | `cluster` | `--cluster` | AUTH / HELLO AUTH / transactions as real ACL users, the CLIENT LIST admin check, ACL scope, MOVED / ASK, PUBSUB NUMSUB with subscribers on every primary |
+| 3 | `reported` | `--reported` | `reported_*` overrides |
+| 4 | `replica` | `--cluster`, a cluster with replicas | SCRIPT LOAD / FLUSH and CONFIG reaching the replicas |
+| 5 | `proxy-config` | `--cluster`, a proxy started with `proxy-config-admin-users tc-proxy-acl` and `proxy-config-readonly-users tc-proxy-acl-ro` | PROXY CONFIG as allowed users, and the CONFIG passthrough their admin turns on |
+
+The module suites run after them, in a step of their own. `tools/ci/integration.sh test <group>`
+(or `modules`) runs one step locally as CI does: it starts both proxies, runs the step, stops the
+proxies and prints `Step <group>: Passed: N, Failed: N, Skipped: N`; `tools/ci/integration.sh summary`
+prints the table of the steps run so far, which CI also adds to the job's summary page. Every step
+starts on fresh proxies, so each one runs on a proxy that has never negotiated RESP3 (see
+[RESP3 ordering note](#resp3-ordering-note)).
 
 The runner prints a per-test result followed by a summary:
 
@@ -247,7 +269,7 @@ moves while it waits, `OBJECT ENCODING` (never multiplexed) and a `SET` over 16K
 
 ### RESP3 ordering note
 
-The `resp3` suite runs last on purpose: its first successful `HELLO 3` flips a process-wide,
+The `resp3` suites (`resp3`, and `resp3_cluster` with `--cluster`) run last on purpose: its first successful `HELLO 3` flips a process-wide,
 sticky "backend speaks RESP3" flag in the proxy, so every other suite runs against a proxy that has
 never negotiated RESP3. For the same reason some RESP3 paths (e.g. the very first `HELLO 3` being a
 `HELLO 3 AUTH ...`, which doubles as the RESP3 probe) are only really exercised on a **freshly
