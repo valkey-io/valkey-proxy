@@ -21,10 +21,13 @@
  * pipelined with that command and refused (e.g. NOPERM), the command would
  * run outside any transaction. Once the node is picked, commands go to it
  * whatever the proxy's own slot map says later; a slot that has moved
- * meanwhile comes back as -MOVED, and a transaction without WATCH is then
- * replayed on the new node from the queued commands' bytes kept in txn_buf
- * (up to transaction-replay-buffer-size). With WATCH it can't be: the
- * WATCH is gone with the old node, so EXEC answers nil and the client
+ * meanwhile comes back as -MOVED, which also corrects the slot map (and
+ * asks for a refresh) so the next transaction goes to the new owner. A
+ * transaction without WATCH is then replayed on the new node from the
+ * queued commands' bytes kept in txn_buf (up to
+ * transaction-replay-buffer-size). The first WATCH of a transaction is
+ * simply sent again to the new node. Once a WATCH is in place it can't be
+ * moved: it's gone with the old node, so EXEC answers nil and the client
  * retries, as it would after any WATCH abort.
  *
  * Losing the pinned connection (backend error, topology change) is noticed
@@ -792,10 +795,14 @@ static int txn_deliver(Worker *w, ClientConn *cl, PoolConn *conn, const char *bu
     return 0;
 }
 
-/* Index of the node a -MOVED reply points at, -1 if it isn't a known one. */
+/* Index of the node a -MOVED reply points at, -1 if it isn't a known one.
+ * Like any -MOVED (see redirect.c), it also points this worker's slot map
+ * there and asks for a topology refresh, so the next transaction on the
+ * slot goes to the new owner at once. */
 static int txn_moved_target(Worker *w, const char *r, int len) {
     int slot, target;
     if (redirect_parse(w, r, len, &slot, &target) != REDIR_MOVED) return -1;
+    redirect_on_moved(w, slot, target);
     return target;
 }
 
@@ -818,6 +825,7 @@ static void txn_redirect(Worker *w, ClientConn *cl, int target, int phase) {
 
 /* -MOVED for a queued command (phase TXN_OP_QUEUE) or for EXEC. */
 static void txn_on_moved(Worker *w, ClientConn *cl, PoolConn *conn, int rlen, int phase) {
+    int target = txn_moved_target(w, conn->rbuf, rlen); /* corrects the slot map, in every case */
     int watched = phase == TXN_OP_EXEC ? cl->txn_had_watch : (cl->watch_count > 0 || cl->txn_watch_lost);
     if (watched) {
         /* The WATCH stayed behind on the old node: the transaction can only
@@ -840,7 +848,6 @@ static void txn_on_moved(Worker *w, ClientConn *cl, PoolConn *conn, int rlen, in
         }
         return;
     }
-    int target = txn_moved_target(w, conn->rbuf, rlen);
     if (target < 0 || cl->txn_replay_off || cl->txn_redirects >= TXN_MAX_REDIRECTS ||
         g_config.transaction_replay_buffer_size <= 0) {
         if (phase == TXN_OP_QUEUE) {
@@ -858,6 +865,39 @@ static void txn_on_moved(Worker *w, ClientConn *cl, PoolConn *conn, int rlen, in
     }
     conn->rbuf_len = 0;
     txn_redirect(w, cl, target, phase);
+}
+
+/* -MOVED for a WATCH. The first one of a transaction left nothing on the
+ * old node: it's sent again to the new owner (it's whole in pbuf), so the
+ * client never sees the -MOVED. A later one can't follow: the earlier
+ * WATCH stays behind on the old node (and the move invalidates it on
+ * Valkey too), so it's answered +OK and EXEC answers nil, as after any
+ * WATCH abort; the client's retry then starts on the new owner. */
+static void txn_on_watch_moved(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
+    int target = txn_moved_target(w, conn->rbuf, rlen);
+    int slot = cl->txn_slot;
+    if (cl->watch_count > 0 || cl->txn_watch_lost) {
+        cl->txn_watch_lost = 1;
+        cl->watch_count = 0;
+        txn_conn_idle(w, cl, conn);
+        txn_reply_local(w, cl, RE_OK, (int)sizeof(RE_OK) - 1);
+        return;
+    }
+    if (target < 0 || cl->txn_redirects >= TXN_MAX_REDIRECTS) {
+        redirect_log(w, REDIR_MOVED, slot, target, cl->txn_redirects, 1);
+        txn_conn_idle(w, cl, conn);
+        txn_unbind(w, cl, 1);
+        if (txn_reply_local(w, cl, REDIRECT_TRYAGAIN, REDIRECT_TRYAGAIN_LEN) < 0) return;
+        txn_maybe_finish(cl);
+        return;
+    }
+    cl->txn_redirects++;
+    redirect_log(w, REDIR_MOVED, slot, target, cl->txn_redirects, 0);
+    txn_conn_idle(w, cl, conn);
+    txn_unbind(w, cl, 1); /* the refused WATCH left nothing on it */
+    cl->txn_node = target;
+    cl->txn_op = TXN_OP_WATCH;
+    txn_send_cmd(w, cl);
 }
 
 /* QUEUE's reply (also the last reply of a QUEUE-phase replay). */
@@ -926,6 +966,10 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
             txn_on_queued_reply(w, cl, conn, rlen);
             return 0;
         case TXN_OP_WATCH:
+            if (is_moved(r, rlen)) {
+                txn_on_watch_moved(w, cl, conn, rlen);
+                return 0;
+            }
             if (ok) cl->watch_count += cl->txn_op_nkeys;
             if (txn_deliver(w, cl, conn, r, rlen, 0) < 0) return 0;
             txn_conn_idle(w, cl, conn);
