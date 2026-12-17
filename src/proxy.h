@@ -957,8 +957,8 @@ void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len
 /* client_reject_cmd() with "-ERR <msg>". */
 void client_reject_error(Worker *w, ClientConn *client, const char *msg);
 /* Starts collecting the current command in pbuf (CS_BUFFERING_CMD). Returns
- * 1 if it is already whole, 0 if more has to be read, -1 if the client was
- * closed. */
+ * 1 if it is already whole, 0 if more has to be read, -1 if it was rejected
+ * or the client was closed. */
 int client_buffer_cmd(Worker *w, ClientConn *client);
 void close_client(Worker *w, ClientConn *client);
 void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn);

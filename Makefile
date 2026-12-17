@@ -87,7 +87,7 @@ TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitm
             test/list/test_list.c \
             test/pubsub/test_pubsub.c \
             test/transaction/test_transaction.c \
-            test/proxy_config/test_proxy_config.c \
+            test/proxy_config/test_proxy_config.c test/proxy_config/test_multikey_payload.c \
             test/script/test_script.c \
             test/function/test_function.c \
             test/set/test_set.c \
