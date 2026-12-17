@@ -202,11 +202,42 @@ void run_transaction_tests(const char *host, int port, int *pass, int *fail) {
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "EXEC");
     CHECK(!strcmp(raw, "*1\r\n+OK\r\n"), "nested MULTI / WATCH inside MULTI don't abort the transaction", pass, fail);
 
-    /* keyless commands: only once a key has picked the node */
+    /* keyless commands before any key (issue #55): kept until a key (or
+     * EXEC) picks the node, then sent there ahead of it */
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "UNWATCH");
+    CHECK(!strcmp(raw, "+QUEUED\r\n"), "UNWATCH as the first command inside MULTI: queued", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strcmp(raw, "*1\r\n+OK\r\n"), "MULTI / UNWATCH / EXEC: [OK]", pass, fail);
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "PING");
-    CHECK(raw[0] == '-', "PING before any key inside MULTI: refused", pass, fail);
+    CHECK(!strcmp(raw, "+QUEUED\r\n"), "PING before any key inside MULTI: queued", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "ECHO", "hi");
     resp_send_raw_reply(fd, raw, sizeof(raw), 3, "SET", K("a"), "1");
+    CHECK(!strcmp(raw, "+QUEUED\r\n"), "first keyed command after keyless ones: queued", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "GET", K("a"));
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strcmp(raw, "*4\r\n+PONG\r\n$2\r\nhi\r\n+OK\r\n$1\r\n1\r\n"),
+          "EXEC: PING / ECHO / SET / GET results in order", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "DBSIZE");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "KEYS", K("*"));
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SLOWLOG", "LEN");
+    CHECK(!strcmp(raw, "+QUEUED\r\n"), "SLOWLOG LEN inside MULTI: queued", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "INFO", "server");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "EXEC");
+    CHECK(!strncmp(raw, "*4\r\n:", 5), "keyless-only transaction: EXEC runs it on one primary", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "PING");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "DISCARD");
+    CHECK(!strcmp(raw, "+OK\r\n"), "DISCARD with only keyless commands kept: OK", pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
+    resp_send_raw_reply(fd, raw, sizeof(raw), 3, "SCRIPT", "LOAD", "return 1");
+    CHECK(!strcmp(raw, "-ERR Command not allowed inside a transaction\r\n"), "SCRIPT LOAD inside MULTI: not allowed",
+          pass, fail);
+    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "SLOWLOG");
+    CHECK(!strcmp(raw, "-ERR wrong number of arguments for 'slowlog' command\r\n"),
+          "SLOWLOG without a subcommand inside MULTI: arity error", pass, fail);
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "EXEC");
     CHECK(!strncmp(raw, "-EXECABORT", 10), "... and the transaction is aborted", pass, fail);
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
@@ -222,8 +253,8 @@ void run_transaction_tests(const char *host, int port, int *pass, int *fail) {
 
     resp_send_raw_reply(fd, raw, sizeof(raw), 1, "MULTI");
     resp_send_raw_reply(fd, raw, sizeof(raw), 3, "SET", K("a"), "1");
-    resp_send_raw_reply(fd, raw, sizeof(raw), 1, "DBSIZE");
-    CHECK(!strcmp(raw, "-ERR Command not allowed inside a transaction\r\n"), "DBSIZE inside MULTI: not allowed", pass,
+    resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SELECT", "0");
+    CHECK(!strcmp(raw, "-ERR Command not allowed inside a transaction\r\n"), "SELECT inside MULTI: not allowed", pass,
           fail);
     resp_send_raw_reply(fd, raw, sizeof(raw), 2, "SUBSCRIBE", "tc:txn:ch");
     CHECK(raw[0] == '-', "SUBSCRIBE inside MULTI: not allowed", pass, fail);

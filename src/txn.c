@@ -11,10 +11,23 @@
  * As on a Valkey cluster, the whole transaction is bound to one slot: the
  * first key used (by WATCH or by a queued command) picks the slot and its
  * node, and any other slot is answered with CROSSSLOT. Keyless commands
- * that only make sense on one node (PING / ECHO / TIME / UNWATCH, EVAL and
- * FCALL with no keys) are queued once that node is known; everything else
- * keyless is rejected. A command the proxy rejects inside MULTI fails the
- * transaction (txn_dirty): EXEC then answers -EXECABORT.
+ * run on that node, as they would on the node a client is connected to:
+ * PING / ECHO / TIME / UNWATCH, EVAL and FCALL with no keys, and the
+ * read-only ones in TXN_KEYLESS_CMDS / TXN_KEYLESS_SUBCMDS (INFO, KEYS,
+ * SCAN ... answer for that one node only). Commands that change every
+ * node or the connection itself (SCRIPT LOAD, CONFIG SET, FLUSHALL,
+ * SELECT, CLIENT ...) are rejected: on one pooled connection they would
+ * leave the cluster or the pool inconsistent; CONFIG GET too, as the
+ * proxy answers it for every primary. A command the proxy rejects
+ * inside MULTI fails the transaction (txn_dirty): EXEC then answers
+ * -EXECABORT.
+ *
+ * Keyless commands that come before the first key are answered +QUEUED
+ * here and kept in txn_buf (txn_deferred). The first keyed command picks
+ * the node, and MULTI goes there followed by the kept commands and that
+ * command in one go, the way a -MOVED replay does (TXN_OP_REPLAY_MULTI).
+ * A transaction with no key at all runs, at EXEC, on the primary of a
+ * slot picked here (txn_pick_node()).
  *
  * MULTI itself is answered here and sent to the backend only just before
  * the first command that needs it, as a request of its own: were it
@@ -40,8 +53,6 @@ static const char RE_QUEUED[] = "+QUEUED\r\n";
 static const char RE_EMPTY[] = "*0\r\n";
 static const char RE_EXECABORT[] = "-EXECABORT Transaction discarded because of previous errors.\r\n";
 static const char RE_NOT_ALLOWED[] = "-ERR Command not allowed inside a transaction\r\n";
-static const char RE_NO_NODE[] =
-    "-ERR Command without a key can't come before the first keyed command of a transaction\r\n";
 static const char RE_CROSSSLOT[] = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
 static const char RE_UNMAPPED[] = "-ERR slot not mapped\r\n";
 
@@ -53,7 +64,33 @@ static const char CMD_UNWATCH[] = "*1\r\n$7\r\nUNWATCH\r\n";
 #define TXN_MAX_REDIRECTS 2
 
 /* Keyless commands queued on the transaction's node (see the top). */
-static const char *TXN_KEYLESS_CMDS[] = {"ECHO", "PING", "TIME", NULL};
+static const char *TXN_KEYLESS_CMDS[] = {"DBSIZE", "ECHO", "INFO", "KEYS", "PING", "RANDOMKEY", "SCAN", "TIME", NULL};
+/* Keyless commands queued there for these subcommands only. */
+static const struct {
+    const char *cmd;
+    const char *subs[5];
+} TXN_KEYLESS_SUBCMDS[] = {
+    {"COMMANDLOG", {"GET", "LEN", "HELP", NULL}}, {"FUNCTION", {"DUMP", "LIST", "STATS", "HELP", NULL}},
+    {"MODULE", {"LIST", "HELP", NULL}},           {"SCRIPT", {"EXISTS", "HELP", NULL}},
+    {"SLOWLOG", {"GET", "LEN", "HELP", NULL}},    {NULL, {NULL}},
+};
+
+static void txn_arity_error(Worker *w, ClientConn *cl, const char *cmd);
+
+/* Index in TXN_KEYLESS_SUBCMDS, -1 if cmd isn't there. */
+static int txn_subcmd_entry(const char *cmd) {
+    for (int i = 0; TXN_KEYLESS_SUBCMDS[i].cmd; i++)
+        if (!strcmp(cmd, TXN_KEYLESS_SUBCMDS[i].cmd)) return i;
+    return -1;
+}
+
+static int txn_subcmd_allowed(int entry, const char *sub, int sublen) {
+    for (int i = 0; TXN_KEYLESS_SUBCMDS[entry].subs[i]; i++) {
+        const char *s = TXN_KEYLESS_SUBCMDS[entry].subs[i];
+        if ((int)strlen(s) == sublen && !strncasecmp(sub, s, (size_t)sublen)) return 1;
+    }
+    return 0;
+}
 /* Single-key commands whose key isn't their first argument. */
 static const char *TXN_SUBCMD_KEY_CMDS[] = {"MEMORY", "OBJECT", "XGROUP", "XINFO", NULL};
 
@@ -92,6 +129,7 @@ static void txn_maybe_finish(ClientConn *cl) {
     cl->txn_replay_off = 0;
     cl->txn_redirects = 0;
     cl->txn_had_watch = 0;
+    cl->txn_deferred = 0;
 }
 
 /* A new MULTI starts with an empty queue. */
@@ -100,17 +138,36 @@ static void txn_reset_queue(ClientConn *cl) {
     cl->txn_buf_len = cl->txn_cur_start = 0;
     cl->txn_replay_off = 0;
     cl->txn_redirects = 0;
+    cl->txn_deferred = 0;
 }
 
-static void txn_push_name(ClientConn *cl) {
+/* 0, or -1 out of memory: txn_ncmds then doesn't count this command. */
+static int txn_push_name(ClientConn *cl) {
     if (cl->txn_ncmds == cl->txn_cmds_cap) {
         int nc = cl->txn_cmds_cap ? cl->txn_cmds_cap * 2 : 16;
         char(*tmp)[24] = realloc(cl->txn_cmds, (size_t)nc * sizeof(*tmp));
-        if (!tmp) return; /* only costs the per-element RESP2 downgrade */
+        if (!tmp) return -1; /* only costs the per-element RESP2 downgrade */
         cl->txn_cmds = tmp;
         cl->txn_cmds_cap = nc;
     }
     memcpy(cl->txn_cmds[cl->txn_ncmds++], cl->txn_cur_name, sizeof(cl->txn_cur_name));
+    return 0;
+}
+
+/* Appends buf[0..len) to txn_buf whatever transaction-replay-buffer-size
+ * says. 0, or -1 out of memory. */
+static int txn_buf_append(ClientConn *cl, const char *buf, int len) {
+    if (cl->txn_buf_cap < cl->txn_buf_len + len) {
+        int nc = cl->txn_buf_cap ? cl->txn_buf_cap : 4096;
+        while (nc < cl->txn_buf_len + len) nc *= 2;
+        char *tmp = realloc(cl->txn_buf, (size_t)nc);
+        if (!tmp) return -1;
+        cl->txn_buf = tmp;
+        cl->txn_buf_cap = nc;
+    }
+    memcpy(cl->txn_buf + cl->txn_buf_len, buf, (size_t)len);
+    cl->txn_buf_len += len;
+    return 0;
 }
 
 /* Lets go of the pinned connection: back to its pool (clean = no MULTI or
@@ -213,19 +270,7 @@ void txn_record(ClientConn *cl, const char *buf, int len) {
         cl->txn_buf_len = cl->txn_cur_start = 0;
         return;
     }
-    if (cl->txn_buf_cap < cl->txn_buf_len + len) {
-        int nc = cl->txn_buf_cap ? cl->txn_buf_cap : 4096;
-        while (nc < cl->txn_buf_len + len) nc *= 2;
-        char *tmp = realloc(cl->txn_buf, (size_t)nc);
-        if (!tmp) {
-            cl->txn_replay_off = 1;
-            return;
-        }
-        cl->txn_buf = tmp;
-        cl->txn_buf_cap = nc;
-    }
-    memcpy(cl->txn_buf + cl->txn_buf_len, buf, (size_t)len);
-    cl->txn_buf_len += len;
+    if (txn_buf_append(cl, buf, len) < 0) cl->txn_replay_off = 1;
 }
 
 /* The op whose outcome the client is waiting for: a deferred or replayed
@@ -387,6 +432,47 @@ static void txn_reject_dirty(Worker *w, ClientConn *cl, const char *reply, int l
 }
 #define REJECT_DIRTY(w, cl, lit) txn_reject_dirty((w), (cl), (lit), (int)sizeof(lit) - 1)
 
+/* The node a keyless-only transaction runs on: the owner of some mapped
+ * slot, spread over the slots (so over the primaries, by their share). -1
+ * if no slot is mapped. */
+static int txn_pick_node(Worker *w) {
+    static __thread unsigned next;
+    int start = (int)((next++ * 1031u) % CLUSTER_SLOTS);
+    for (int i = 0; i < CLUSTER_SLOTS; i++) {
+        int ni = w->topo.slot_map[(start + i) % CLUSTER_SLOTS];
+        if (ni >= 0 && ni < w->topo.node_count) return ni;
+    }
+    return -1;
+}
+
+/* The transaction has just got its node (cl->txn_node), with keyless
+ * commands kept back so far: MULTI goes there, then those commands and the
+ * current one (phase TXN_OP_QUEUE, whole in hbuf / pbuf) or EXEC (phase
+ * TXN_OP_EXEC) in one go -- a replay of what's in txn_buf (see
+ * TXN_OP_REPLAY_MULTI in txn_reply()). */
+static void txn_flush_deferred(Worker *w, ClientConn *cl, const char *cmd, int phase) {
+    if (phase == TXN_OP_QUEUE) {
+        const char *src = cl->using_pbuf ? cl->pbuf : cl->hbuf;
+        int len = cl->using_pbuf ? cl->pbuf_len : cl->hbuf_len;
+        cl->txn_cur_start = cl->txn_buf_len;
+        if (txn_buf_append(cl, src, len) < 0) {
+            client_send_error(w, cl, "out of memory");
+            close_client(w, cl);
+            return;
+        }
+        snprintf(cl->txn_cur_name, sizeof(cl->txn_cur_name), "%s", cmd);
+        cl->cmd_remaining = 0;
+    }
+    LOG_DEBUG(LC_PROXY,
+              "[worker %d] client-fd=%d: transaction on node [%d] %s:%d, sending %d keyless command(s) kept %s",
+              w->thread_id, cl->fd, cl->txn_node, w->topo.nodes[cl->txn_node].ip, w->topo.nodes[cl->txn_node].port,
+              cl->txn_ncmds, phase == TXN_OP_EXEC ? "and EXEC" : "and the first keyed one");
+    cl->txn_deferred = 0;
+    cl->txn_saved_op = phase;
+    cl->txn_op = TXN_OP_REPLAY_MULTI;
+    txn_send_cmd(w, cl);
+}
+
 /* Forwards the current command as one queued inside MULTI. */
 static void txn_forward_queued(Worker *w, ClientConn *cl, const char *cmd) {
     if (cl->txn_dirty || cl->txn_watch_lost) {
@@ -404,15 +490,52 @@ static void txn_forward_queued(Worker *w, ClientConn *cl, const char *cmd) {
         if (r > 0) txn_buffered_complete(w, cl, cmd);
         return;
     }
+    if (cl->txn_deferred) {
+        txn_flush_deferred(w, cl, cmd, TXN_OP_QUEUE);
+        return;
+    }
     snprintf(cl->txn_cur_name, sizeof(cl->txn_cur_name), "%s", cmd);
     cl->txn_op = TXN_OP_QUEUE;
     cl->txn_cur_start = cl->txn_buf_len;
     txn_send_cmd(w, cl);
 }
 
+/* A keyless command before the transaction has a node: answered +QUEUED
+ * now, sent with the first keyed command or EXEC (txn_flush_deferred()). */
+static void txn_defer(Worker *w, ClientConn *cl, const char *cmd) {
+    if (cl->txn_dirty || cl->txn_watch_lost) {
+        cl->multi_count++;
+        client_reject_cmd(w, cl, RE_QUEUED, (int)sizeof(RE_QUEUED) - 1);
+        return;
+    }
+    if (!cl->using_pbuf && cl->hbuf_len < cl->total_cmd_len) {
+        int r = client_buffer_cmd(w, cl);
+        if (r > 0) txn_buffered_complete(w, cl, cmd);
+        return;
+    }
+    const char *src = cl->using_pbuf ? cl->pbuf : cl->hbuf;
+    int len = cl->using_pbuf ? cl->pbuf_len : cl->hbuf_len;
+    int max_payload = __atomic_load_n(&g_config.max_multikey_payload, __ATOMIC_RELAXED);
+    if ((long long)cl->txn_buf_len + len > max_payload) {
+        cl->txn_dirty = 1;
+        client_reject_error(w, cl, "transaction too large before its first keyed command");
+        return;
+    }
+    snprintf(cl->txn_cur_name, sizeof(cl->txn_cur_name), "%s", cmd);
+    if (txn_buf_append(cl, src, len) < 0 || txn_push_name(cl) < 0) {
+        client_send_error(w, cl, "out of memory");
+        close_client(w, cl);
+        return;
+    }
+    cl->txn_cur_start = cl->txn_buf_len;
+    cl->txn_deferred = 1;
+    cl->multi_count++;
+    client_reject_cmd(w, cl, RE_QUEUED, (int)sizeof(RE_QUEUED) - 1);
+}
+
 static void txn_queue_keyless(Worker *w, ClientConn *cl, const char *cmd) {
     if (cl->txn_node < 0) {
-        REJECT_DIRTY(w, cl, RE_NO_NODE);
+        txn_defer(w, cl, cmd);
         return;
     }
     txn_forward_queued(w, cl, cmd);
@@ -431,7 +554,7 @@ static void txn_queue_slot(Worker *w, ClientConn *cl, const char *cmd, int slot)
     txn_forward_queued(w, cl, cmd);
 }
 
-enum { Q_REJECT, Q_KEYLESS, Q_FIRST_ARG_KEY, Q_BUFFER };
+enum { Q_REJECT, Q_KEYLESS, Q_KEYLESS_SUB, Q_FIRST_ARG_KEY, Q_BUFFER };
 
 /* How a command inside MULTI is routed (see the top of this file). */
 static int txn_queue_kind(const char *cmd) {
@@ -440,7 +563,10 @@ static int txn_queue_kind(const char *cmd) {
     if (rpt == POOL_SUBSCRIPTION || rpt == POOL_ACL || rpt == POOL_TRANSACTION) return Q_REJECT;
     if (!strcmp(cmd, "WAIT") || !strcmp(cmd, "WAITAOF")) return Q_REJECT;
     CmdClass cls = classify_command(cmd, rpt);
-    if (cls == CMD_CLASS_NO_SLOT) return cmd_in_list(cmd, TXN_KEYLESS_CMDS) ? Q_KEYLESS : Q_REJECT;
+    if (cls == CMD_CLASS_NO_SLOT) {
+        if (cmd_in_list(cmd, TXN_KEYLESS_CMDS)) return Q_KEYLESS;
+        return txn_subcmd_entry(cmd) >= 0 ? Q_KEYLESS_SUB : Q_REJECT;
+    }
     if (cls == CMD_CLASS_SINGLE_KEY && !cmd_in_list(cmd, TXN_SUBCMD_KEY_CMDS)) return Q_FIRST_ARG_KEY;
     return Q_BUFFER;
 }
@@ -450,6 +576,12 @@ static void txn_queue(Worker *w, ClientConn *cl, const char *cmd, const char *ke
     switch (txn_queue_kind(cmd)) {
         case Q_REJECT: REJECT_DIRTY(w, cl, RE_NOT_ALLOWED); return;
         case Q_KEYLESS: txn_queue_keyless(w, cl, cmd); return;
+        case Q_KEYLESS_SUB: {
+            /* Decided on the subcommand, once it's all in pbuf. */
+            int r = client_buffer_cmd(w, cl);
+            if (r > 0) txn_buffered_complete(w, cl, cmd);
+            return;
+        }
         case Q_FIRST_ARG_KEY:
             if (keylen == 0)
                 txn_queue_keyless(w, cl, cmd); /* e.g. "GET" alone: the backend answers the arity error */
@@ -521,6 +653,18 @@ void txn_buffered_complete(Worker *w, ClientConn *cl, const char *cmd) {
         txn_queue_keyless(w, cl, cmd);
         return;
     }
+    if (kind == Q_KEYLESS_SUB) {
+        const char *sub;
+        int sublen;
+        if (!resp_get_nth_arg(cl->pbuf, cl->pbuf_len, 1, &sub, &sublen)) {
+            txn_arity_error(w, cl, cmd);
+        } else if (!txn_subcmd_allowed(txn_subcmd_entry(cmd), sub, sublen)) {
+            REJECT_DIRTY(w, cl, RE_NOT_ALLOWED);
+        } else {
+            txn_queue_keyless(w, cl, cmd);
+        }
+        return;
+    }
     const char *kp[512];
     int kl[512];
     int nk;
@@ -581,6 +725,17 @@ static void txn_exec(Worker *w, ClientConn *cl) {
          * must still answer nil if k changed). */
         cl->txn_op = TXN_OP_EXEC;
         txn_send_cmd(w, cl);
+        return;
+    }
+    if (cl->txn_deferred) {
+        /* Keyless commands only: any primary will do. */
+        if (cl->txn_node < 0) cl->txn_node = txn_pick_node(w);
+        if (cl->txn_node < 0) {
+            client_reject_cmd(w, cl, RE_UNMAPPED, (int)sizeof(RE_UNMAPPED) - 1);
+            txn_maybe_finish(cl);
+            return;
+        }
+        txn_flush_deferred(w, cl, "EXEC", TXN_OP_EXEC);
         return;
     }
     client_reject_cmd(w, cl, RE_EMPTY, (int)sizeof(RE_EMPTY) - 1);

@@ -430,6 +430,8 @@ struct ClientConn {
     int txn_replay_expect; /* replies still owed to a replay in flight */
     int txn_replay_bad;    /* a replayed command came back with something but +QUEUED */
     int txn_replay_moved;  /* node index of a -MOVED seen during the replay, -1 = none */
+    int txn_deferred;      /* keyless commands answered +QUEUED before the transaction had a
+                            * node: in txn_buf / txn_cmds, not sent anywhere yet */
     /* ── ACL identity (see src/acl.c) ──────────────────────────────────── */
     int acl_authenticated; /* 1 = using a non-default ACL identity */
     char acl_user[64];

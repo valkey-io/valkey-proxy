@@ -440,6 +440,24 @@ void run_redirect_tests(const char *host, int port, int *pass, int *fail) {
         CHECK(!strcmp(r, "*2\r\n+OK\r\n$2\r\nw2\r\n"), "MOVED first hit by a transaction without WATCH: replayed", pass,
               fail);
 
+        /* keyless commands kept back before the first key (issue #55) are
+         * replayed on the new owner along with it */
+        rdr_settle();
+        rdr_start_migration(src, dst, slot);
+        rdr_finish_migration(src, dst, slot);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "MULTI");
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "PING");
+        resp_send_raw_reply(fd, r, sizeof(r), 3, "SET", RDR_KEY2, "w5");
+        CHECK(!strcmp(r, "+QUEUED\r\n"), "MOVED first hit by the first key after a keyless command: +QUEUED", pass,
+              fail);
+        resp_send_raw_reply(fd, r, sizeof(r), 2, "GET", RDR_KEY2);
+        resp_send_raw_reply(fd, r, sizeof(r), 1, "EXEC");
+        CHECK(!strcmp(r, "*3\r\n+PONG\r\n+OK\r\n$2\r\nw5\r\n"), "... the keyless command was replayed with it", pass,
+              fail);
+        rdr_settle();
+        rdr_start_migration(dst, src, slot);
+        rdr_finish_migration(dst, src, slot);
+
         resp_send_raw_reply(fd, r, sizeof(r), 2, "WATCH", RDR_KEY);
         from = src;
         to = dst;
