@@ -276,9 +276,17 @@ on one backend connection, pinned to the client from its first `WATCH` or first 
   The first key used picks the slot and its node. A command with a key in another slot gets
   `-CROSSSLOT`.
 - **What can be queued**: commands with keys (single-key, same-slot multi-key such as `MGET`/`MSET`/`DEL`,
-  blocking commands, `EVAL`/`FCALL` with keys). Once the node is known, `PING`, `ECHO`, `TIME`,
-  `UNWATCH` and `EVAL`/`FCALL` with no keys can be queued too. Anything else (`SCAN`, `KEYS`, `INFO`,
-  `CLIENT`, `SELECT`, `HELLO`, `AUTH`, `ACL`, Pub/Sub, ...) gets an error.
+  blocking commands, `EVAL`/`FCALL` with keys), and keyless commands that run on the transaction's
+  node, as on the node a client is connected to: `PING`, `ECHO`, `TIME`, `UNWATCH`, `EVAL`/`FCALL`
+  with no keys, `DBSIZE`, `INFO`, `KEYS`, `SCAN`, `RANDOMKEY`, `SLOWLOG GET`/`LEN`,
+  `COMMANDLOG GET`/`LEN`, `MODULE LIST`, `SCRIPT EXISTS`, `FUNCTION LIST`/`DUMP`/`STATS` (and their
+  `HELP`). Inside a transaction these answer for that one node only, not for the whole cluster.
+  Anything else (`SCRIPT LOAD`, `CONFIG`, `FLUSHALL`, `CLIENT`, `SELECT`, `HELLO`, `AUTH`, `ACL`,
+  Pub/Sub, ...) gets an error.
+- **Keyless commands before the first key**: they are answered `+QUEUED` by the proxy and sent to
+  the node together with the first keyed command. A transaction with no key at all runs, at `EXEC`,
+  on any primary. An error such a command gets from the backend (a wrong number of arguments, for
+  example) then shows up as `-EXECABORT` at `EXEC`, not as an error when it was queued.
 - **Rejected commands**: a command rejected inside `MULTI`, by the proxy or by the backend, fails the
   transaction, and `EXEC` returns `-EXECABORT Transaction discarded because of previous errors.`.
   Errors raised while `EXEC` runs (for example `-WRONGTYPE`) come back as elements of `EXEC`'s array,

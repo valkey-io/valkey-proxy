@@ -334,9 +334,13 @@ including exactly which commands can be queued, are in [FEATURES.md](FEATURES.md
   use, the transaction waits for one. A client logged in as its own ACL user uses its own connection
   to that node instead.
 - **One slot:** the first key the transaction uses, in `WATCH` or in a queued command, picks the slot
-  and the node. A key in any other slot gets `-CROSSSLOT`. Keyless commands that only make sense on
-  one node (`PING`, `ECHO`, `TIME`, `UNWATCH`, and `EVAL`/`FCALL` with no keys) can be queued once
-  that node is known. Other keyless commands are rejected.
+  and the node. A key in any other slot gets `-CROSSSLOT`. Keyless commands that make sense on one
+  node (`PING`, `ECHO`, `TIME`, `UNWATCH`, `EVAL`/`FCALL` with no keys, and the read-only ones in
+  `TXN_KEYLESS_CMDS` / `TXN_KEYLESS_SUBCMDS` in `src/txn.c`) run on that node. Other keyless
+  commands are rejected. Keyless commands that come before any key are answered `+QUEUED` and kept
+  in `txn_buf` (`txn_deferred`). The first keyed command picks the node, and `MULTI`, the kept
+  commands and that command are sent there in one go, the same way a `-MOVED` replay works. A
+  transaction with no key at all runs, at `EXEC`, on the primary of a slot the proxy picks.
 - **`MULTI` goes out late:** the proxy answers `MULTI` itself and sends it to the backend only just
   before the first command that needs it, as a request of its own. That way, if the backend refuses
   `MULTI` (for example with `NOPERM`), the next command can't run outside the transaction by
