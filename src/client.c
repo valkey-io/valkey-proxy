@@ -207,6 +207,7 @@ void close_client(Worker *w, ClientConn *client) {
              (unsigned long long)client->id, (long long)(time(NULL) - client->connect_time));
     cmdlog_finish(&client->cmdlog, client, NULL, 0); /* closed before its reply */
     fd_unwatch(w, fd, EL_READABLE | EL_WRITABLE);
+    fd_rdma_untrack(w, fd);
     if (fd >= 0 && fd < g_config.max_connection) w->client_map[fd] = NULL;
     if (client->state == CS_WAITING_CONN && client->waiting_pool) {
         pool_remove_waiter(client->waiting_pool, client);

@@ -36,24 +36,27 @@ static int rdma_cm_listen(struct rdma_cm_id *id, int backlog) {
 #include <unistd.h>
 
 #define RDMA_CMD_SIZE        32u
-#define RDMA_MAX_WR          256u
+#define RDMA_MAX_WR          1024u
 #define RDMA_MIN_WR          16u
 #define RDMA_CONTROL_RESERVE 8u
+#define RDMA_SIGNAL_BATCH    64u
+#define RDMA_MAX_INLINE      96u
+#define RDMA_CQ_ACK_BATCH    64u
 #define RDMA_RX_SIZE         (1024u * 1024u)
 #define RDMA_MIN_WINDOW      (64u * 1024u)
 #define RDMA_MAX_WINDOW      (16u * 1024u * 1024u)
 #define RDMA_HANDSHAKE_MS    5000
-#define RDMA_DATA_WR_ID      UINT64_MAX
+#define RDMA_SEND_WR_BASE    (1ULL << 32)
+#define RDMA_DATA_WR_BASE    (2ULL << 32)
 
 enum RdmaPhase { RP_NEW, RP_ADDR, RP_ROUTE, RP_CONNECT, RP_ESTABLISHED };
 enum RdmaOpcode { RC_GET_FEATURE, RC_SET_FEATURE, RC_KEEPALIVE, RC_REGISTER };
 enum RdmaEvent { RE_CM = 1, RE_CQ, RE_KICK, RE_TIMER };
 
-typedef struct RdmaControl {
-    struct RdmaControl *next;
-    unsigned char *wire;
-    struct ibv_mr *mr;
-} RdmaControl;
+typedef struct RdmaQueuedControl {
+    struct RdmaQueuedControl *next;
+    unsigned char wire[RDMA_CMD_SIZE];
+} RdmaQueuedControl;
 
 typedef struct RdmaWindow {
     uint64_t addr;
@@ -74,6 +77,11 @@ typedef struct RdmaFd {
     int ready;
     int flushing;
     int started;
+    int kicked;
+    int cq_armed;
+    int rx_drained;
+    int polled_fast;
+    const void *registered_el;
     enum RdmaPhase phase;
     int64_t handshake_deadline;
     struct rdma_event_channel *cm;
@@ -81,15 +89,23 @@ typedef struct RdmaFd {
     struct ibv_pd *pd;
     struct ibv_comp_channel *comp;
     struct ibv_cq *cq;
+    unsigned int cq_events_to_ack;
     unsigned int wr_limit;
+    unsigned int signal_batch;
+    uint32_t max_inline_data;
+    uint32_t max_msg_sz;
     unsigned int sq_used;
     unsigned int data_outstanding;
+    unsigned int unsignaled_data;
     unsigned int queued_controls;
-    RdmaControl *pending_head;
-    RdmaControl *pending_tail;
-    RdmaControl *sent_controls;
-    unsigned char *recv_cmds;
-    struct ibv_mr *recv_cmd_mr;
+    RdmaQueuedControl *pending_head;
+    RdmaQueuedControl *pending_tail;
+    /* Combined command MR: [0..wr_limit-1] recv, [wr_limit..2*wr_limit-1] send. */
+    unsigned char *cmd_buf;
+    struct ibv_mr *cmd_mr;
+    uint16_t *send_free;
+    unsigned int send_free_top;
+    uint32_t *send_data_credits;
     unsigned char *rx;
     struct ibv_mr *rx_mr;
     uint32_t rx_received;
@@ -111,6 +127,7 @@ typedef struct RdmaRegistry {
 
 /* Registry slots grant no reference; callers must own the connection. */
 static _Atomic(RdmaRegistry *) rdma_registry;
+static _Atomic(unsigned int) rdma_next_comp_vec;
 
 _Static_assert(sizeof(uintptr_t) <= sizeof(uint64_t), "RDMA addresses require <=64-bit pointers");
 
@@ -221,7 +238,7 @@ static int rdma_fd_flags(int fd) {
 }
 
 static int rdma_add_internal(RdmaFd *c, int fd, unsigned int tag) {
-    struct epoll_event ev = {.events = EPOLLIN, .data.u32 = tag};
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.u32 = tag};
     return epoll_ctl(c->fd, EPOLL_CTL_ADD, fd, &ev);
 }
 
@@ -254,22 +271,19 @@ static int rdma_business(const RdmaFd *c) {
 static void rdma_kick(RdmaFd *c) {
     uint64_t one = 1;
     ssize_t n;
-    if (!rdma_business(c)) return;
+    if (c->kicked || !rdma_business(c)) return;
     do n = write(c->kick_fd, &one, sizeof(one));
     while (n < 0 && errno == EINTR);
-    if (n != (ssize_t)sizeof(one) && !(n < 0 && errno == EAGAIN)) rdma_fail(c, errno);
+    if (n == (ssize_t)sizeof(one))
+        c->kicked = 1;
+    else if (!(n < 0 && errno == EAGAIN))
+        rdma_fail(c, errno);
 }
 
 /* Dedicated pages keep provider DONTFORK from affecting unrelated heap storage. */
 static unsigned char *rdma_buffer(size_t size) {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
-}
-
-static void rdma_free_control(RdmaControl *cmd) {
-    if (cmd->mr) ibv_dereg_mr(cmd->mr);
-    if (cmd->wire) munmap(cmd->wire, RDMA_CMD_SIZE);
-    free(cmd);
 }
 
 static void rdma_put16(unsigned char *p, uint16_t value) {
@@ -300,44 +314,50 @@ static uint64_t rdma_get64(const unsigned char *p) {
     return be64toh(value);
 }
 
-static RdmaControl *rdma_control(RdmaFd *c, const unsigned char *wire) {
-    RdmaControl *cmd = calloc(1, sizeof(*cmd));
-    if (!cmd) goto fail;
-    cmd->wire = rdma_buffer(RDMA_CMD_SIZE);
-    if (!cmd->wire) goto fail;
-    memcpy(cmd->wire, wire, RDMA_CMD_SIZE);
-    cmd->mr = ibv_reg_mr(c->pd, cmd->wire, RDMA_CMD_SIZE, IBV_ACCESS_LOCAL_WRITE);
-    if (!cmd->mr) goto fail;
-    return cmd;
-fail:
-    rdma_fail(c, errno);
-    if (cmd) rdma_free_control(cmd);
-    return NULL;
-}
-
-static int rdma_post_control(RdmaFd *c, RdmaControl *cmd) {
-    struct ibv_sge sge = {.addr = (uint64_t)(uintptr_t)cmd->wire, .length = RDMA_CMD_SIZE, .lkey = cmd->mr->lkey};
+static int rdma_post_control_wire(RdmaFd *c, const unsigned char *wire) {
+    unsigned int slot;
+    unsigned char *dst;
+    struct ibv_sge sge;
     struct ibv_send_wr wr = {0}, *bad;
-    wr.wr_id = (uint64_t)(uintptr_t)cmd;
+    if (!c->send_free_top) {
+        rdma_fail(c, ENOBUFS);
+        return -1;
+    }
+    slot = c->send_free[--c->send_free_top];
+    dst = c->cmd_buf + (size_t)(c->wr_limit + slot) * RDMA_CMD_SIZE;
+    memcpy(dst, wire, RDMA_CMD_SIZE);
+    sge.addr = (uint64_t)(uintptr_t)dst;
+    sge.length = RDMA_CMD_SIZE;
+    sge.lkey = c->cmd_mr->lkey;
+    wr.wr_id = RDMA_SEND_WR_BASE + slot;
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.opcode = IBV_WR_SEND;
-    wr.send_flags = IBV_SEND_SIGNALED;
-    if (rdma_verbs(c, ibv_post_send(c->id->qp, &wr, &bad)) < 0) return -1;
+    wr.send_flags = IBV_SEND_SIGNALED | (RDMA_CMD_SIZE <= c->max_inline_data ? IBV_SEND_INLINE : 0);
+    if (rdma_verbs(c, ibv_post_send(c->id->qp, &wr, &bad)) < 0) {
+        c->send_free[c->send_free_top++] = (uint16_t)slot;
+        return -1;
+    }
+    /* RC/iWARP SQ executes in FIFO order: this signaled SEND also reaps any earlier unsignaled data WRs. */
+    c->send_data_credits[slot] = c->unsignaled_data;
+    c->unsignaled_data = 0;
     c->sq_used++;
-    cmd->next = c->sent_controls;
-    c->sent_controls = cmd;
     return 0;
 }
 
 static int rdma_queue_control(RdmaFd *c, const unsigned char *wire) {
-    RdmaControl *cmd;
+    RdmaQueuedControl *cmd;
     if (c->queued_controls >= c->wr_limit) {
         rdma_fail(c, ENOBUFS);
         return -1;
     }
-    cmd = rdma_control(c, wire);
-    if (!cmd) return -1;
+    cmd = malloc(sizeof(*cmd));
+    if (!cmd) {
+        rdma_fail(c, errno);
+        return -1;
+    }
+    cmd->next = NULL;
+    memcpy(cmd->wire, wire, RDMA_CMD_SIZE);
     if (c->pending_tail)
         c->pending_tail->next = cmd;
     else
@@ -364,56 +384,42 @@ static void rdma_update_ready(RdmaFd *c) {
 
 static void rdma_flush_controls(RdmaFd *c) {
     unsigned char wire[RDMA_CMD_SIZE] = {0};
-    RdmaControl *cmd;
     if (c->phase != RP_ESTABLISHED || c->failed || c->eof) return;
-    if (c->credit_pending && c->sq_used < c->wr_limit) {
+    if (c->credit_pending && c->sq_used < c->wr_limit && c->send_free_top > 0) {
         rdma_put16(wire, RC_REGISTER);
         rdma_put64(wire + 16, (uint64_t)(uintptr_t)c->rx);
         rdma_put32(wire + 24, RDMA_RX_SIZE);
         rdma_put32(wire + 28, c->rx_mr->rkey);
-        cmd = rdma_control(c, wire);
-        if (!cmd) return;
-        if (rdma_post_control(c, cmd) < 0) {
-            rdma_free_control(cmd);
-            return;
-        }
+        if (rdma_post_control_wire(c, wire) < 0) return;
         /* Reset offsets only after SEND grants the peer permission to reuse RX. */
         c->rx_received = c->rx_consumed = 0;
         c->credit_pending = 0;
         c->rx_announced = 1;
     }
-    while (c->pending_head && c->sq_used < c->wr_limit && !c->failed) {
-        cmd = c->pending_head;
-        /* Save next before post_control overwrites the in-flight list link. */
-        RdmaControl *next = cmd->next;
-        if (rdma_post_control(c, cmd) < 0) return;
-        c->pending_head = next;
-        if (!next) c->pending_tail = NULL;
+    while (c->pending_head && c->sq_used < c->wr_limit && c->send_free_top > 0 && !c->failed) {
+        RdmaQueuedControl *cmd = c->pending_head;
+        if (rdma_post_control_wire(c, cmd->wire) < 0) return;
+        c->pending_head = cmd->next;
+        if (!c->pending_head) c->pending_tail = NULL;
         c->queued_controls--;
+        free(cmd);
     }
     rdma_update_ready(c);
 }
 
-static int rdma_post_recv(RdmaFd *c, unsigned int slot) {
-    struct ibv_sge sge = {.addr = (uint64_t)(uintptr_t)(c->recv_cmds + slot * RDMA_CMD_SIZE),
-                          .length = RDMA_CMD_SIZE,
-                          .lkey = c->recv_cmd_mr->lkey};
-    struct ibv_recv_wr wr = {0}, *bad;
-    wr.wr_id = slot + 1;
-    wr.sg_list = &sge;
-    wr.num_sge = 1;
-    return rdma_verbs(c, ibv_post_recv(c->id->qp, &wr, &bad));
-}
-
 static int rdma_resources(RdmaFd *c) {
     struct ibv_device_attr device;
+    struct ibv_port_attr port;
     struct ibv_qp_init_attr attr = {0};
     unsigned int limit = RDMA_MAX_WR;
+    int comp_vec;
     if (!c->id->verbs || c->pd) {
         errno = EPROTO;
         goto fail;
     }
     if (rdma_verbs(c, ibv_query_device(c->id->verbs, &device)) < 0) return -1;
+    if (c->id->port_num > 0 && ibv_query_port(c->id->verbs, c->id->port_num, &port) == 0 && port.max_msg_sz > 0)
+        c->max_msg_sz = port.max_msg_sz;
     if (device.max_qp_wr < (int)RDMA_MIN_WR || device.max_cqe < (int)(2 * RDMA_MIN_WR) || device.max_sge < 1 ||
         c->id->verbs->num_comp_vectors < 1) {
         errno = ENOTSUP;
@@ -421,15 +427,22 @@ static int rdma_resources(RdmaFd *c) {
     }
     if (limit > (unsigned int)device.max_qp_wr) limit = (unsigned int)device.max_qp_wr;
     if (limit > (unsigned int)device.max_cqe / 2) limit = (unsigned int)device.max_cqe / 2;
+    if (limit > UINT16_MAX) limit = UINT16_MAX;
     c->wr_limit = limit;
+    c->signal_batch = limit / 4;
+    if (c->signal_batch > RDMA_SIGNAL_BATCH) c->signal_batch = RDMA_SIGNAL_BATCH;
+    if (c->signal_batch < 1) c->signal_batch = 1;
     c->pd = ibv_alloc_pd(c->id->verbs);
     if (!c->pd) goto fail;
     c->comp = ibv_create_comp_channel(c->id->verbs);
     if (!c->comp || rdma_fd_flags(c->comp->fd) < 0) goto fail;
     if (rdma_add_internal(c, c->comp->fd, RE_CQ) < 0) goto fail;
-    c->cq = ibv_create_cq(c->id->verbs, (int)(2 * limit), c, c->comp, 0);
+    comp_vec = (int)(atomic_fetch_add_explicit(&rdma_next_comp_vec, 1, memory_order_relaxed) %
+                     (unsigned int)c->id->verbs->num_comp_vectors);
+    c->cq = ibv_create_cq(c->id->verbs, (int)(2 * limit), c, c->comp, comp_vec);
     if (!c->cq) goto fail;
     if (rdma_verbs(c, ibv_req_notify_cq(c->cq, 0)) < 0) return -1;
+    c->cq_armed = 1;
     attr.send_cq = c->cq;
     attr.recv_cq = c->cq;
     attr.qp_type = IBV_QPT_RC;
@@ -437,21 +450,51 @@ static int rdma_resources(RdmaFd *c) {
     attr.cap.max_recv_wr = limit;
     attr.cap.max_send_sge = 1;
     attr.cap.max_recv_sge = 1;
-    if (rdma_create_qp(c->id, c->pd, &attr) < 0) goto fail;
+    attr.cap.max_inline_data = RDMA_MAX_INLINE;
+    if (rdma_create_qp(c->id, c->pd, &attr) < 0) {
+        memset(&attr, 0, sizeof(attr));
+        attr.send_cq = c->cq;
+        attr.recv_cq = c->cq;
+        attr.qp_type = IBV_QPT_RC;
+        attr.cap.max_send_wr = limit;
+        attr.cap.max_recv_wr = limit;
+        attr.cap.max_send_sge = 1;
+        attr.cap.max_recv_sge = 1;
+        if (rdma_create_qp(c->id, c->pd, &attr) < 0) goto fail;
+    }
     if (attr.cap.max_send_wr < limit || attr.cap.max_recv_wr < limit) {
         errno = ENOTSUP;
         goto fail;
     }
-    c->recv_cmds = rdma_buffer((size_t)limit * RDMA_CMD_SIZE);
-    if (!c->recv_cmds) goto fail;
-    c->recv_cmd_mr = ibv_reg_mr(c->pd, c->recv_cmds, (size_t)limit * RDMA_CMD_SIZE, IBV_ACCESS_LOCAL_WRITE);
-    if (!c->recv_cmd_mr) goto fail;
+    c->max_inline_data = attr.cap.max_inline_data > RDMA_MAX_INLINE ? RDMA_MAX_INLINE : attr.cap.max_inline_data;
+    c->cmd_buf = rdma_buffer((size_t)limit * 2u * RDMA_CMD_SIZE);
+    if (!c->cmd_buf) goto fail;
+    c->cmd_mr = ibv_reg_mr(c->pd, c->cmd_buf, (size_t)limit * 2u * RDMA_CMD_SIZE, IBV_ACCESS_LOCAL_WRITE);
+    if (!c->cmd_mr) goto fail;
+    c->send_free = malloc((size_t)limit * sizeof(*c->send_free));
+    c->send_data_credits = calloc((size_t)limit, sizeof(*c->send_data_credits));
+    if (!c->send_free || !c->send_data_credits) goto fail;
+    for (unsigned int i = 0; i < limit; i++) c->send_free[i] = (uint16_t)(limit - 1u - i);
+    c->send_free_top = limit;
     c->rx = rdma_buffer(RDMA_RX_SIZE);
     if (!c->rx) goto fail;
     c->rx_mr = ibv_reg_mr(c->pd, c->rx, RDMA_RX_SIZE, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!c->rx_mr) goto fail;
-    for (unsigned int i = 0; i < limit; i++) {
-        if (rdma_post_recv(c, i) < 0) return -1;
+    for (unsigned int base = 0; base < limit; base += 64u) {
+        struct ibv_recv_wr rwr[64], *bad;
+        struct ibv_sge rsge[64];
+        unsigned int batch = limit - base < 64u ? limit - base : 64u;
+        for (unsigned int i = 0; i < batch; i++) {
+            unsigned int slot = base + i;
+            rsge[i].addr = (uint64_t)(uintptr_t)(c->cmd_buf + (size_t)slot * RDMA_CMD_SIZE);
+            rsge[i].length = RDMA_CMD_SIZE;
+            rsge[i].lkey = c->cmd_mr->lkey;
+            rwr[i].wr_id = slot + 1;
+            rwr[i].sg_list = &rsge[i];
+            rwr[i].num_sge = 1;
+            rwr[i].next = (i + 1 < batch) ? &rwr[i + 1] : NULL;
+        }
+        if (rdma_verbs(c, ibv_post_recv(c->id->qp, &rwr[0], &bad)) < 0) return -1;
     }
     return 0;
 fail:
@@ -526,9 +569,8 @@ invalid:
     rdma_fail(c, EPROTO);
 }
 
-static void rdma_completion(RdmaFd *c, const struct ibv_wc *wc) {
+static void rdma_completion(RdmaFd *c, const struct ibv_wc *wc, unsigned int *repost_slots, int *repost_count) {
     unsigned int slot;
-    RdmaControl **link, *cmd;
     if (wc->status != IBV_WC_SUCCESS) {
         rdma_fail(c, EIO);
         return;
@@ -540,7 +582,7 @@ static void rdma_completion(RdmaFd *c, const struct ibv_wc *wc) {
             slot = (unsigned int)(wc->wr_id - 1);
             if (!c->failed || (c->eof && wc->opcode == IBV_WC_RECV_RDMA_WITH_IMM)) {
                 if (wc->opcode == IBV_WC_RECV) {
-                    rdma_receive_control(c, c->recv_cmds + slot * RDMA_CMD_SIZE, wc->byte_len);
+                    rdma_receive_control(c, c->cmd_buf + (size_t)slot * RDMA_CMD_SIZE, wc->byte_len);
                 } else {
                     uint32_t n = ntohl(wc->imm_data);
                     if (!(wc->wc_flags & IBV_WC_WITH_IMM) || !c->rx_announced || wc->byte_len != n ||
@@ -551,68 +593,101 @@ static void rdma_completion(RdmaFd *c, const struct ibv_wc *wc) {
                     }
                 }
             }
-            /* WRITE_WITH_IMM also consumes an RQ WQE; repost to avoid starving credit. */
-            if (!c->failed && !c->eof) rdma_post_recv(c, slot);
+            /* WRITE_WITH_IMM also consumes an RQ WQE; batch repost to avoid per-CQE lock/doorbell. */
+            if (!c->failed && !c->eof) repost_slots[(*repost_count)++] = slot;
             return;
-        case IBV_WC_RDMA_WRITE:
-            if (wc->wr_id != RDMA_DATA_WR_ID || !c->data_outstanding || !c->sq_used) goto invalid;
-            c->data_outstanding--;
-            c->sq_used--;
+        case IBV_WC_RDMA_WRITE: {
+            if (wc->wr_id <= RDMA_DATA_WR_BASE) goto invalid;
+            uint64_t count64 = wc->wr_id - RDMA_DATA_WR_BASE;
+            if (count64 > c->data_outstanding || count64 > c->sq_used) goto invalid;
+            unsigned int count = (unsigned int)count64;
+            c->data_outstanding -= count;
+            c->sq_used -= count;
             rdma_apply_peer(c);
             return;
-        case IBV_WC_SEND:
-            link = &c->sent_controls;
-            while (*link && (uint64_t)(uintptr_t)*link != wc->wr_id) link = &(*link)->next;
-            if (!*link || !c->sq_used) goto invalid;
-            cmd = *link;
-            *link = cmd->next;
-            c->sq_used--;
-            rdma_free_control(cmd);
+        }
+        case IBV_WC_SEND: {
+            if (wc->wr_id < RDMA_SEND_WR_BASE || wc->wr_id >= RDMA_SEND_WR_BASE + c->wr_limit) goto invalid;
+            slot = (unsigned int)(wc->wr_id - RDMA_SEND_WR_BASE);
+            uint32_t dc = c->send_data_credits[slot];
+            if (dc > c->data_outstanding || 1u + dc > c->sq_used || c->send_free_top >= c->wr_limit) goto invalid;
+            c->send_data_credits[slot] = 0;
+            c->data_outstanding -= dc;
+            c->sq_used -= 1u + dc;
+            c->send_free[c->send_free_top++] = (uint16_t)slot;
+            if (dc > 0) rdma_apply_peer(c);
             return;
+        }
         default: break;
     }
 invalid:
     rdma_fail(c, EPROTO);
 }
 
-static void rdma_poll_cq(RdmaFd *c) {
+static int rdma_poll_cq(RdmaFd *c) {
     struct ibv_wc wc[32];
-    int n;
+    unsigned int repost_slots[32];
+    struct ibv_recv_wr rwr[32], *bad;
+    struct ibv_sge rsge[32];
+    int n, total = 0;
+    if (!c->cq) return 0;
     do {
         n = ibv_poll_cq(c->cq, 32, wc);
         if (n < 0) {
             rdma_fail(c, EIO);
-            return;
+            return total;
         }
-        for (int i = 0; i < n; i++) rdma_completion(c, &wc[i]);
-    } while (n > 0);
+        total += n;
+        int repost_count = 0;
+        for (int i = 0; i < n; i++) rdma_completion(c, &wc[i], repost_slots, &repost_count);
+        if (repost_count > 0 && !c->failed && !c->eof) {
+            for (int i = 0; i < repost_count; i++) {
+                unsigned int slot = repost_slots[i];
+                rsge[i].addr = (uint64_t)(uintptr_t)(c->cmd_buf + (size_t)slot * RDMA_CMD_SIZE);
+                rsge[i].length = RDMA_CMD_SIZE;
+                rsge[i].lkey = c->cmd_mr->lkey;
+                rwr[i].wr_id = slot + 1;
+                rwr[i].sg_list = &rsge[i];
+                rwr[i].num_sge = 1;
+                rwr[i].next = (i + 1 < repost_count) ? &rwr[i + 1] : NULL;
+            }
+            if (rdma_verbs(c, ibv_post_recv(c->id->qp, &rwr[0], &bad)) < 0) return total;
+        }
+    } while (n == 32);
+    c->rx_drained = 1;
+    return total;
 }
 
-static void rdma_drain_cq(RdmaFd *c) {
+static void rdma_drain_cq(RdmaFd *c, int saw_cq, int rearm) {
     struct ibv_cq *cq;
     void *context;
     int ret;
     if (!c->cq) return;
-    for (;;) {
-        ret = ibv_get_cq_event(c->comp, &cq, &context);
+    if (saw_cq) {
+        /* One-shot ibv_req_notify_cq on a 1:1 comp_channel delivers one event per arm. */
+        do {
+            ret = ibv_get_cq_event(c->comp, &cq, &context);
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
-            if (errno == EINTR) continue;
             if (errno != EAGAIN) {
                 rdma_fail(c, errno);
                 epoll_ctl(c->fd, EPOLL_CTL_DEL, c->comp->fd, NULL);
             }
-            break;
-        }
-        ibv_ack_cq_events(cq, 1);
-        if (cq != c->cq) {
+        } else if (cq != c->cq) {
+            ibv_ack_cq_events(cq, 1);
             rdma_fail(c, EPROTO);
-            continue;
+        } else {
+            c->cq_armed = 0;
+            c->cq_events_to_ack++;
+            if (c->cq_events_to_ack >= RDMA_CQ_ACK_BATCH) {
+                ibv_ack_cq_events(c->cq, c->cq_events_to_ack);
+                c->cq_events_to_ack = 0;
+            }
+            if (rearm && !c->failed) {
+                if (rdma_verbs(c, ibv_req_notify_cq(c->cq, 0)) == 0) c->cq_armed = 1;
+            }
         }
-        /* Rearm before polling to close the empty-CQ/notification race. */
-        rdma_verbs(c, ibv_req_notify_cq(cq, 0));
-        rdma_poll_cq(c);
     }
-    /* CQEs may precede channel events, so poll even without a notification. */
     rdma_poll_cq(c);
     rdma_apply_peer(c);
     rdma_flush_controls(c);
@@ -715,56 +790,57 @@ static void rdma_check_handshake(RdmaFd *c) {
         rdma_fail(c, errno);
 }
 
-/* Re-kicking here would spin when business handlers have stopped I/O. */
-static int rdma_process(RdmaFd *c, int wait_ms) {
+/* Inner fds are registered EPOLLET, so a single epoll_wait drains c->fd's ready list. */
+static int rdma_process_ex(RdmaFd *c, int wait_ms, int rearm) {
     struct epoll_event events[4];
-    int total = 0, first = 1;
-    for (;;) {
-        int n = epoll_wait(c->fd, events, 4, wait_ms);
-        int timer = 0;
-        if (n < 0) {
-            if (errno == EINTR) return total;
-            rdma_fail(c, errno);
-            return -1;
-        }
-        if (!n && !first) return total;
-        first = 0;
-        total = 1;
-        for (int i = 0; i < n; i++) {
-            unsigned int tag = events[i].data.u32;
-            int source = -1;
-            if (tag == RE_CM)
-                source = c->cm->fd;
-            else if (tag == RE_CQ && c->comp)
-                source = c->comp->fd;
-            else if (tag == RE_KICK)
-                source = c->kick_fd;
-            else if (tag == RE_TIMER)
-                source = c->timer_fd;
-            if (source < 0) {
-                rdma_fail(c, EPROTO);
-                continue;
-            }
-            if (events[i].events & (EPOLLERR | EPOLLHUP)) {
-                rdma_fail(c, EIO);
-                /* A permanent HUP cannot drain to EAGAIN; remove it to avoid spinning. */
-                epoll_ctl(c->fd, EPOLL_CTL_DEL, source, NULL);
-            }
-            if (tag == RE_KICK) {
-                if (rdma_counter_drain(c->kick_fd) < 0) rdma_fail(c, errno);
-            } else if (tag == RE_TIMER) {
-                timer = 1;
-                if (rdma_counter_drain(c->timer_fd) < 0) rdma_fail(c, errno);
-            }
-        }
-        rdma_check_handshake(c);
-        rdma_drain_cm(c);
-        rdma_drain_cq(c);
-        if (timer && !c->ready) rdma_fail(c, ETIMEDOUT);
-        rdma_check_handshake(c);
-        /* Drain inner epoll's stale entries or outer EPOLLET can lose the next edge. */
-        wait_ms = 0;
+    int n = epoll_wait(c->fd, events, 4, wait_ms);
+    int timer = 0, saw_cm = 0, saw_cq = 0;
+    if (n < 0) {
+        if (errno == EINTR) return 0;
+        rdma_fail(c, errno);
+        return -1;
     }
+    for (int i = 0; i < n; i++) {
+        unsigned int tag = events[i].data.u32;
+        int source = -1;
+        if (tag == RE_CM) {
+            source = c->cm->fd;
+            saw_cm = 1;
+        } else if (tag == RE_CQ && c->comp) {
+            source = c->comp->fd;
+            saw_cq = 1;
+        } else if (tag == RE_KICK) {
+            source = c->kick_fd;
+        } else if (tag == RE_TIMER) {
+            source = c->timer_fd;
+        }
+        if (source < 0) {
+            rdma_fail(c, EPROTO);
+            continue;
+        }
+        if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+            rdma_fail(c, EIO);
+            /* A permanent HUP cannot drain to EAGAIN; remove it to avoid spinning. */
+            epoll_ctl(c->fd, EPOLL_CTL_DEL, source, NULL);
+        }
+        if (tag == RE_KICK) {
+            c->kicked = 0;
+            if (rdma_counter_drain(c->kick_fd) < 0) rdma_fail(c, errno);
+        } else if (tag == RE_TIMER) {
+            timer = 1;
+            if (rdma_counter_drain(c->timer_fd) < 0) rdma_fail(c, errno);
+        }
+    }
+    if (!c->ready) rdma_check_handshake(c);
+    if (saw_cm || !c->ready) rdma_drain_cm(c);
+    rdma_drain_cq(c, saw_cq, rearm);
+    if (timer && !c->ready) rdma_fail(c, ETIMEDOUT);
+    if (!c->ready) rdma_check_handshake(c);
+    return 1;
+}
+
+static int rdma_process(RdmaFd *c, int wait_ms) {
+    return rdma_process_ex(c, wait_ms, 1);
 }
 
 /* CM id destruction waits for retrieved events to be ACKed. */
@@ -788,7 +864,7 @@ static void rdma_discard_cm(RdmaFd *c) {
 }
 
 static void rdma_destroy(RdmaFd *c) {
-    RdmaControl *cmd, *next;
+    RdmaQueuedControl *cmd, *next;
     int saved = errno;
     if (!c) return;
     /* Destroy the QP before freeing MRs or buffers so DMA is quiescent. */
@@ -802,26 +878,31 @@ static void rdma_destroy(RdmaFd *c) {
     if (c->rx) munmap(c->rx, RDMA_RX_SIZE);
     if (c->tx_mr) ibv_dereg_mr(c->tx_mr);
     if (c->tx) munmap(c->tx, c->peer.size);
-    if (c->recv_cmd_mr) ibv_dereg_mr(c->recv_cmd_mr);
-    if (c->recv_cmds) munmap(c->recv_cmds, (size_t)c->wr_limit * RDMA_CMD_SIZE);
+    if (c->cmd_mr) ibv_dereg_mr(c->cmd_mr);
+    if (c->cmd_buf) munmap(c->cmd_buf, (size_t)c->wr_limit * 2u * RDMA_CMD_SIZE);
+    free(c->send_free);
+    free(c->send_data_credits);
     for (cmd = c->pending_head; cmd; cmd = next) {
         next = cmd->next;
-        rdma_free_control(cmd);
-    }
-    for (cmd = c->sent_controls; cmd; cmd = next) {
-        next = cmd->next;
-        rdma_free_control(cmd);
+        free(cmd);
     }
     if (c->cq) {
         struct ibv_cq *cq;
         void *context;
-        /* CQ destruction waits for ACKs, including flush events from QP teardown. */
+        /* CQ destruction waits for ACKs, including batched & flush events from QP teardown. */
         for (;;) {
             if (ibv_get_cq_event(c->comp, &cq, &context) < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
-            ibv_ack_cq_events(cq, 1);
+            if (cq == c->cq)
+                c->cq_events_to_ack++;
+            else
+                ibv_ack_cq_events(cq, 1);
+        }
+        if (c->cq_events_to_ack > 0) {
+            ibv_ack_cq_events(c->cq, c->cq_events_to_ack);
+            c->cq_events_to_ack = 0;
         }
         ibv_destroy_cq(c->cq);
     }
@@ -951,6 +1032,7 @@ static int rdma_listener_idle(RdmaFd *c) {
         for (int i = 0; i < n; i++) {
             unsigned int tag = events[i].data.u32;
             if (tag == RE_KICK) {
+                c->kicked = 0;
                 if (rdma_counter_drain(c->kick_fd) < 0) rdma_fail(c, errno);
             } else if (tag != RE_CM) {
                 rdma_fail(c, EPROTO);
@@ -986,6 +1068,7 @@ static void rdma_listener_reschedule(RdmaFd *c) {
             break;
         }
         if (!n) break;
+        c->kicked = 0;
         if (rdma_counter_drain(c->kick_fd) < 0) rdma_fail(c, errno);
     }
     if (!c->failed && rdma_add_internal(c, c->cm->fd, RE_CM) < 0) rdma_fail(c, errno);
@@ -1159,7 +1242,8 @@ int rdma_connect_fd(const char *host, int port, int timeout_ms) {
 
 ssize_t rdma_read_fd(int fd, void *buf, size_t size) {
     RdmaFd *c = rdma_require(fd);
-    int64_t deadline;
+    int64_t deadline = -1;
+    int have_deadline = 0;
     size_t n;
     if (!c) return -1;
     if (c->listener || (!buf && size)) {
@@ -1167,7 +1251,47 @@ ssize_t rdma_read_fd(int fd, void *buf, size_t size) {
         return -1;
     }
     if (!size) return 0;
-    if (rdma_deadline(c->timeout_ms, &deadline) < 0) return -1;
+    /* Zero-syscall fast path for established nonblocking connections. */
+    if (c->nonblocking && c->ready && !c->failed && !c->eof) {
+        n = c->rx_received - c->rx_consumed;
+        if (!n) {
+            if (c->rx_drained) {
+                /* CQ was already drained to empty in this event cycle; avoid a redundant poll/lock. */
+                c->rx_drained = 0;
+                errno = EAGAIN;
+                return -1;
+            }
+            int was_writable = rdma_writable(c);
+            rdma_poll_cq(c);
+            rdma_apply_peer(c);
+            rdma_flush_controls(c);
+            if (!was_writable && rdma_writable(c) && (c->desired & RDMA_WRITABLE)) rdma_kick(c);
+            n = c->rx_received - c->rx_consumed;
+        }
+        if (n) {
+            if (n >= size) {
+                n = size;
+                c->rx_drained = 0;
+            }
+            memcpy(buf, c->rx + c->rx_consumed, n);
+            c->rx_consumed += (uint32_t)n;
+            if (c->rx_consumed == RDMA_RX_SIZE && !c->failed && !c->eof) {
+                c->credit_pending = 1;
+                rdma_flush_controls(c);
+            }
+            /* Only kick when unread bytes remain so partial handlers do not lose READ edges. */
+            if (c->rx_received > c->rx_consumed && (c->desired & RDMA_READABLE)) rdma_kick(c);
+            return (ssize_t)n;
+        }
+        c->rx_drained = 0;
+        if (c->eof) return 0;
+        if (c->failed) {
+            errno = c->failed;
+            return -1;
+        }
+        errno = EAGAIN;
+        return -1;
+    }
     for (;;) {
         rdma_process(c, 0);
         n = c->rx_received - c->rx_consumed;
@@ -1179,22 +1303,21 @@ ssize_t rdma_read_fd(int fd, void *buf, size_t size) {
                 c->credit_pending = 1;
                 rdma_flush_controls(c);
             }
-            rdma_kick(c); /* partial handlers must not lose buffered READ edges */
+            if (c->rx_received > c->rx_consumed) rdma_kick(c);
             return (ssize_t)n;
         }
-        if (c->eof) {
-            rdma_kick(c);
-            return 0;
-        }
+        if (c->eof) return 0;
         if (c->failed) {
-            rdma_kick(c);
             errno = c->failed;
             return -1;
         }
         if (c->nonblocking) {
-            rdma_kick(c);
             errno = EAGAIN;
             return -1;
+        }
+        if (!have_deadline) {
+            if (rdma_deadline(c->timeout_ms, &deadline) < 0) return -1;
+            have_deadline = 1;
         }
         if (rdma_wait_until(c, deadline) < 0) {
             int error = errno;
@@ -1209,48 +1332,85 @@ ssize_t rdma_write_fd(int fd, const void *buf, size_t size) {
     RdmaFd *c = rdma_require(fd);
     struct ibv_sge sge;
     struct ibv_send_wr wr = {0}, *bad;
-    int64_t deadline;
+    int64_t deadline = -1;
+    int have_deadline = 0;
     uint32_t n;
+    int signal;
     if (!c) return -1;
     if (c->listener || (!buf && size)) {
         errno = EINVAL;
         return -1;
     }
     if (!size) return 0;
-    if (rdma_deadline(c->timeout_ms, &deadline) < 0) return -1;
-    for (;;) {
-        rdma_process(c, 0);
-        if (c->failed || c->eof) {
-            rdma_kick(c);
-            errno = c->eof ? EPIPE : c->failed;
-            return -1;
+    if (c->nonblocking && c->ready && !c->failed && !c->eof) {
+        if (!rdma_writable(c)) {
+            rdma_poll_cq(c);
+            rdma_apply_peer(c);
+            rdma_flush_controls(c);
+            if (c->rx_received > c->rx_consumed && (c->desired & RDMA_READABLE)) rdma_kick(c);
+            if (c->failed || c->eof) {
+                rdma_kick(c);
+                errno = c->eof ? EPIPE : c->failed;
+                return -1;
+            }
+            if (!rdma_writable(c)) {
+                errno = EAGAIN;
+                return -1;
+            }
         }
-        if (rdma_writable(c)) break;
-        if (c->nonblocking) {
-            rdma_kick(c);
-            errno = EAGAIN;
-            return -1;
-        }
-        if (rdma_wait_until(c, deadline) < 0) {
-            int error = errno;
-            rdma_kick(c);
-            errno = error;
-            return -1;
+    } else {
+        for (;;) {
+            rdma_process(c, 0);
+            if (c->failed || c->eof) {
+                rdma_kick(c);
+                errno = c->eof ? EPIPE : c->failed;
+                return -1;
+            }
+            if (rdma_writable(c)) break;
+            if (c->nonblocking) {
+                errno = EAGAIN;
+                return -1;
+            }
+            if (!have_deadline) {
+                if (rdma_deadline(c->timeout_ms, &deadline) < 0) return -1;
+                have_deadline = 1;
+            }
+            if (rdma_wait_until(c, deadline) < 0) {
+                int error = errno;
+                rdma_kick(c);
+                errno = error;
+                return -1;
+            }
         }
     }
     n = c->peer.size - c->tx_offset;
+    if (c->max_msg_sz && n > c->max_msg_sz) n = c->max_msg_sz;
     if (size < n) n = (uint32_t)size;
-    /* Reuse TX only after all WRITE completions, even if peer credit arrives first. */
-    memcpy(c->tx + c->tx_offset, buf, n);
     memset(&sge, 0, sizeof(sge));
-    sge.addr = (uint64_t)(uintptr_t)(c->tx + c->tx_offset);
-    sge.length = n;
-    sge.lkey = c->tx_mr->lkey;
-    wr.wr_id = RDMA_DATA_WR_ID;
+    if (n <= c->max_inline_data) {
+        sge.addr = (uint64_t)(uintptr_t)buf;
+        sge.length = n;
+        sge.lkey = 0;
+        wr.send_flags = IBV_SEND_INLINE;
+    } else {
+        /* Reuse TX only after all WRITE completions, even if peer credit arrives first. */
+        memcpy(c->tx + c->tx_offset, buf, n);
+        sge.addr = (uint64_t)(uintptr_t)(c->tx + c->tx_offset);
+        sge.length = n;
+        sge.lkey = c->tx_mr->lkey;
+        wr.send_flags = 0;
+    }
+    signal = (c->unsignaled_data + 1u >= c->signal_batch) || (c->tx_offset + n == c->peer.size) ||
+             (c->sq_used + 1u >= c->wr_limit - RDMA_CONTROL_RESERVE - 1u);
+    if (signal) {
+        wr.send_flags |= IBV_SEND_SIGNALED;
+        wr.wr_id = RDMA_DATA_WR_BASE + (uint64_t)(c->unsignaled_data + 1u);
+    } else {
+        wr.wr_id = RDMA_DATA_WR_BASE;
+    }
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-    wr.send_flags = IBV_SEND_SIGNALED;
     wr.imm_data = htonl(n);
     wr.wr.rdma.remote_addr = c->peer.addr + c->tx_offset;
     wr.wr.rdma.rkey = c->peer.key;
@@ -1259,10 +1419,13 @@ ssize_t rdma_write_fd(int fd, const void *buf, size_t size) {
         errno = c->failed;
         return -1;
     }
+    if (signal)
+        c->unsignaled_data = 0;
+    else
+        c->unsignaled_data++;
     c->tx_offset += n;
     c->sq_used++;
     c->data_outstanding++;
-    rdma_kick(c);
     return (ssize_t)n;
 }
 
@@ -1270,12 +1433,20 @@ int rdma_flush_fd(int fd) {
     RdmaFd *c = rdma_require(fd);
     if (!c) return -1;
     c->flushing = 1;
+    if (c->unsignaled_data > 0 && !c->failed && !c->eof && c->phase == RP_ESTABLISHED) {
+        unsigned char wire[RDMA_CMD_SIZE] = {0};
+        rdma_put16(wire, RC_KEEPALIVE);
+        if (c->sq_used < c->wr_limit && c->send_free_top > 0)
+            rdma_post_control_wire(c, wire);
+        else
+            rdma_queue_control(c, wire);
+    }
     rdma_process(c, 0);
     if (c->failed || c->eof) {
         errno = c->eof ? EPIPE : c->failed;
         return -1;
     }
-    rdma_kick(c);
+    if (!c->data_outstanding) rdma_kick(c);
     return c->data_outstanding ? 0 : 1;
 }
 
@@ -1301,23 +1472,42 @@ int rdma_watch(int fd, int mask) {
     RdmaFd *c = rdma_require(fd);
     uint64_t one = 1;
     ssize_t n;
+    int added;
     if (!c) return -1;
     if (mask & ~(RDMA_READABLE | RDMA_WRITABLE)) {
         errno = EINVAL;
         return -1;
     }
+    added = mask & ~c->desired;
     c->desired = mask;
     if (c->listener && (mask & RDMA_READABLE) && rdma_listener_readable(c)) {
-        do n = write(c->kick_fd, &one, sizeof(one));
-        while (n < 0 && errno == EINTR);
-        if (n != (ssize_t)sizeof(one) && !(n < 0 && errno == EAGAIN)) rdma_fail(c, errno);
+        if (!c->kicked) {
+            do n = write(c->kick_fd, &one, sizeof(one));
+            while (n < 0 && errno == EINTR);
+            if (n == (ssize_t)sizeof(one))
+                c->kicked = 1;
+            else if (!(n < 0 && errno == EAGAIN))
+                rdma_fail(c, errno);
+        }
     }
-    rdma_kick(c);
+    if (added) rdma_kick(c);
     /* Retain CM/CQ/timer monitoring at business mask zero so controls progress. */
     return RDMA_READABLE;
 }
 
-int rdma_events(int fd) {
+int rdma_watch_el(int fd, int mask, const void *el) {
+    RdmaFd *c = rdma_require(fd);
+    if (!c) return -1;
+    if (rdma_watch(fd, mask) < 0) return -1;
+    return c->registered_el == el ? 1 : 0;
+}
+
+void rdma_mark_el(int fd, const void *el) {
+    RdmaFd *c = rdma_lookup(fd);
+    if (c) c->registered_el = el;
+}
+
+int rdma_events_ex(int fd, int rearm) {
     RdmaFd *c = rdma_require(fd);
     if (!c) return -1;
     if (c->listener) {
@@ -1326,7 +1516,38 @@ int rdma_events(int fd) {
         if (pending > 0) return c->desired & RDMA_READABLE;
         return 0;
     }
-    rdma_process(c, 0);
+    if (!c->ready) rearm = 1;
+    rdma_process_ex(c, 0, rearm);
+    if (!rearm) c->polled_fast = 1;
+    return rdma_business(c);
+}
+
+int rdma_events(int fd) {
+    return rdma_events_ex(fd, 1);
+}
+
+int rdma_poll_ready(int fd) {
+    RdmaFd *c = rdma_lookup(fd);
+    if (!c || c->listener || !c->ready) return 0;
+    c->polled_fast = 1;
+    if (rdma_poll_cq(c) > 0) {
+        rdma_apply_peer(c);
+        rdma_flush_controls(c);
+    }
+    return rdma_business(c);
+}
+
+int rdma_arm_before_sleep(int fd) {
+    RdmaFd *c = rdma_lookup(fd);
+    if (!c || c->listener || !c->polled_fast) return 0;
+    c->polled_fast = 0;
+    rdma_process_ex(c, 0, 1);
+    if (c->cq && !c->cq_armed && !c->failed && !c->eof) {
+        if (rdma_verbs(c, ibv_req_notify_cq(c->cq, 0)) == 0) c->cq_armed = 1;
+        rdma_poll_cq(c);
+        rdma_apply_peer(c);
+        rdma_flush_controls(c);
+    }
     return rdma_business(c);
 }
 

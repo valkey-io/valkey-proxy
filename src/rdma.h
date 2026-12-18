@@ -28,7 +28,17 @@ void rdma_nonblocking(int fd);
 void rdma_timeout(int fd, int ms);
 /* Keep physical READ interest at mask zero so control traffic can progress. */
 int rdma_watch(int fd, int mask);
+/* Returns 1 if fd is already registered on el (skip epoll_ctl), 0 if it must be added, -1 on error. */
+int rdma_watch_el(int fd, int mask, const void *el);
+/* Record el after el_api_add() succeeds so a failed add is not cached. */
+void rdma_mark_el(int fd, const void *el);
 int rdma_events(int fd);
+/* Suppress CQ notification re-arm while the worker is actively polling in userspace. */
+int rdma_events_ex(int fd, int rearm);
+/* Pure userspace CQ poll (0 syscalls); returns ready business mask. */
+int rdma_poll_ready(int fd);
+/* Re-arm CQ interrupts and drain any final events before sleeping in el_poll(-1). */
+int rdma_arm_before_sleep(int fd);
 int rdma_sockname(int fd, struct sockaddr *addr, socklen_t *len, int peer);
 
 #else
@@ -91,7 +101,30 @@ static inline int rdma_watch(int fd, int mask) {
     (void)fd;
     return mask;
 }
+static inline int rdma_watch_el(int fd, int mask, const void *el) {
+    (void)fd;
+    (void)mask;
+    (void)el;
+    return 0;
+}
+static inline void rdma_mark_el(int fd, const void *el) {
+    (void)fd;
+    (void)el;
+}
 static inline int rdma_events(int fd) {
+    (void)fd;
+    return 0;
+}
+static inline int rdma_events_ex(int fd, int rearm) {
+    (void)fd;
+    (void)rearm;
+    return 0;
+}
+static inline int rdma_poll_ready(int fd) {
+    (void)fd;
+    return 0;
+}
+static inline int rdma_arm_before_sleep(int fd) {
     (void)fd;
     return 0;
 }

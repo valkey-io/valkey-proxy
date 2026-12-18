@@ -18,26 +18,41 @@ The default build has no RDMA dependency. Install the `librdmacm` and `libibverb
 development packages and a driver for your RDMA NIC, then build with
 `make USE_RDMA=1` (optionally `NO_TLS=1`). Use a clean build when changing TLS flags.
 
-Client and backend transports are selected independently, both defaulting to `tcp`:
+The TCP (`bind` / `port`) and RDMA (`rdma-bind` / `rdma-port`) listeners can
+run together. `rdma-port` defaults to 0 (off). `rdma-bind` accepts one address;
+omitting it binds RDMA to a wildcard, independently of `bind`. Use `port 0`
+with a nonzero `rdma-port` for an RDMA-only frontend. TLS does not wrap the
+RDMA listener.
 
 ```conf
-frontend-transport rdma
+bind 192.168.2.100
+port 7777
+rdma-bind 192.168.2.100
+rdma-port 7778
+
+server-ip 192.168.1.100
+server-port 6379
 backend-transport rdma
-backend-rdma-port-offset 1
 ```
 
-`port` is the client RDMA listener when `frontend-transport` is `rdma`.
-`server-port` remains the seed's advertised TCP port: the offset is added to it
-and every port discovered by `CLUSTER NODES`, including replicas and refreshes.
-For example, Valkey TCP 6379 / RDMA 6380 requires offset 1. The default offset is 0.
-All backends must use the same offset. There is no TCP fallback on RDMA errors.
-TLS is available only with a TCP frontend; a Unix listener can still be enabled.
+Backend transport defaults to `tcp`. `server-ip` and `server-port` always
+specify the seed's TCP endpoint. The proxy uses TCP for `CLUSTER NODES` and,
+in RDMA mode, queries each primary and replica with `CONFIG GET rdma-port`
+over TCP at startup and on refresh. The backend ACL must permit these
+commands on the discovery connections. The proxy dials the IP advertised by
+`CLUSTER NODES` at the returned RDMA port, so each node must listen for RDMA
+on its advertised IP. Startup requires a positive RDMA port for each
+discovered node, and data connections never fall back to TCP.
 
 The wire protocol is Valkey's native RDMA transport (`make BUILD_RDMA=yes`),
-not the large-object module. Clients can use `valkey-cli --rdma -h <proxy> -p <port>`.
+not the large-object module. Clients can use `valkey-cli --rdma -h <proxy> -p <rdma-port>`.
 `make USE_RDMA=1 test-transport` builds `run-transport`; run it as
-`./run-transport <proxy> <port> tcp|rdma` for binary, pipeline, fan-out, transaction,
-RESP3 and Pub/Sub checks. Run this against all four frontend/backend combinations.
+`./run-transport <proxy> <port> tcp|rdma` against both listeners with each backend
+transport. It covers four concurrent connections with byte-for-byte 1 KiB SET/GET
+checks, large values, pipelining, fan-out, transactions, RESP3 and Pub/Sub.
+`./run-transport --bgsave-only <valkey-node> <port> tcp|rdma` checks the
+BGSAVE reply directly on an isolated Valkey node. It writes an RDB; do not
+run it on a shared backend. The proxy does not route BGSAVE.
 
 ### Code style
 

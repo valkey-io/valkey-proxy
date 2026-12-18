@@ -448,7 +448,7 @@ struct FanoutCtx {
 /* ── cluster / config ───────────────────────────────────────────────── */
 typedef struct {
     char node_id[64], ip[64];
-    int port;
+    int port, rdma_port;
     char flags[128];
     int is_master;
 } ClusterNode;
@@ -525,6 +525,18 @@ typedef struct {
      * client_run_buffered_input()). Sized to g_config.max_connection. */
     ClientConn **input_ready;
     int input_ready_len;
+    /* Connections (backend or client) with multiplexed output queued during the
+     * current event batch; flushed in one pass before el_poll() so small writes
+     * go out without an extra epoll round-trip or EL_WRITABLE arm/unarm churn. */
+    int *write_ready;
+    int *write_ready_next;
+    int write_ready_len;
+    uint8_t *write_queued;
+    /* Active RDMA fds owned by this worker for bounded userspace CQ polling.
+     * rdma_pos[fd] holds the index in rdma_fds[], or -1 if untracked. */
+    int *rdma_fds;
+    int *rdma_pos;
+    int rdma_fd_count;
     /* Set once worker_thread() has initialized db_lock and db_groups, so
      * PROXY POOLS on another worker knows it's safe to walk this one's
      * pools (see src/metrics.c). */
@@ -569,8 +581,9 @@ typedef struct {
     int server_port;
     char bind_ip[64];
     int proxy_port;
-    int frontend_rdma, backend_rdma;
-    int backend_rdma_port_offset; /* Added to every advertised TCP port, including the seed. */
+    char rdma_bind_ip[254];
+    int rdma_port;
+    int backend_rdma;
     int worker_thread_no, db;
     char unix_socket_path[256];
     int tls_enabled;
@@ -663,8 +676,23 @@ extern SSL_CTX *g_ssl_ctx;
 
 /* ── event mask helpers ─────────────────────────────────────────────── */
 void client_queue_buffered_input(Worker *w, ClientConn *client);
+static inline void fd_rdma_untrack(Worker *w, int fd) {
+    if (fd < 0 || fd >= g_config.max_connection || !w->rdma_pos) return;
+    int idx = w->rdma_pos[fd];
+    if (idx >= 0) {
+        int last = w->rdma_fds[--w->rdma_fd_count];
+        w->rdma_fds[idx] = last;
+        w->rdma_pos[last] = idx;
+        w->rdma_pos[fd] = -1;
+    }
+}
 static inline void fd_watch(Worker *w, int fd, int events) {
     if (fd < 0 || fd >= g_config.max_connection) return;
+    if (w->rdma_pos && w->rdma_pos[fd] < 0 && rdma_is_fd(fd)) {
+        int idx = w->rdma_fd_count++;
+        w->rdma_fds[idx] = fd;
+        w->rdma_pos[fd] = idx;
+    }
     w->fd_mask[fd] |= (uint8_t)events;
     el_add(w->el, fd, w->fd_mask[fd]);
     /* Every path that finishes a client command hands the client back to
@@ -686,7 +714,6 @@ static inline void fd_unwatch(Worker *w, int fd, int events) {
 void parse_conf(const char *path);
 void set_nonblocking(int fd);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
-int backend_connect_timeout(const char *host, int advertised_port, int timeout_ms);
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
 #ifdef USE_TLS
@@ -806,6 +833,7 @@ void mux_client_flush(Worker *w, ClientConn *client);
 void mux_client_release(ClientConn *client);
 void mux_conn_writable(Worker *w, PoolConn *conn);
 void mux_conn_readable(Worker *w, PoolConn *conn);
+void mux_flush_pending_writes(Worker *w);
 
 /* ── command routing ────────────────────────────────────────────────── */
 PoolType cmd_get_pool_type(const char *cmd);

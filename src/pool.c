@@ -76,9 +76,24 @@ int pool_new_fd(Worker *w, ConnPool *p) {
      * (a replica still finishing promotion, a node about to be grace-
      * released) would otherwise stall every client this worker is serving,
      * not just the one triggering the (re)connect. */
-    int fd = backend_connect_timeout(node->ip, node->port, g_config.backend_connect_timeout_ms);
+    int fd;
+    if (g_config.backend_rdma) {
+        if (!node->rdma_port) {
+            errno = EHOSTUNREACH;
+            fd = -1;
+        } else {
+            fd = rdma_connect_fd(node->ip, node->rdma_port, g_config.backend_connect_timeout_ms);
+        }
+    } else {
+        fd = tcp_connect_timeout(node->ip, node->port, g_config.backend_connect_timeout_ms);
+    }
     if (fd < 0) {
+        int saved_errno = errno;
+        if (g_config.backend_rdma)
+            LOG_WARN(LC_POOL, "could not connect via RDMA to Valkey at %s:%d (TCP port %d): %s", node->ip,
+                     node->rdma_port, node->port, strerror(saved_errno));
         stat_add(&p->stats.connect_failures, 1);
+        errno = saved_errno;
         return -1;
     }
     if (p->db != 0 && send_select(fd, p->db) < 0) {
@@ -333,6 +348,7 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
     }
 
     fd_unwatch(w, old_fd, EL_READABLE | EL_WRITABLE);
+    fd_rdma_untrack(w, old_fd);
     if (old_fd >= 0) {
         if (old_fd < g_config.max_connection) w->backend_map[old_fd] = NULL;
         transport_close(old_fd);
@@ -429,6 +445,7 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
              POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, p->count, p->count - 1);
 
     fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
+    fd_rdma_untrack(w, c->fd);
     if (c->fd >= 0) {
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
         transport_close(c->fd);

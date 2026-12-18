@@ -28,6 +28,10 @@ SSL_CTX *g_ssl_ctx;
 #define DEPTH_LIMIT 64u
 #define LINE_LIMIT  8192u
 
+#define THREAD_VALUE_SIZE 1024
+#define THREAD_CLEANUP_MS 30000u
+#define THREAD_KEY_TTL    "600" /* seconds; backstop for unacknowledged SETs or a hard timeout */
+
 typedef struct {
     int fd;
     const char *name;
@@ -57,8 +61,8 @@ typedef struct {
 
 static const char *target_host, *frontend;
 static int target_port, use_rdma;
-static char keys[KEY_COUNT][KEY_SIZE], channel[KEY_SIZE];
-static uint64_t write_calls, short_writes;
+static char key_prefix[80], keys[KEY_COUNT][KEY_SIZE], channel[KEY_SIZE];
+static _Atomic uint64_t write_calls, short_writes;
 
 static uint64_t now_ms(void) {
     return mono_us() / 1000;
@@ -113,8 +117,8 @@ static void connection_close(Connection *c) {
     if (c->fd >= 0) {
         int fd = c->fd;
         c->fd = -1;
-        write_calls += c->writes;
-        short_writes += c->short_writes;
+        atomic_fetch_add_explicit(&write_calls, c->writes, memory_order_relaxed);
+        atomic_fetch_add_explicit(&short_writes, c->short_writes, memory_order_relaxed);
         transport_close(fd);
     }
 }
@@ -550,8 +554,8 @@ static int test_binary(Connection *c, uint64_t d) {
     return rc;
 }
 
-static void pipeline_value(unsigned char value[PIPE_SIZE], unsigned index) {
-    for (size_t j = 0; j < PIPE_SIZE; j++) value[j] = (unsigned char)(j + index);
+static void indexed_value(unsigned char *value, size_t len, unsigned index) {
+    for (size_t j = 0; j < len; j++) value[j] = (unsigned char)(j + index);
     /* Encode the full index so replies 256 positions apart cannot look identical. */
     value[0] = (unsigned char)(index >> 24);
     value[1] = (unsigned char)(index >> 16);
@@ -567,7 +571,7 @@ static int test_pipeline(Connection *c, uint64_t d) {
     uint64_t before = c->short_writes;
     /* Large GET replies during this send phase could deadlock receive credits. */
     for (unsigned i = 0; i < PIPE_COUNT; i++) {
-        pipeline_value(value, i);
+        indexed_value(value, sizeof(value), i);
         const char *argv[] = {"SET", keys[4 + i], (const char *)value};
         size_t lens[] = {3, strlen(keys[4 + i]), PIPE_SIZE};
         if (append_command(c, &b, 3, argv, lens) < 0) goto done;
@@ -588,7 +592,7 @@ static int test_pipeline(Connection *c, uint64_t d) {
     if (send_all(c, b.data, b.len, d) < 0) goto done;
     for (unsigned i = 0; i < PIPE_COUNT; i++) {
         if (read_reply(c, &r, d) < 0) goto done;
-        pipeline_value(value, i);
+        indexed_value(value, sizeof(value), i);
         int check = expect_bytes(c, r, '$', value, sizeof(value));
         reply_free(r);
         r = NULL;
@@ -622,17 +626,17 @@ static unsigned slot_for_tag(const char *tag) {
 }
 
 static void make_keys(void) {
-    char prefix[80], tag[96];
-    snprintf(prefix, sizeof(prefix), "transport:%ld:%llu", (long)getpid(), (unsigned long long)mono_us());
-    snprintf(keys[0], KEY_SIZE, "%s:binary", prefix);
-    snprintf(keys[1], KEY_SIZE, "%s:hash", prefix);
-    snprintf(keys[2], KEY_SIZE, "%s:{txn}:a", prefix);
-    snprintf(keys[3], KEY_SIZE, "%s:{txn}:b", prefix);
-    snprintf(channel, sizeof(channel), "%s:channel", prefix);
-    for (unsigned i = 0; i < PIPE_COUNT; i++) snprintf(keys[4 + i], KEY_SIZE, "%s:pipe:%u", prefix, i);
+    char tag[96];
+    snprintf(key_prefix, sizeof(key_prefix), "transport:%ld:%llu", (long)getpid(), (unsigned long long)mono_us());
+    snprintf(keys[0], KEY_SIZE, "%s:binary", key_prefix);
+    snprintf(keys[1], KEY_SIZE, "%s:hash", key_prefix);
+    snprintf(keys[2], KEY_SIZE, "%s:{txn}:a", key_prefix);
+    snprintf(keys[3], KEY_SIZE, "%s:{txn}:b", key_prefix);
+    snprintf(channel, sizeof(channel), "%s:channel", key_prefix);
+    for (unsigned i = 0; i < PIPE_COUNT; i++) snprintf(keys[4 + i], KEY_SIZE, "%s:pipe:%u", key_prefix, i);
     unsigned slots[FAN_COUNT];
     for (unsigned i = 0, candidate = 0; i < FAN_COUNT; candidate++) {
-        snprintf(tag, sizeof(tag), "%s:slot:%u", prefix, candidate);
+        snprintf(tag, sizeof(tag), "%s:slot:%u", key_prefix, candidate);
         unsigned slot = slot_for_tag(tag), j;
         for (j = 0; j < i && slots[j] != slot; j++) {}
         if (j != i) continue;
@@ -640,6 +644,123 @@ static void make_keys(void) {
         snprintf(keys[4 + PIPE_COUNT + i], KEY_SIZE, "{%s}:multi", tag);
         i++;
     }
+}
+
+typedef struct {
+    unsigned id, count;
+    uint64_t deadline;
+    char error[512];
+} ParallelWorker;
+
+static void parallel_key(char key[KEY_SIZE], unsigned id, unsigned index) {
+    snprintf(key, KEY_SIZE, "%s:thread:%u:%u", key_prefix, id, index);
+}
+
+static int parallel_set_get(Connection *c, const ParallelWorker *w, unsigned *written, unsigned *checked) {
+    uint64_t d = w->deadline - THREAD_CLEANUP_MS;
+    if (test_ping(c, d) < 0) return -1;
+
+    char key[KEY_SIZE];
+    unsigned char value[THREAD_VALUE_SIZE];
+    for (unsigned i = 0; i < w->count; i++) {
+        parallel_key(key, w->id, i);
+        indexed_value(value, sizeof(value), (w->id << 16) | i);
+        /* Only clean up keys we acquired with NX and received an OK for. */
+        const char *argv[] = {"SET", key, (const char *)value, "EX", THREAD_KEY_TTL, "NX"};
+        size_t lengths[] = {3, strlen(key), sizeof(value), 2, sizeof(THREAD_KEY_TTL) - 1, 2};
+        if (command_text(c, d, 6, argv, lengths, '+', "OK", 2) < 0) return -1;
+        (*written)++;
+    }
+    for (unsigned i = 0; i < w->count; i++) {
+        parallel_key(key, w->id, i);
+        indexed_value(value, sizeof(value), (w->id << 16) | i);
+        const char *argv[] = {"GET", key};
+        if (command_text(c, d, 2, argv, NULL, '$', value, sizeof(value)) < 0) return -1;
+        (*checked)++;
+    }
+    return 0;
+}
+
+static int parallel_cleanup(Connection *c, const ParallelWorker *w, unsigned written) {
+    const unsigned batch = 128;
+    Buffer b = {0};
+    int rc = -1;
+    /* Bound each batch and avoid using fan-out for cleanup. */
+    for (unsigned first = 0; first < written; first += batch) {
+        unsigned end = first + batch < written ? first + batch : written;
+        b.len = 0;
+        for (unsigned i = first; i < end; i++) {
+            char key[KEY_SIZE];
+            parallel_key(key, w->id, i);
+            const char *argv[] = {"DEL", key};
+            if (append_command(c, &b, 2, argv, NULL) < 0) goto done;
+        }
+        if (send_all(c, b.data, b.len, w->deadline) < 0) goto done;
+        for (unsigned i = first; i < end; i++) {
+            Reply *r;
+            if (read_reply(c, &r, w->deadline) < 0) goto done;
+            int check = expect_integer(c, r, 1);
+            reply_free(r);
+            if (check < 0) goto done;
+        }
+    }
+    rc = 0;
+done:
+    free(b.data);
+    return rc;
+}
+
+static void *parallel_worker(void *arg) {
+    ParallelWorker *w = arg;
+    Connection c;
+    char name[32];
+    snprintf(name, sizeof(name), "thread-%u", w->id);
+    unsigned written = 0, checked = 0;
+    int rc = connection_open(&c, name, w->deadline - THREAD_CLEANUP_MS);
+    if (!rc) rc = parallel_set_get(&c, w, &written, &checked);
+    if (rc < 0) {
+        snprintf(w->error, sizeof(w->error), "SET %u/%u, GET %u/%u: %.400s", written, w->count, checked, w->count,
+                 c.error);
+        /* Never try cleanup on a potentially desynchronized command stream. */
+        connection_close(&c);
+        if (written) rc = connection_open(&c, name, w->deadline);
+    }
+    if (written && (rc < 0 || parallel_cleanup(&c, w, written) < 0)) {
+        fprintf(stderr, "%s: cleanup failed for %s:thread:%u:*: %s; remaining keys expire within %s s\n", name,
+                key_prefix, w->id, c.error, THREAD_KEY_TTL);
+        if (!w->error[0]) snprintf(w->error, sizeof(w->error), "cleanup: %.480s", c.error);
+    }
+    connection_close(&c);
+    return NULL;
+}
+
+static int test_parallel(Connection *c, uint64_t d) {
+    const unsigned counts[] = {128, 1024, 4096, 8191};
+    enum { workers = sizeof(counts) / sizeof(counts[0]) };
+    pthread_t threads[workers];
+    ParallelWorker args[workers] = {0};
+    unsigned started = 0;
+    for (; started < workers; started++) {
+        args[started] = (ParallelWorker){.id = started, .count = counts[started], .deadline = d};
+        int err = pthread_create(&threads[started], NULL, parallel_worker, &args[started]);
+        if (err) {
+            fail(c, "pthread_create thread-%u: %s", started, strerror(err));
+            break;
+        }
+    }
+    for (unsigned i = 0; i < started; i++) {
+        int err = pthread_join(threads[i], NULL);
+        if (err) {
+            /* A failed join cannot safely release the worker's arguments. */
+            fprintf(stderr, "FAIL thread-%u join: %s; cleanup may be incomplete\n", i, strerror(err));
+            _exit(1);
+        }
+        if (args[i].error[0])
+            fail(c, "thread-%u: %.480s", i, args[i].error);
+        else
+            printf("[frontend=%s] thread-%u: PING, %u x 1 KiB SET/GET verified, keys deleted\n", frontend, i, counts[i]);
+    }
+    return c->error[0] ? -1 : 0;
 }
 
 static int test_fanout(Connection *c, uint64_t d) {
@@ -939,8 +1060,13 @@ done:
 }
 
 int main(int argc, char **argv) {
+    const char *program = argv[0];
+    int bgsave_only = argc > 1 && !strcmp(argv[1], "--bgsave-only");
+    argc -= bgsave_only;
+    argv += bgsave_only;
     if (argc != 4 || !argv[1][0] || (strcmp(argv[3], "tcp") && strcmp(argv[3], "rdma"))) {
-        fprintf(stderr, "Usage: %s host port tcp|rdma (backend configured by runner)\n", argv[0]);
+        fprintf(stderr, "Usage: %s host port tcp|rdma (backend configured by runner)\n", program);
+        fprintf(stderr, "       %s --bgsave-only isolated-valkey-node port tcp|rdma (writes an RDB; no proxy)\n", program);
         return 2;
     }
     char *end;
@@ -961,9 +1087,9 @@ int main(int argc, char **argv) {
         perror("install signal handlers");
         return 1;
     }
-    make_keys();
     Connection c = {.fd = -1, .name = "main"};
-    uint64_t d = begin_item("connect (blocking, no fallback)", 10000);
+    const char *connect_item = bgsave_only ? "connect (isolated Valkey node)" : "connect (blocking, no fallback)";
+    uint64_t d = begin_item(connect_item, 10000);
     int failed = 0;
     if (use_rdma) {
         struct rlimit limit;
@@ -976,7 +1102,19 @@ int main(int argc, char **argv) {
     }
     int rc = c.error[0] ? -1 : connection_open(&c, "main", d);
     int connected = rc == 0;
-    if (end_item("connect (blocking, no fallback)", rc, &c) < 0) failed = 1;
+    if (end_item(connect_item, rc, &c) < 0) failed = 1;
+    if (bgsave_only) {
+        /* BGSAVE is not routed by the proxy. Exercise the upstream assertion on a direct node only. */
+        if (!connected) return 1;
+        const char *item = "BGSAVE (direct isolated Valkey node)";
+        const char *save[] = {"BGSAVE"};
+        const char expected[] = "Background saving started";
+        d = begin_item(item, 10000);
+        rc = command_text(&c, d, 1, save, NULL, '+', expected, sizeof(expected) - 1);
+        connection_close(&c);
+        return end_item(item, rc, &c) < 0;
+    }
+    make_keys();
     struct {
         const char *name;
         int (*run)(Connection *, uint64_t);
@@ -985,6 +1123,7 @@ int main(int argc, char **argv) {
         {"PING (proxy local)", test_ping, 10000},
         {"SET/GET (real backend)", test_set_get, 10000},
         {"binary 3MiB+17 SET/GET (full byte comparison)", test_binary, 60000},
+        {"4 independent connections: PING + 1 KiB SET/GET + cleanup", test_parallel, 120000u + THREAD_CLEANUP_MS},
         {"pipeline 512 SET + 512 GET (window/credit and ordering)", test_pipeline, 60000},
         {"64 distinct-slot MSET/MGET + DEL aggregation", test_fanout, 30000},
         {"HELLO 3 + RESP3 HGETALL (binary field)", test_resp3, 15000},
