@@ -12,12 +12,11 @@
  * only goes out without waiting when it goes to the same connection as the
  * ones still unanswered (sub_inflight). Otherwise a fence -- a PING of our
  * own, whose echo comes back after every reply sent before it -- is put
- * behind those, and the command is pushed back into the client's input
- * until the fence is back. Commands that may change whether the client is
- * subscribed (any unsubscribe, any subscribe while not subscribed, which
- * the backend may refuse) are fenced too, so the next command is routed by
- * the outcome; once the last fence is back, connections left without
- * subscriptions are released. */
+ * behind those, and the current header is kept until the fence is back.
+ * Commands that may change whether the client is subscribed (any unsubscribe,
+ * or any subscribe while not subscribed, which the backend may refuse) are
+ * fenced too. The next command is routed by the outcome. Once the last
+ * fence is back, connections left without subscriptions are released. */
 
 #define SUB_FENCE_TOKEN     "valkey-proxy-unsubscribe-fence"
 #define SUB_FENCE_TOKEN_LEN ((int)sizeof(SUB_FENCE_TOKEN) - 1)
@@ -167,24 +166,23 @@ static void sub_cmd_done(Worker *w, ClientConn *cl) {
 
 /* If replies are still owed on sub_inflight and the current command can't
  * simply queue behind them on that same connection (keep == sub_inflight),
- * fence sub_inflight and push the command back into the input: it is read
- * again once the fence is back. Returns 1 if held (or the client closed),
- * 0 to go on now. */
-static int sub_hold_for_inflight(Worker *w, ClientConn *cl, int cmdlen, const PoolConn *keep) {
+ * fence sub_inflight and keep the current header to retry after the reply.
+ * Returns 1 if held (or the client closed), 0 to go on now. */
+static int sub_hold_for_inflight(Worker *w, ClientConn *cl, const PoolConn *keep) {
     if (!cl->sub_inflight || cl->sub_inflight == keep) return 0;
-    if (sub_conn_send_fence(w, cl, cl->sub_inflight) < 0 || client_unread(cl, cl->hbuf, cmdlen) < 0) {
+    if (sub_conn_send_fence(w, cl, cl->sub_inflight) < 0) {
         close_client(w, cl);
         return 1;
     }
-    cl->hbuf_len = 0;
+    cl->retry_header = 1;
     cl->state = CS_READING_HDR;
     return 1;
 }
 
 /* Answers the current command with reply[0..len) instead of sending it on,
  * after every reply still owed to the client. */
-static void sub_reply_local(Worker *w, ClientConn *cl, int cmdlen, const char *reply, int len) {
-    if (sub_hold_for_inflight(w, cl, cmdlen, NULL)) return;
+static void sub_reply_local(Worker *w, ClientConn *cl, const char *reply, int len) {
+    if (sub_hold_for_inflight(w, cl, NULL)) return;
     if (client_obuf_append(w, cl, reply, len) < 0) {
         close_client(w, cl);
         return;
@@ -192,18 +190,18 @@ static void sub_reply_local(Worker *w, ClientConn *cl, int cmdlen, const char *r
     sub_cmd_done(w, cl);
 }
 
-static void sub_reply_error(Worker *w, ClientConn *cl, int cmdlen, const char *err) {
+static void sub_reply_error(Worker *w, ClientConn *cl, const char *err) {
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "%s%s\r\n", err[0] == '-' ? "" : "-ERR ", err);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    sub_reply_local(w, cl, cmdlen, buf, n);
+    sub_reply_local(w, cl, buf, n);
 }
 
 #define SUB_RESP2_ONLY_ALLOWED \
     "only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
 
 int pubsub_hold_before_cmd(Worker *w, ClientConn *client) {
-    return sub_hold_for_inflight(w, client, client->hbuf_len, NULL);
+    return sub_hold_for_inflight(w, client, NULL);
 }
 
 /* What a RESP2 subscriber may still run, as on Valkey (QUIT never gets
@@ -500,18 +498,18 @@ void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cm
     if (client->in_subscribe && client->resp == 2 && !cmd_in_list(cmd, SUB_RESP2_ALLOWED_CMDS)) {
         char err[300];
         sub_resp2_refusal(client, cmdlen, cmd, err, (int)sizeof(err));
-        sub_reply_error(w, client, cmdlen, err);
+        sub_reply_error(w, client, err);
         return;
     }
 
     int is_unsub = !strcmp(cmd, "UNSUBSCRIBE") || !strcmp(cmd, "PUNSUBSCRIBE");
     int ni = sub_home_node(w, client);
 
-    if (sub_hold_for_inflight(w, client, cmdlen, client->sub_conns[ni])) return;
+    if (sub_hold_for_inflight(w, client, client->sub_conns[ni])) return;
 
     PoolConn *conn = sub_conn_get(w, client, ni);
     if (!conn) {
-        sub_reply_error(w, client, cmdlen, "subscription pool full");
+        sub_reply_error(w, client, "subscription pool full");
         return;
     }
 

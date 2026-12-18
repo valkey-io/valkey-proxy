@@ -171,7 +171,7 @@ static int send_read_to_eof(const char *host, int port, const char *raw, char *o
     struct timeval tv = {3, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int len = (int)strlen(raw), n = 0;
-    if (write(fd, raw, (size_t)len) != len) {
+    if (write_all(fd, raw, (size_t)len) < 0) {
         close(fd);
         return -1;
     }
@@ -1010,6 +1010,64 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 1, "ECHO");
     CHECK(r[0] == '-', "ECHO: missing argument returns an error", pass, fail);
     */
+    /* End a full input buffer partway through SET, then put a GET and an
+     * inline command behind it. Reading PONG first forces a split request. */
+    {
+        char first[16384];
+        const char partial[] = "\r\n*3\r\n$3\r\nSET\r\n$12\r\ntc:gn:cursor\r\n$8\r\nabc";
+        memset(first, ' ', sizeof(first));
+        memcpy(first, "PING", 4);
+        memcpy(first + sizeof(first) - (sizeof(partial) - 1), partial, sizeof(partial) - 1);
+        const char rest[] = "defgh\r\n*2\r\n$3\r\nGET\r\n$12\r\ntc:gn:cursor\r\nECHO 'after SET'\r\n";
+        int pipeline_fd = proxy_connect(host, port);
+        struct timeval timeout = {3, 0};
+        int ok = pipeline_fd >= 0 &&
+                 setsockopt(pipeline_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+                 write_all(pipeline_fd, first, sizeof(first)) == 0 &&
+                 resp_next_str(pipeline_fd, r, sizeof(r)) && !strcmp(r, "+PONG") &&
+                 write_all(pipeline_fd, rest, sizeof(rest) - 1) == 0 &&
+                 resp_next_str(pipeline_fd, r, sizeof(r)) && !strcmp(r, "+OK") &&
+                 resp_next_str(pipeline_fd, r, sizeof(r)) && !strcmp(r, "abcdefgh") &&
+                 resp_next_str(pipeline_fd, r, sizeof(r)) && !strcmp(r, "after SET");
+        if (pipeline_fd >= 0) close(pipeline_fd);
+        CHECK(ok, "pipeline: split SET retains its key and value, then GET and inline ECHO reply in order", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:cursor");
+    }
+
+    /* Each ECHO must wait for the preceding multiplexed command. Both
+     * forms are retried before any subsequent buffered command can run. */
+    {
+        const char pipeline[] = "SET tc:gn:cursor v\r\n*2\r\n$4\r\nECHO\r\n$4\r\nresp\r\n"
+                                "GET tc:gn:cursor\r\nECHO 'inline reply'\r\nPING\r\nQUIT\r\n";
+        const char replies[] = "+OK\r\n$4\r\nresp\r\n$1\r\nv\r\n$12\r\ninline reply\r\n+PONG\r\n+OK\r\n";
+        int n = send_read_to_eof(host, port, pipeline, r, sizeof(r));
+        CHECK(n == (int)sizeof(replies) - 1 && !memcmp(r, replies, sizeof(replies) - 1),
+              "pipeline: RESP and inline commands retry in order behind multiplexed requests", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:cursor");
+    }
+
+    /* Cross the header boundary while buffering or discarding the body.
+     * PING is already on the wire when the final body bytes are read. */
+    {
+        enum { payload_len = 20000 };
+        char pipeline[payload_len + 128];
+        const char *commands[] = {"MSET", "UNSUPPORTED"};
+        const char *expected[] = {"+OK\r\n+PONG\r\n+OK\r\n", "-ERR unsupport command\r\n+PONG\r\n+OK\r\n"};
+        for (int i = 0; i < 2; i++) {
+            int off = snprintf(pipeline, sizeof(pipeline), "*3\r\n$%zu\r\n%s\r\n$12\r\ntc:gn:cursor\r\n$%d\r\n",
+                               strlen(commands[i]), commands[i], payload_len);
+            memset(pipeline + off, 'v', payload_len);
+            memcpy(pipeline + off + payload_len, "\r\nPING\r\nQUIT\r\n", sizeof("\r\nPING\r\nQUIT\r\n"));
+            int n = send_read_to_eof(host, port, pipeline, r, sizeof(r));
+            CHECK(n == (int)strlen(expected[i]) && !strcmp(r, expected[i]),
+                  i == 0 ? "pipeline: PING follows a large buffered MSET" : "pipeline: PING follows a discarded body",
+                  pass, fail);
+        }
+        proxy_cmd(fd, r, sizeof(r), 2, "STRLEN", "tc:gn:cursor");
+        CHECK(!strcmp(r, ":20000"), "pipeline: large MSET stores the whole value", pass, fail);
+        proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:cursor");
+    }
+
     /* ── RANDOMKEY ───────────────────────────────────────────────────── */
     /* ensure at least one key exists, then verify no error response */
     proxy_cmd(fd, r, sizeof(r), 3, "SET", "tc:gn:randkey:seed", "exists");

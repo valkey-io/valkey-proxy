@@ -195,9 +195,10 @@ of that command's routing decisions are based on the same layout.
 Commands typed as plain text (inline commands, like `PING` in telnet) are converted to the normal
 RESP format first. Any command can be sent this way; a line is at most 16KB.
 
-With pipelining, one read from the socket can contain several commands. Only the current command
-is kept in `hbuf`/`pbuf`; any bytes after it belong to later commands and wait in `qbuf` until their
-turn.
+With pipelining, one socket read can contain several commands. `hbuf` points to the current
+RESP command in the input buffer. A cursor marks the start of the next command. When a partial
+header starts after an earlier command and needs another socket read, the proxy first moves it
+to the front. The key offset stays valid across that move.
 
 ### 2. Deciding where the command goes (`cmd.c`)
 

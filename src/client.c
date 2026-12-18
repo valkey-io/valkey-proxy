@@ -103,43 +103,54 @@ int client_buffer_cmd(Worker *w, ClientConn *client) {
 }
 
 /* ── pipelined input ────────────────────────────────────────────────── */
-/* read() for client input: serves bytes pushed back by client_unread()
- * first, and only touches the socket once qbuf has been drained. */
 static ssize_t client_read(ClientConn *client, char *buf, size_t len) {
-    if (client->qbuf_len > 0) {
-        int queued = client->qbuf_len - client->qbuf_off;
-        int n = (size_t)queued < len ? queued : (int)len;
-        memcpy(buf, client->qbuf + client->qbuf_off, (size_t)n);
-        client->qbuf_off += n;
-        if (client->qbuf_off == client->qbuf_len) client->qbuf_off = client->qbuf_len = 0;
-        return n;
-    }
     ssize_t n = read(client->fd, buf, len);
     client->read_eagain = n < 0 && errno == EAGAIN;
     return n;
 }
 
-/* Push data[0..len) back in front of whatever is still queued, so the next
- * client_read() returns it first. Returns -1 on allocation failure. */
-int client_unread(ClientConn *client, const char *data, int len) {
-    if (len <= 0) return 0;
-    if (client->qbuf_off >= len) {
-        client->qbuf_off -= len;
-        memcpy(client->qbuf + client->qbuf_off, data, (size_t)len);
-        return 0;
+/* Reclaim the space occupied by earlier commands before a refill. At this
+ * point every buffered byte after hbuf belongs to the current header. */
+static void client_compact_header(ClientConn *client) {
+    if (client->hbuf_len > 0) memmove(client->input, client->hbuf, (size_t)client->hbuf_len);
+    client->hbuf = client->input;
+    client->input_off = client->input_len = client->hbuf_len;
+}
+
+/* Expose buffered bytes in place before reading from the socket. */
+static ssize_t client_fill_header(ClientConn *client) {
+    /* Inline conversion produces a complete command. A fence retries it
+     * without refilling; the next refill starts a new header. */
+    if (client->inline_resp) {
+        free(client->inline_resp);
+        client->inline_resp = NULL;
+        client->hbuf_len = 0;
     }
-    int queued = client->qbuf_len - client->qbuf_off;
-    if (client->qbuf_cap < queued + len) {
-        char *tmp = realloc(client->qbuf, (size_t)(queued + len));
-        if (!tmp) return -1;
-        client->qbuf = tmp;
-        client->qbuf_cap = queued + len;
+    if (client->hbuf_len == 0) client->hbuf = client->input + client->input_off;
+    if (client->input_off < client->input_len) {
+        int n = client->input_len - client->input_off;
+        client->hbuf_len += n;
+        client->input_off = client->input_len;
+        return n;
     }
-    memmove(client->qbuf + len, client->qbuf + client->qbuf_off, (size_t)queued);
-    memcpy(client->qbuf, data, (size_t)len);
-    client->qbuf_off = 0;
-    client->qbuf_len = queued + len;
-    return 0;
+    /* Reclaim the consumed prefix before refilling a partial header, so a
+     * few free bytes at the end do not force an extra short read. */
+    if (client->hbuf != client->input) client_compact_header(client);
+    ssize_t n = client_read(client, client->input + client->input_len, (size_t)(HDR_BUF_SIZE - client->input_len));
+    if (n > 0) {
+        client->hbuf_len += (int)n;
+        client->input_len += (int)n;
+        client->input_off = client->input_len;
+    }
+    return n;
+}
+
+/* Keep the next pipelined command in input until this one finishes. */
+static void client_trim_header(ClientConn *client, int len) {
+    if (client->hbuf_len > len) {
+        client->input_off -= client->hbuf_len - len;
+        client->hbuf_len = len;
+    }
 }
 
 /* Only these states consume client input; in any other one the current
@@ -162,7 +173,7 @@ static int client_wants_input(ClientConn *client) {
 }
 
 static int client_has_buffered_input(ClientConn *client) {
-    return client->qbuf_len > 0 && client_wants_input(client);
+    return client_input_pending(client) && client_wants_input(client);
 }
 
 void client_queue_buffered_input(Worker *w, ClientConn *client) {
@@ -183,7 +194,7 @@ static void client_unqueue_buffered_input(Worker *w, ClientConn *client) {
 }
 
 /* Called once per worker loop iteration: resumes every client that went
- * back to reading while pipelined commands were still queued in its qbuf.
+ * back to reading while pipelined commands were still buffered.
  * Bounded to the clients queued when the pass started, so one client's
  * long pipeline can't starve the event loop. */
 void client_run_buffered_input(Worker *w) {
@@ -248,7 +259,7 @@ void close_client(Worker *w, ClientConn *client) {
     free(client->wbuf);
     free(client->obuf);
     free(client->pbuf);
-    free(client->qbuf);
+    free(client->inline_resp);
 #ifdef USE_TLS
     if (client->ssl) {
         SSL_free(client->ssl);
@@ -685,6 +696,9 @@ void handle_client_writable(Worker *w, ClientConn *client) {
         if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
         fd_watch(w, client->fd, EL_READABLE);
         client->state = CS_READING_HDR;
+        client->hbuf_len = 0;
+        client->pbuf_len = 0;
+        client->using_pbuf = 0;
     } else {
         client_write_wbuf(w, client);
     }
@@ -832,7 +846,7 @@ static int inline_split_args(char *line, int len, const char **argv, int *argl, 
 
 /* hbuf starts with an inline command (anything but '*'). Once its whole
  * line has arrived, rewrite hbuf to the equivalent RESP command so the
- * normal RESP path can take over; bytes after the line go back to qbuf.
+ * normal RESP path can take over. Later lines stay in the input buffer.
  * Returns 1 if hbuf now holds a RESP command, 0 if there is nothing to
  * dispatch yet (line incomplete, empty, or rejected with an error reply),
  * -1 if the client was closed. */
@@ -840,11 +854,7 @@ static int client_inline_to_resp(Worker *w, ClientConn *client) {
     char *nl = memchr(client->hbuf, '\n', (size_t)client->hbuf_len);
     if (!nl) return 0;
     int linelen = (int)(nl - client->hbuf);
-    if (client_unread(client, nl + 1, client->hbuf_len - linelen - 1) < 0) {
-        client_send_error(w, client, "out of memory");
-        close_client(w, client);
-        return -1;
-    }
+    client_trim_header(client, linelen + 1);
     client->hbuf_len = 0;
     if (linelen > 0 && client->hbuf[linelen - 1] == '\r') linelen--;
 
@@ -868,25 +878,9 @@ static int client_inline_to_resp(Worker *w, ClientConn *client) {
         close_client(w, client);
         return -1;
     }
-    memcpy(client->hbuf, resp, (size_t)resp_len);
+    client->hbuf = client->inline_resp = resp;
     client->hbuf_len = resp_len;
-    free(resp);
     return 1;
-}
-
-/* hbuf may hold more than the command just parsed (a pipelining client
- * writes several at once): keep exactly this command in hbuf and push the
- * rest back to qbuf for the next round. Returns -1 if the client was
- * closed. */
-static int client_trim_hbuf(Worker *w, ClientConn *client, int total_cmd_len) {
-    if (client->hbuf_len <= total_cmd_len) return 0;
-    if (client_unread(client, client->hbuf + total_cmd_len, client->hbuf_len - total_cmd_len) < 0) {
-        client_send_error(w, client, "out of memory");
-        close_client(w, client);
-        return -1;
-    }
-    client->hbuf_len = total_cmd_len;
-    return 0;
 }
 
 /* ── client readable: parse and dispatch ────────────────────────────── */
@@ -917,7 +911,9 @@ static void client_process_input(Worker *w, ClientConn *client) {
     if (client->state == CS_DISCARDING_CMD) {
         char scratch[16384];
         while (client->cmd_remaining > 0) {
-            ssize_t n = client_read(client, scratch, sizeof(scratch));
+            size_t want = (size_t)client->cmd_remaining;
+            if (want > sizeof(scratch)) want = sizeof(scratch);
+            ssize_t n = client_read(client, scratch, want);
             if (n < 0) {
                 if (errno == EAGAIN) return;
                 close_client(w, client);
@@ -926,14 +922,6 @@ static void client_process_input(Worker *w, ClientConn *client) {
             if (n == 0) {
                 close_client(w, client);
                 return;
-            }
-            /* Bytes past this command belong to the next pipelined one. */
-            if (n > client->cmd_remaining) {
-                if (client_unread(client, scratch + client->cmd_remaining, (int)(n - client->cmd_remaining)) < 0) {
-                    close_client(w, client);
-                    return;
-                }
-                n = (ssize_t)client->cmd_remaining;
             }
             client->cmd_remaining -= n;
         }
@@ -1000,8 +988,10 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 int nc = client->pbuf_cap ? client->pbuf_cap * 2 : 4096;
                 if (nc > g_config.max_multikey_payload) {
                     client_send_error(w, client, "command too large");
-                    client->pbuf_len = 0;
-                    client->state = CS_READING_HDR;
+                    client->cmd_remaining = client->total_cmd_len - client->pbuf_len;
+                    client->hbuf_len = client->pbuf_len = 0;
+                    client->using_pbuf = 0;
+                    client->state = CS_DISCARDING_CMD;
                     fd_watch(w, client->fd, EL_READABLE);
                     return;
                 }
@@ -1013,8 +1003,13 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 client->pbuf = tmp;
                 client->pbuf_cap = nc;
             }
-            ssize_t n =
-                client_read(client, client->pbuf + client->pbuf_len, (size_t)(client->pbuf_cap - client->pbuf_len));
+            int want = client->total_cmd_len - client->pbuf_len;
+            if (want > client->pbuf_cap - client->pbuf_len) want = client->pbuf_cap - client->pbuf_len;
+            if (want <= 0) {
+                close_client(w, client);
+                return;
+            }
+            ssize_t n = client_read(client, client->pbuf + client->pbuf_len, (size_t)want);
             if (n < 0) {
                 if (errno == EAGAIN) return;
                 close_client(w, client);
@@ -1032,19 +1027,10 @@ static void client_process_input(Worker *w, ClientConn *client) {
         }
 
         if (rlen > 0) {
-            /* Bytes past this command belong to the next pipelined one. */
-            if (client->pbuf_len > rlen) {
-                if (client_unread(client, client->pbuf + rlen, client->pbuf_len - rlen) < 0) {
-                    client_send_error(w, client, "out of memory");
-                    close_client(w, client);
-                    return;
-                }
-                client->pbuf_len = rlen;
-            }
             char cmd2[64] = "";
-            const char *key2 = "";
+            int key_off2 = 0;
             int cl2 = 0, kl2 = 0, ac2 = 0, tc2 = 0;
-            resp_parse_header(client->pbuf, client->pbuf_len, cmd2, &cl2, &key2, &kl2, &ac2, &tc2);
+            resp_parse_header(client->pbuf, client->pbuf_len, cmd2, &cl2, &key_off2, &kl2, &ac2, &tc2);
             str_toupper(cmd2);
             PoolType pt2 = cmd_get_pool_type(cmd2);
             if (client->in_transaction || pt2 == POOL_TRANSACTION)
@@ -1066,28 +1052,25 @@ static void client_process_input(Worker *w, ClientConn *client) {
      * (edge-triggered epoll won't re-notify for a burst that already
      * arrived just because our per-call cap didn't fully consume it). */
     char cmd[64] = "";
-    const char *key = "";
+    int key_off = 0;
     int cmdlen = 0, keylen = 0, argc = 0, total_cmd_len = 0;
     int consumed;
     for (;;) {
-        int avail = HDR_BUF_SIZE - client->hbuf_len;
-        if (avail <= 0) {
-            client_send_error(w, client, "command header too large");
-            close_client(w, client);
-            return;
+        if (client->retry_header) {
+            client->retry_header = 0;
+        } else {
+            if (client->hbuf_len >= HDR_BUF_SIZE) {
+                client_send_error(w, client, "command header too large");
+                close_client(w, client);
+                return;
+            }
+            ssize_t n = client_fill_header(client);
+            if (n <= 0) {
+                if (n < 0 && errno == EAGAIN) return;
+                close_client(w, client);
+                return;
+            }
         }
-
-        ssize_t n = client_read(client, client->hbuf + client->hbuf_len, (size_t)avail);
-        if (n < 0) {
-            if (errno == EAGAIN) return;
-            close_client(w, client);
-            return;
-        }
-        if (n == 0) {
-            close_client(w, client);
-            return;
-        }
-        client->hbuf_len += (int)n;
 
         if (client->hbuf[0] != '*') {
             int r = client_inline_to_resp(w, client);
@@ -1095,16 +1078,16 @@ static void client_process_input(Worker *w, ClientConn *client) {
             if (r == 0) continue; /* need the rest of the line, or nothing to run */
         }
         consumed =
-            resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, &key, &keylen, &argc, &total_cmd_len);
+            resp_parse_header(client->hbuf, client->hbuf_len, cmd, &cmdlen, &key_off, &keylen, &argc, &total_cmd_len);
         if (consumed != 0) break;
         /* consumed==0: header incomplete, keep draining the socket */
     }
-    if (consumed < 0) {
+    if (consumed < 0 || total_cmd_len <= 0) {
         client_send_error(w, client, "protocol error");
         close_client(w, client);
         return;
     }
-    if (client_trim_hbuf(w, client, total_cmd_len) < 0) return;
+    client_trim_header(client, total_cmd_len);
 
     str_toupper(cmd);
     txn_reconcile(w, client);
@@ -1114,13 +1097,9 @@ static void client_process_input(Worker *w, ClientConn *client) {
     int mux_ok = client_can_mux(client, cmd, total_cmd_len);
     if (!mux_ok && client_mux_busy(client)) {
         /* Not multiplexable while earlier multiplexed replies are still
-         * owed: put it back and wait for those to be written out, then run
+         * owed: keep its header until those replies are written, then run
          * it the one-at-a-time way below as if it were alone. */
-        if (client_unread(client, client->hbuf, client->hbuf_len) < 0) {
-            close_client(w, client);
-            return;
-        }
-        client->hbuf_len = 0;
+        client->retry_header = 1;
         client->mux_barrier = 1;
         return;
     }
@@ -1160,7 +1139,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
     int need_whole = !strcmp(cmd, "HELLO") || !strcmp(cmd, "PROXY") || !strcmp(cmd, "INFO") || !strcmp(cmd, "CLIENT") ||
                      !strcmp(cmd, "CLUSTER") || !strcmp(cmd, "CONFIG") ||
                      (client->mux_cmd && cls == CMD_CLASS_SINGLE_KEY) ||
-                     (!strcmp(cmd, "ACL") && keylen == 3 && !strncasecmp(key, "CAT", 3)) || cls == CMD_CLASS_PUBSUB;
+                     (!strcmp(cmd, "ACL") && keylen == 3 && !strncasecmp(client->hbuf + key_off, "CAT", 3)) ||
+                     cls == CMD_CLASS_PUBSUB;
     if (need_whole && client->hbuf_len < total_cmd_len) {
         /* Too big to hold: reply with an error and skip the command's
          * bytes, so the connection and anything pipelined after it survive. */
@@ -1173,25 +1153,21 @@ static void client_process_input(Worker *w, ClientConn *client) {
             return;
         }
         while (client->hbuf_len < total_cmd_len) {
-            ssize_t n = client_read(client, client->hbuf + client->hbuf_len, (size_t)(HDR_BUF_SIZE - client->hbuf_len));
-            if (n < 0) {
-                if (errno == EAGAIN) return;
+            ssize_t n = client_fill_header(client);
+            if (n <= 0) {
+                if (n < 0 && errno == EAGAIN) return;
                 close_client(w, client);
                 return;
             }
-            if (n == 0) {
-                close_client(w, client);
-                return;
-            }
-            client->hbuf_len += (int)n;
         }
-        if (client_trim_hbuf(w, client, total_cmd_len) < 0) return;
+        client_trim_header(client, total_cmd_len);
     }
 
     /* ── CLIENT INFO bookkeeping: this is the single dispatch point shared by
      * every command class, so it's the right place to record the client's
      * last command/last-interaction time and the WATCH/SUBSCRIBE-family
      * counters that have no other tracking anywhere in the codebase. ── */
+    const char *key = keylen ? client->hbuf + key_off : "";
     client->last_interaction = time(NULL);
     record_last_cmd(client, cmd, key, keylen);
 
@@ -1424,6 +1400,11 @@ static void client_process_input(Worker *w, ClientConn *client) {
             handle_blocking_complete(w, client, cmd);
         }
     } else if (cls == CMD_CLASS_NO_SLOT) {
+        /* Some no-slot handlers inspect the declared frame length. Preserve
+         * their full header window when dispatching a fragmented command. */
+        if (client->hbuf_len < total_cmd_len && client->hbuf != client->input &&
+            total_cmd_len > HDR_BUF_SIZE - (client->hbuf - client->input))
+            client_compact_header(client);
         if (!strcmp(cmd, "SCAN"))
             handle_scan_cmd(w, client, total_cmd_len);
         else
