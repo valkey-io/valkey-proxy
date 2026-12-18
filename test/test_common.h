@@ -1,6 +1,7 @@
 #ifndef TEST_COMMON_H
 #define TEST_COMMON_H
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,17 @@ static int read_exact(int fd, char *buf, int n) {
     return total;
 }
 
+static int write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 /* ── RESP builder & sender ─────────────────────────────────────────────── */
 
 static int resp_send_raw(int fd, int argc, const char **args, const int *arglens) {
@@ -51,13 +63,7 @@ static int resp_send_raw(int fd, int argc, const char **args, const int *arglens
         buf[off++] = '\r';
         buf[off++] = '\n';
     }
-    int sent = 0;
-    while (sent < off) {
-        int n = (int)write(fd, buf + sent, off - sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-    return 0;
+    return write_all(fd, buf, (size_t)off);
 }
 
 static __attribute__((unused)) int resp_send(int fd, int argc, ...) {
