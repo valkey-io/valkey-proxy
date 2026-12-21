@@ -331,7 +331,12 @@ static void client_attach(Worker *w, int fd) {
                  (unsigned long long)client->id);
     }
     w->client_map[fd] = client;
-    fd_watch(w, fd, EL_READABLE);
+    if (fd_watch(w, fd, EL_READABLE) < 0) {
+        LOG_WARN(LC_PROXY, "[worker %d] el_add failed for client %s fd=%d: %s", w->thread_id, client->addr, fd,
+                 strerror(errno));
+        close_client(w, client);
+        return;
+    }
 }
 
 /* Drains the handoff pipe. Every write to it is one whole int (atomic,
@@ -369,22 +374,41 @@ static void *worker_failed(void) {
 #define RDMA_BUSY_POLL_US      100u
 #define RDMA_BUSY_POLL_MAX_FDS 128
 
-static void worker_dispatch_fd(Worker *w, int fd, int mask) {
+static int worker_dispatch_fd(Worker *w, int fd, int mask) {
+    int acted = 0;
     if (w->client_map[fd]) {
         ClientConn *cl = w->client_map[fd];
-        if (mask & EL_READABLE) handle_client_readable(w, cl);
-        if (cl == w->client_map[fd] && (mask & EL_WRITABLE)) handle_client_writable(w, cl);
+        if ((mask & EL_READABLE) && client_wants_input(cl)) {
+            handle_client_readable(w, cl);
+            acted = 1;
+        }
+        if (cl == w->client_map[fd] && (mask & EL_WRITABLE)) {
+            handle_client_writable(w, cl);
+            acted = 1;
+        }
+        if (cl == w->client_map[fd] && (mask & RDMA_CLOSED)) {
+            /* Terminal RDMA disconnect/error while reads are paused (e.g.
+             * CS_WAITING_RESP on a blocking command) or after input drained. */
+            close_client(w, cl);
+            acted = 1;
+        }
     } else if (w->backend_map[fd]) {
         PoolConn *pc = w->backend_map[fd];
         uint32_t epoch = pc->epoch;
-        if (mask & EL_WRITABLE) handle_backend_writable(w, pc);
+        if (mask & EL_WRITABLE) {
+            handle_backend_writable(w, pc);
+            acted = 1;
+        }
         /* pc==backend_map[fd] catches destruction/replacement; epoch
          * catches an in-place hand-off to a new owner (pool_release's
          * waiter reassignment) -- either way this fd's PoolConn is no
          * longer the one this event was originally reported for. */
-        if (pc == w->backend_map[fd] && pc->epoch == epoch && (mask & EL_READABLE))
+        if (pc == w->backend_map[fd] && pc->epoch == epoch && (mask & (EL_READABLE | RDMA_CLOSED))) {
             handle_backend_readable(w, pc);
+            acted = 1;
+        }
     }
+    return acted;
 }
 
 static int worker_handle_el_events(Worker *w, int n, int rdma_rearm) {
@@ -414,18 +438,23 @@ static int worker_handle_el_events(Worker *w, int n, int rdma_rearm) {
             continue;
         }
         if (fd < 0 || fd >= g_config.max_connection) continue;
+        /* Verify worker ownership before touching the process-wide RDMA table:
+         * topology sync or an earlier event in this batch may have closed fd
+         * and another worker may have reused the same fd number. */
+        if (!w->client_map[fd] && !w->backend_map[fd]) continue;
         if (rdma_is_fd(fd)) mask = rdma_events_ex(fd, rdma_rearm);
-        if (mask) {
-            worker_dispatch_fd(w, fd, mask);
-            did_work = 1;
-        }
+        if (mask && worker_dispatch_fd(w, fd, mask)) did_work = 1;
     }
     return did_work;
 }
 
+/* Iterate backwards so closing any fd during dispatch (which swap-removes
+ * with the tail in fd_rdma_untrack) can only move already-visited entries. */
 static int worker_poll_rdma_cqs(Worker *w, int *rdma_clients_out) {
     int did_work = 0, rdma_clients = 0;
-    for (int i = 0; i < w->rdma_fd_count;) {
+    for (int i = w->rdma_fd_count - 1; i >= 0; i--) {
+        if (i >= w->rdma_fd_count) i = w->rdma_fd_count - 1;
+        if (i < 0) break;
         int fd = w->rdma_fds[i];
         if ((!w->client_map[fd] && !w->backend_map[fd]) || !rdma_is_fd(fd)) {
             fd_rdma_untrack(w, fd);
@@ -433,11 +462,7 @@ static int worker_poll_rdma_cqs(Worker *w, int *rdma_clients_out) {
         }
         if (w->client_map[fd]) rdma_clients++;
         int mask = rdma_poll_ready(fd);
-        if (mask) {
-            worker_dispatch_fd(w, fd, mask);
-            did_work = 1;
-        }
-        if (i < w->rdma_fd_count && w->rdma_fds[i] == fd) i++;
+        if (mask && worker_dispatch_fd(w, fd, mask)) did_work = 1;
     }
     if (rdma_clients_out) *rdma_clients_out = rdma_clients;
     return did_work;
@@ -445,18 +470,16 @@ static int worker_poll_rdma_cqs(Worker *w, int *rdma_clients_out) {
 
 static int worker_arm_rdma_cqs(Worker *w) {
     int did_work = 0;
-    for (int i = 0; i < w->rdma_fd_count;) {
+    for (int i = w->rdma_fd_count - 1; i >= 0; i--) {
+        if (i >= w->rdma_fd_count) i = w->rdma_fd_count - 1;
+        if (i < 0) break;
         int fd = w->rdma_fds[i];
         if ((!w->client_map[fd] && !w->backend_map[fd]) || !rdma_is_fd(fd)) {
             fd_rdma_untrack(w, fd);
             continue;
         }
         int mask = rdma_arm_before_sleep(fd);
-        if (mask) {
-            worker_dispatch_fd(w, fd, mask);
-            did_work = 1;
-        }
-        if (i < w->rdma_fd_count && w->rdma_fds[i] == fd) i++;
+        if (mask && worker_dispatch_fd(w, fd, mask)) did_work = 1;
     }
     return did_work;
 }
@@ -476,17 +499,20 @@ static void *worker_thread(void *arg) {
     w->write_ready_next = calloc((size_t)g_config.max_connection, sizeof(*w->write_ready_next));
     w->write_ready_len = 0;
     w->write_queued = calloc((size_t)g_config.max_connection, sizeof(*w->write_queued));
-    w->rdma_fds = calloc((size_t)g_config.max_connection, sizeof(*w->rdma_fds));
-    w->rdma_pos = malloc((size_t)g_config.max_connection * sizeof(*w->rdma_pos));
+    int rdma_enabled = g_config.rdma_port || g_config.backend_rdma;
+    w->rdma_fds = rdma_enabled ? calloc((size_t)g_config.max_connection, sizeof(*w->rdma_fds)) : NULL;
+    w->rdma_pos = rdma_enabled ? malloc((size_t)g_config.max_connection * sizeof(*w->rdma_pos)) : NULL;
     w->rdma_fd_count = 0;
     if (!w->client_map || !w->backend_map || !w->fd_mask || !w->input_ready || !w->write_ready || !w->write_ready_next ||
-        !w->write_queued || !w->rdma_fds || !w->rdma_pos) {
+        !w->write_queued || (rdma_enabled && (!w->rdma_fds || !w->rdma_pos))) {
         LOG_CRITICAL(LC_MAIN, "[worker %d] out of memory allocating connection tables (max-connection=%d)",
                      w->thread_id, g_config.max_connection);
         atomic_store_explicit(&w->handoff_ready, -1, memory_order_release);
         return worker_failed();
     }
-    for (int i = 0; i < g_config.max_connection; i++) w->rdma_pos[i] = -1;
+    if (w->rdma_pos) {
+        for (int i = 0; i < g_config.max_connection; i++) w->rdma_pos[i] = -1;
+    }
     pthread_mutex_init(&w->db_lock, NULL);
     atomic_store_explicit(&w->stats_ready, 1, memory_order_release);
     if (!w->el) {
@@ -714,10 +740,12 @@ int main(int argc, char **argv) {
             LOG_CRITICAL(LC_MAIN, "RDMA initialization failed: %s", strerror(errno));
             exit(1);
         }
+        LOG_INFO(LC_MAIN, "transports: tcp-port=%d rdma-port=%d backend=%s rdma-rx-size=%d rdma-completion-vector=%d",
+                 g_config.proxy_port, g_config.rdma_port, g_config.backend_rdma ? "RDMA" : "TCP", g_config.rdma_rx_size,
+                 g_config.rdma_completion_vector);
+    } else {
+        LOG_INFO(LC_MAIN, "transports: tcp-port=%d rdma-port=0 backend=TCP", g_config.proxy_port);
     }
-    LOG_INFO(LC_MAIN, "transports: tcp-port=%d rdma-port=%d backend=%s rdma-rx-size=%d rdma-completion-vector=%d",
-             g_config.proxy_port, g_config.rdma_port, g_config.backend_rdma ? "RDMA" : "TCP", g_config.rdma_rx_size,
-             g_config.rdma_completion_vector);
 
     memset(g_slot_map, -1, sizeof(g_slot_map));
 

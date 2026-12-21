@@ -119,7 +119,7 @@ test-log:
 
 clean:
 	rm -f $(POOL_TARGET) run-test run-transport
-	rm -rf $(BUILD_DIR)
+	rm -rf build
 
 # ── formatting ───────────────────────────────────────────────────────────
 FORMAT_SRCS = $(shell find src test -name '*.[ch]')

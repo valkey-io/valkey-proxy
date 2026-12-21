@@ -790,6 +790,74 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, Repli
     probe_backend_versions(nodes, count, has_slots);
 }
 
+static int cached_rdma_port(const ClusterNode *node, const ClusterNode *known_nodes, int knc,
+                            const ReplicaNode *known_reps, int krc) {
+    for (int i = 0; i < knc; i++) {
+        if (known_nodes[i].rdma_port > 0 && known_nodes[i].port == node->port &&
+            !strcmp(known_nodes[i].ip, node->ip) && !strcmp(known_nodes[i].node_id, node->node_id))
+            return known_nodes[i].rdma_port;
+    }
+    for (int i = 0; i < krc; i++) {
+        if (known_reps[i].node.rdma_port > 0 && known_reps[i].node.port == node->port &&
+            !strcmp(known_reps[i].node.ip, node->ip) && !strcmp(known_reps[i].node.node_id, node->node_id))
+            return known_reps[i].node.rdma_port;
+    }
+    return 0;
+}
+
+/* Refresh RDMA ports without letting slow unchanged replicas delay failover
+ * publication: reuse cached ports for unchanged endpoints, probe newly seen
+ * primaries/replicas first, and bound steady-state re-probes with a shared
+ * deadline and rotating cursor so runtime CONFIG SET rdma-port is still seen. */
+static void refresh_rdma_ports(ClusterNode *dn, int dcount, ReplicaNode *dr, int drcount) {
+    static unsigned rr_cursor = 0;
+    ClusterNode known_nodes[MAX_NODES];
+    static ReplicaNode known_reps[MAX_REPLICAS];
+    int knc, krc;
+    pthread_rwlock_rdlock(&g_topology_lock);
+    knc = g_node_count;
+    memcpy(known_nodes, g_nodes, sizeof(known_nodes));
+    krc = g_replica_count;
+    memcpy(known_reps, g_replicas, sizeof(known_reps));
+    pthread_rwlock_unlock(&g_topology_lock);
+
+    int timeout_ms = g_config.backend_connect_timeout_ms;
+    int saw_new = 0;
+    for (int i = 0; i < dcount; i++) {
+        int cached = cached_rdma_port(&dn[i], known_nodes, knc, known_reps, krc);
+        if (cached > 0) {
+            dn[i].rdma_port = cached;
+        } else {
+            saw_new = 1;
+            dn[i].rdma_port = fetch_rdma_port(&dn[i], timeout_ms);
+        }
+    }
+    for (int i = 0; i < drcount; i++) {
+        int cached = cached_rdma_port(&dr[i].node, known_nodes, knc, known_reps, krc);
+        if (cached > 0) {
+            dr[i].node.rdma_port = cached;
+        } else {
+            saw_new = 1;
+            dr[i].node.rdma_port = fetch_rdma_port(&dr[i].node, timeout_ms);
+        }
+    }
+    if (saw_new) return;
+
+    int total = dcount + drcount;
+    if (total <= 0) return;
+    uint64_t deadline = mono_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1) * 1000ULL;
+    unsigned start = rr_cursor++ % (unsigned)total;
+    for (int k = 0; k < total; k++) {
+        uint64_t now = mono_us();
+        if (now >= deadline) break;
+        int left_ms = (int)((deadline - now + 999ULL) / 1000ULL);
+        int idx = (int)((start + (unsigned)k) % (unsigned)total);
+        ClusterNode *target = idx < dcount ? &dn[idx] : &dr[idx - dcount].node;
+        int probed = fetch_rdma_port(target, left_ms);
+        if (probed >= 0) target->rdma_port = probed;
+    }
+}
+
 static void *topology_refresh_loop(void *arg) {
     (void)arg;
     char last_ip[sizeof(g_config.server_ip)];
@@ -851,10 +919,7 @@ static void *topology_refresh_loop(void *arg) {
                      last_port);
             fail_streak = 0;
         }
-        if (g_config.backend_rdma) {
-            for (int i = 0; i < dcount; i++) discover_rdma_port(&dn[i], 0);
-            for (int i = 0; i < drcount; i++) discover_rdma_port(&dr[i].node, 0);
-        }
+        if (g_config.backend_rdma) refresh_rdma_ports(dn, dcount, dr, drcount);
         reconcile_and_publish(dn, dcount, dslot, dr, drcount, last_ip, last_port);
     }
     return NULL;

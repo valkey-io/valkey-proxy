@@ -415,7 +415,8 @@ int client_mux_busy(const ClientConn *client) {
 }
 
 int mux_client_output_full(const ClientConn *client) {
-    return client->req_count >= g_config.max_pipeline_inflight || mux_pending_output(client) > MUX_MAX_PENDING_OUTPUT;
+    int pending = mux_pending_output(client) + (client->obuf_len - client->obuf_off);
+    return client->req_count >= g_config.max_pipeline_inflight || pending > MUX_MAX_PENDING_OUTPUT;
 }
 
 Req *mux_req_new(ClientConn *client) {
@@ -604,6 +605,14 @@ void mux_client_flush(Worker *w, ClientConn *client) {
         client->wbuf_off += (int)n;
     }
     client->wbuf_off = client->wbuf_len = 0;
+    if (client->close_after_reply && client->obuf_len == 0 && !client->req_head) {
+        if (rdma_is_fd(client->fd) && rdma_flush_fd(client->fd) == 0) {
+            fd_watch(w, client->fd, EL_WRITABLE);
+            return;
+        }
+        close_client(w, client);
+        return;
+    }
     if (client->obuf_len == 0 && client->fd >= 0 && client->fd < g_config.max_connection &&
         (w->fd_mask[client->fd] & EL_WRITABLE))
         fd_unwatch(w, client->fd, EL_WRITABLE);

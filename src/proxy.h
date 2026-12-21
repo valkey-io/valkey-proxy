@@ -688,20 +688,28 @@ static inline void fd_rdma_untrack(Worker *w, int fd) {
         w->rdma_pos[fd] = -1;
     }
 }
-static inline void fd_watch(Worker *w, int fd, int events) {
-    if (fd < 0 || fd >= g_config.max_connection) return;
+static inline int fd_watch(Worker *w, int fd, int events) {
+    if (fd < 0 || fd >= g_config.max_connection) return -1;
+    int tracked_new = 0;
     if (w->rdma_pos && w->rdma_pos[fd] < 0 && rdma_is_fd(fd)) {
         int idx = w->rdma_fd_count++;
         w->rdma_fds[idx] = fd;
         w->rdma_pos[fd] = idx;
+        tracked_new = 1;
     }
+    uint8_t prev_mask = w->fd_mask[fd];
     w->fd_mask[fd] |= (uint8_t)events;
-    el_add(w->el, fd, w->fd_mask[fd]);
+    if (el_add(w->el, fd, w->fd_mask[fd]) < 0) {
+        w->fd_mask[fd] = prev_mask;
+        if (tracked_new) fd_rdma_untrack(w, fd);
+        return -1;
+    }
     /* Every path that finishes a client command hands the client back to
      * input via fd_watch(EL_READABLE) -- the one choke point where pipelined
      * commands still sitting in qbuf can be picked up again. */
     if ((events & EL_READABLE) && w->client_map[fd] && w->client_map[fd]->qbuf_len > 0)
         client_queue_buffered_input(w, w->client_map[fd]);
+    return 0;
 }
 static inline void fd_unwatch(Worker *w, int fd, int events) {
     if (fd < 0 || fd >= g_config.max_connection) return;
@@ -869,6 +877,7 @@ int cmd_resp2_nil_array_depth(const char *cmd);
 int cmd_resp3_pair_transform(const char *cmd);
 
 /* ── client helpers ─────────────────────────────────────────────────── */
+int client_wants_input(ClientConn *client);
 void client_send_error(Worker *w, ClientConn *client, const char *msg);
 void client_send_crossslot(ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed

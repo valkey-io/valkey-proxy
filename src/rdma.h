@@ -9,6 +9,7 @@
 
 #define RDMA_READABLE 1
 #define RDMA_WRITABLE 2
+#define RDMA_CLOSED   4
 
 #define RDMA_MIN_RX_SIZE      (64u * 1024u)
 #define RDMA_DEFAULT_RX_SIZE  (1024u * 1024u)

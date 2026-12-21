@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.os }}${{ matrix.no_tls && ', NO_TLS' || '' }})
+    name: build (${{ matrix.os }}${{ matrix.no_tls && ', NO_TLS' || '' }}${{ matrix.use_rdma && ', USE_RDMA' || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -28,18 +28,20 @@ jobs:
           - os: ubuntu-latest
           - os: ubuntu-latest
             no_tls: true
+          - os: ubuntu-latest
+            use_rdma: true
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev ${{ matrix.use_rdma && 'librdmacm-dev libibverbs-dev pkg-config' || '' }}
       - name: Build proxy
-        run: make -j4 EXTRA_CFLAGS=-Werror ${{ matrix.no_tls && 'NO_TLS=1' || '' }}
+        run: make -j4 EXTRA_CFLAGS=-Werror ${{ matrix.no_tls && 'NO_TLS=1' || '' }} ${{ matrix.use_rdma && 'USE_RDMA=1' || '' }}
       - name: Build test runner
-        run: make -j4 test
+        run: make -j4 test ${{ matrix.use_rdma && 'USE_RDMA=1 test-transport' || '' }}
       - name: Configuration tests (no cluster needed)
-        run: make test-config
+        run: make test-config ${{ matrix.use_rdma && 'USE_RDMA=1' || '' }}
       - name: Logging tests (no cluster needed)
-        run: make test-log
+        run: make test-log ${{ matrix.use_rdma && 'USE_RDMA=1' || '' }}
 
   test:
     name: integration tests (valkey ${{ matrix.valkey }})

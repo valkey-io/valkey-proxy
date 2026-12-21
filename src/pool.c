@@ -103,10 +103,16 @@ int pool_new_fd(Worker *w, ConnPool *p) {
         stat_add(&p->stats.connect_failures, 1);
         return -1;
     }
-    stat_add(&p->stats.connects, 1);
     set_nonblocking(fd);
     if (fd < g_config.max_connection) w->backend_map[fd] = NULL;
-    fd_watch(w, fd, EL_READABLE);
+    if (fd_watch(w, fd, EL_READABLE) < 0) {
+        LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d: el_add failed for fd=%d: %s", w->thread_id,
+                 POOL_NAME[p->type], node->ip, node->port, fd, strerror(errno));
+        transport_close(fd);
+        stat_add(&p->stats.connect_failures, 1);
+        return -1;
+    }
+    stat_add(&p->stats.connects, 1);
     return fd;
 }
 

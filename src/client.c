@@ -39,7 +39,15 @@ void client_send_raw(ClientConn *client, const char *reply, int len) {
     cmdlog_on_write(client, reply, len);
     /* Even small RDMA replies need buffering while the peer has no receive credit. */
     if (rdma_is_fd(client->fd)) {
-        (void)client_obuf_append(&g_workers[client->worker_id], client, reply, len);
+        Worker *w = &g_workers[client->worker_id];
+        if (client_obuf_append(w, client, reply, len) < 0) {
+            /* Do not silently drop a reply and desynchronize framing; drain what
+             * was already queued and close the connection. */
+            client->close_after_reply = 1;
+            fd_unwatch(w, client->fd, EL_READABLE);
+            fd_watch(w, client->fd, EL_WRITABLE);
+            return;
+        }
         /* Local replies must precede the next command's wbuf, even across partial batches. */
         if (client->obuf_mark > 0 && client->wbuf_off == client->wbuf_len) client->obuf_mark = client->obuf_len;
         return;
@@ -70,6 +78,7 @@ void client_send_crossslot(ClientConn *client) {
 
 void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len) {
     client_send_raw(client, reply, len);
+    if (client->close_after_reply) return;
     /* Only a command read through hbuf can still have unread bytes: one in
      * pbuf (using_pbuf) was buffered whole. */
     long long rest = client->using_pbuf ? 0 : (long long)client->total_cmd_len - client->hbuf_len;
@@ -155,7 +164,8 @@ int client_unread(ClientConn *client, const char *data, int len) {
  * state (nor unwatches EL_READABLE) while its sub-requests are out, so it
  * is told apart by fanout_ctx instead; likewise a subscribed client waiting
  * on its fences (see pubsub.c). */
-static int client_wants_input(ClientConn *client) {
+int client_wants_input(ClientConn *client) {
+    if (client->close_after_reply) return 0;
     if (client->fanout_ctx) return 0;
     if (client->sub_fences_pending) return 0;
     /* Waiting for earlier multiplexed replies (see mux.c). */
@@ -671,6 +681,13 @@ void handle_client_writable(Worker *w, ClientConn *client) {
     if (client->state != CS_WRITING_RESP) {
         mux_client_flush(w, client);
     } else if (!client->wbuf || client->wbuf_len == 0) {
+        if (client->close_after_reply) {
+            if (client->obuf_len == 0) {
+                if (rdma_is_fd(client->fd) && rdma_flush_fd(client->fd) == 0) return;
+                close_client(w, client);
+            }
+            return;
+        }
         if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
         fd_watch(w, client->fd, EL_READABLE);
         client->state = CS_READING_HDR;
@@ -900,6 +917,23 @@ void handle_client_readable(Worker *w, ClientConn *client) {
     } while (client_has_buffered_input(client) || (!client->read_eagain && client_wants_input(client)));
 }
 
+static void client_close_with_error(Worker *w, ClientConn *client, const char *msg) {
+    client_send_error(w, client, msg);
+    if (!rdma_is_fd(client->fd)) {
+        close_client(w, client);
+        return;
+    }
+    /* Stop reading and let handle_client_writable() / mux_client_flush()
+     * deliver the diagnostic and flush RDMA completions before teardown. */
+    client->close_after_reply = 1;
+    if (!client_mux_busy(client)) {
+        client->state = CS_WRITING_RESP;
+        client->wbuf_len = client->wbuf_off = 0;
+    }
+    fd_unwatch(w, client->fd, EL_READABLE);
+    fd_watch(w, client->fd, EL_WRITABLE);
+}
+
 static void client_process_input(Worker *w, ClientConn *client) {
     /* E.g. a readable event racing a reply still being written: leave the
      * bytes in the socket -- going back to reading always re-arms EL_READABLE
@@ -1065,8 +1099,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
     for (;;) {
         int avail = HDR_BUF_SIZE - client->hbuf_len;
         if (avail <= 0) {
-            client_send_error(w, client, "command header too large");
-            close_client(w, client);
+            client_close_with_error(w, client, "command header too large");
             return;
         }
 
@@ -1093,8 +1126,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         /* consumed==0: header incomplete, keep draining the socket */
     }
     if (consumed < 0) {
-        client_send_error(w, client, "protocol error");
-        close_client(w, client);
+        client_close_with_error(w, client, "protocol error");
         return;
     }
     if (client_trim_hbuf(w, client, total_cmd_len) < 0) return;

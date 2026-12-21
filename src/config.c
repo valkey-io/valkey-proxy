@@ -69,8 +69,9 @@ static void require_non_negative(const char *path, const char *name, int val) {
 
 static int parse_port(const char *val, int min) {
     char *end;
+    errno = 0;
     long port = strtol(val, &end, 10);
-    return end != val && !*end && port >= min && port <= 65535 ? (int)port : -1;
+    return end != val && !*end && errno == 0 && port >= min && port <= 65535 ? (int)port : -1;
 }
 
 static int parse_int_range(const char *path, int lineno, const char *key, const char *val, int min_v, int max_v) {
