@@ -78,6 +78,8 @@ static const Param PARAMS[] = {
     RO_INT("port", &g_config.proxy_port),
     RO_STR("rdma-bind", g_config.rdma_bind_ip),
     RO_INT("rdma-port", &g_config.rdma_port),
+    RO_INT("rdma-rx-size", &g_config.rdma_rx_size),
+    RO_INT("rdma-completion-vector", &g_config.rdma_completion_vector),
     RO_STR("unix-socket", g_config.unix_socket_path),
     RO_INT("max-connection", &g_config.max_connection),
     RW_INT("max-multikey-payload", &g_config.max_multikey_payload, 1),

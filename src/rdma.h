@@ -3,11 +3,18 @@
 
 #include <errno.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 
 #define RDMA_READABLE 1
 #define RDMA_WRITABLE 2
+
+#define RDMA_MIN_RX_SIZE      (64u * 1024u)
+#define RDMA_DEFAULT_RX_SIZE  (1024u * 1024u)
+#define RDMA_MAX_RX_SIZE      (16u * 1024u * 1024u)
+#define RDMA_COMP_VECTOR_AUTO (-1)
+#define RDMA_MAX_COMP_VECTOR  1024
 
 /* Preserve the fd API name without interposing librdmacm's rdma_listen symbol. */
 #define rdma_listen proxy_rdma_listen
@@ -15,6 +22,7 @@
 #if defined(USE_RDMA) && USE_RDMA
 
 /* Registry slots grant no reference; each fd needs one owner, including close. */
+int rdma_configure(uint32_t rx_size, int completion_vector);
 int rdma_init(int fd_limit);
 int rdma_is_fd(int fd);
 int rdma_listen(const char *ip, int port);
@@ -43,6 +51,11 @@ int rdma_sockname(int fd, struct sockaddr *addr, socklen_t *len, int peer);
 
 #else
 
+static inline int rdma_configure(uint32_t rx_size, int completion_vector) {
+    (void)rx_size;
+    (void)completion_vector;
+    return 0;
+}
 static inline int rdma_init(int fd_limit) {
     (void)fd_limit;
     return 0;

@@ -42,9 +42,8 @@ static int rdma_cm_listen(struct rdma_cm_id *id, int backlog) {
 #define RDMA_SIGNAL_BATCH    64u
 #define RDMA_MAX_INLINE      96u
 #define RDMA_CQ_ACK_BATCH    64u
-#define RDMA_RX_SIZE         (1024u * 1024u)
-#define RDMA_MIN_WINDOW      (64u * 1024u)
-#define RDMA_MAX_WINDOW      (16u * 1024u * 1024u)
+#define RDMA_MIN_WINDOW      RDMA_MIN_RX_SIZE
+#define RDMA_MAX_WINDOW      RDMA_MAX_RX_SIZE
 #define RDMA_HANDSHAKE_MS    5000
 #define RDMA_SEND_WR_BASE    (1ULL << 32)
 #define RDMA_DATA_WR_BASE    (2ULL << 32)
@@ -108,6 +107,7 @@ typedef struct RdmaFd {
     uint32_t *send_data_credits;
     unsigned char *rx;
     struct ibv_mr *rx_mr;
+    uint32_t rx_size;
     uint32_t rx_received;
     uint32_t rx_consumed;
     int rx_announced;
@@ -128,6 +128,8 @@ typedef struct RdmaRegistry {
 /* Registry slots grant no reference; callers must own the connection. */
 static _Atomic(RdmaRegistry *) rdma_registry;
 static _Atomic(unsigned int) rdma_next_comp_vec;
+static _Atomic(uint32_t) rdma_cfg_rx_size = RDMA_DEFAULT_RX_SIZE;
+static _Atomic(int) rdma_cfg_comp_vector = RDMA_COMP_VECTOR_AUTO;
 
 _Static_assert(sizeof(uintptr_t) <= sizeof(uint64_t), "RDMA addresses require <=64-bit pointers");
 
@@ -154,6 +156,17 @@ static int rdma_deadline(int ms, int64_t *deadline) {
     int64_t now = rdma_now();
     if (now < 0) return -1;
     *deadline = ms < 0 ? -1 : now + ms;
+    return 0;
+}
+
+int rdma_configure(uint32_t rx_size, int completion_vector) {
+    if (rx_size < RDMA_MIN_RX_SIZE || rx_size > RDMA_MAX_RX_SIZE || completion_vector < RDMA_COMP_VECTOR_AUTO ||
+        completion_vector > RDMA_MAX_COMP_VECTOR) {
+        errno = EINVAL;
+        return -1;
+    }
+    atomic_store_explicit(&rdma_cfg_rx_size, rx_size, memory_order_relaxed);
+    atomic_store_explicit(&rdma_cfg_comp_vector, completion_vector, memory_order_relaxed);
     return 0;
 }
 
@@ -388,7 +401,7 @@ static void rdma_flush_controls(RdmaFd *c) {
     if (c->credit_pending && c->sq_used < c->wr_limit && c->send_free_top > 0) {
         rdma_put16(wire, RC_REGISTER);
         rdma_put64(wire + 16, (uint64_t)(uintptr_t)c->rx);
-        rdma_put32(wire + 24, RDMA_RX_SIZE);
+        rdma_put32(wire + 24, c->rx_size);
         rdma_put32(wire + 28, c->rx_mr->rkey);
         if (rdma_post_control_wire(c, wire) < 0) return;
         /* Reset offsets only after SEND grants the peer permission to reuse RX. */
@@ -437,8 +450,13 @@ static int rdma_resources(RdmaFd *c) {
     c->comp = ibv_create_comp_channel(c->id->verbs);
     if (!c->comp || rdma_fd_flags(c->comp->fd) < 0) goto fail;
     if (rdma_add_internal(c, c->comp->fd, RE_CQ) < 0) goto fail;
-    comp_vec = (int)(atomic_fetch_add_explicit(&rdma_next_comp_vec, 1, memory_order_relaxed) %
-                     (unsigned int)c->id->verbs->num_comp_vectors);
+    int cfg_vec = atomic_load_explicit(&rdma_cfg_comp_vector, memory_order_relaxed);
+    if (cfg_vec >= 0) {
+        comp_vec = cfg_vec % c->id->verbs->num_comp_vectors;
+    } else {
+        comp_vec = (int)(atomic_fetch_add_explicit(&rdma_next_comp_vec, 1, memory_order_relaxed) %
+                         (unsigned int)c->id->verbs->num_comp_vectors);
+    }
     c->cq = ibv_create_cq(c->id->verbs, (int)(2 * limit), c, c->comp, comp_vec);
     if (!c->cq) goto fail;
     if (rdma_verbs(c, ibv_req_notify_cq(c->cq, 0)) < 0) return -1;
@@ -476,9 +494,10 @@ static int rdma_resources(RdmaFd *c) {
     if (!c->send_free || !c->send_data_credits) goto fail;
     for (unsigned int i = 0; i < limit; i++) c->send_free[i] = (uint16_t)(limit - 1u - i);
     c->send_free_top = limit;
-    c->rx = rdma_buffer(RDMA_RX_SIZE);
+    c->rx_size = atomic_load_explicit(&rdma_cfg_rx_size, memory_order_relaxed);
+    c->rx = rdma_buffer(c->rx_size);
     if (!c->rx) goto fail;
-    c->rx_mr = ibv_reg_mr(c->pd, c->rx, RDMA_RX_SIZE, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    c->rx_mr = ibv_reg_mr(c->pd, c->rx, c->rx_size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!c->rx_mr) goto fail;
     for (unsigned int base = 0; base < limit; base += 64u) {
         struct ibv_recv_wr rwr[64], *bad;
@@ -586,7 +605,7 @@ static void rdma_completion(RdmaFd *c, const struct ibv_wc *wc, unsigned int *re
                 } else {
                     uint32_t n = ntohl(wc->imm_data);
                     if (!(wc->wc_flags & IBV_WC_WITH_IMM) || !c->rx_announced || wc->byte_len != n ||
-                        n > RDMA_RX_SIZE - c->rx_received) {
+                        n > c->rx_size - c->rx_received) {
                         rdma_fail(c, EPROTO);
                     } else {
                         c->rx_received += n;
@@ -875,7 +894,7 @@ static void rdma_destroy(RdmaFd *c) {
         rdma_destroy_qp(c->id);
     }
     if (c->rx_mr) ibv_dereg_mr(c->rx_mr);
-    if (c->rx) munmap(c->rx, RDMA_RX_SIZE);
+    if (c->rx) munmap(c->rx, c->rx_size);
     if (c->tx_mr) ibv_dereg_mr(c->tx_mr);
     if (c->tx) munmap(c->tx, c->peer.size);
     if (c->cmd_mr) ibv_dereg_mr(c->cmd_mr);
@@ -1275,7 +1294,7 @@ ssize_t rdma_read_fd(int fd, void *buf, size_t size) {
             }
             memcpy(buf, c->rx + c->rx_consumed, n);
             c->rx_consumed += (uint32_t)n;
-            if (c->rx_consumed == RDMA_RX_SIZE && !c->failed && !c->eof) {
+            if (c->rx_consumed == c->rx_size && !c->failed && !c->eof) {
                 c->credit_pending = 1;
                 rdma_flush_controls(c);
             }
@@ -1299,7 +1318,7 @@ ssize_t rdma_read_fd(int fd, void *buf, size_t size) {
             if (n > size) n = size;
             memcpy(buf, c->rx + c->rx_consumed, n);
             c->rx_consumed += (uint32_t)n;
-            if (c->rx_consumed == RDMA_RX_SIZE && !c->failed && !c->eof) {
+            if (c->rx_consumed == c->rx_size && !c->failed && !c->eof) {
                 c->credit_pending = 1;
                 rdma_flush_controls(c);
             }

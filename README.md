@@ -29,11 +29,19 @@ bind 192.168.2.100
 port 7777
 rdma-bind 192.168.2.100
 rdma-port 7778
+# Optional tuning (matches Valkey's rdma-rx-size and rdma-completion-vector):
+# rdma-rx-size 1048576
+# rdma-completion-vector -1
 
 server-ip 192.168.1.100
 server-port 6379
 backend-transport rdma
 ```
+
+`rdma-rx-size` configures the per-connection RDMA RX transfer buffer size in bytes
+(range `65536..16777216`, default `1048576`); larger values reduce stop-and-wait
+window resets on large payloads. `rdma-completion-vector` selects the CQ interrupt
+vector (`-1..1024`, default `-1` for round-robin across available vectors).
 
 Backend transport defaults to `tcp`. `server-ip` and `server-port` always
 specify the seed's TCP endpoint. The proxy uses TCP for `CLUSTER NODES` and,

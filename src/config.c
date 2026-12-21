@@ -73,6 +73,18 @@ static int parse_port(const char *val, int min) {
     return end != val && !*end && port >= min && port <= 65535 ? (int)port : -1;
 }
 
+static int parse_int_range(const char *path, int lineno, const char *key, const char *val, int min_v, int max_v) {
+    char *end;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end != '\0' || errno != 0 || v < min_v || v > max_v) {
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be an integer between %d and %d (got \"%s\")", path, lineno, key, min_v,
+                     max_v, val);
+        exit(1);
+    }
+    return (int)v;
+}
+
 static int parse_transport(const char *path, int lineno, const char *key, const char *val) {
     if (!strcmp(val, "tcp")) return 0;
     if (!strcmp(val, "rdma")) return 1;
@@ -91,6 +103,8 @@ void parse_conf(const char *path) {
     g_config.tls_enabled = 0;
     g_config.rdma_port = 0;
     strcpy(g_config.rdma_bind_ip, "*");
+    g_config.rdma_rx_size = (int)RDMA_DEFAULT_RX_SIZE;
+    g_config.rdma_completion_vector = RDMA_COMP_VECTOR_AUTO;
     g_config.backend_rdma = 0;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
@@ -132,6 +146,12 @@ void parse_conf(const char *path) {
             have_port = 1;
         } else if (!strcmp(key, "rdma-port"))
             g_config.rdma_port = parse_port(val, 0);
+        else if (!strcmp(key, "rdma-rx-size"))
+            g_config.rdma_rx_size =
+                parse_int_range(path, lineno, key, val, (int)RDMA_MIN_RX_SIZE, (int)RDMA_MAX_RX_SIZE);
+        else if (!strcmp(key, "rdma-completion-vector"))
+            g_config.rdma_completion_vector =
+                parse_int_range(path, lineno, key, val, RDMA_COMP_VECTOR_AUTO, RDMA_MAX_COMP_VECTOR);
         else if (!strcmp(key, "rdma-bind")) {
             char extra[2];
             if (strlen(val) >= sizeof(g_config.rdma_bind_ip) ||

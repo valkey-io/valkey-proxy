@@ -583,6 +583,8 @@ typedef struct {
     int proxy_port;
     char rdma_bind_ip[254];
     int rdma_port;
+    int rdma_rx_size;
+    int rdma_completion_vector;
     int backend_rdma;
     int worker_thread_no, db;
     char unix_socket_path[256];

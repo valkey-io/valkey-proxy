@@ -708,12 +708,16 @@ int main(int argc, char **argv) {
     info_init(argv[0], conf_path);
     proxy_config_init();
     adjust_open_files_limit();
-    if ((g_config.rdma_port || g_config.backend_rdma) && rdma_init(g_config.max_connection) < 0) {
-        LOG_CRITICAL(LC_MAIN, "RDMA initialization failed: %s", strerror(errno));
-        exit(1);
+    if (g_config.rdma_port || g_config.backend_rdma) {
+        if (rdma_configure((uint32_t)g_config.rdma_rx_size, g_config.rdma_completion_vector) < 0 ||
+            rdma_init(g_config.max_connection) < 0) {
+            LOG_CRITICAL(LC_MAIN, "RDMA initialization failed: %s", strerror(errno));
+            exit(1);
+        }
     }
-    LOG_INFO(LC_MAIN, "transports: tcp-port=%d rdma-port=%d backend=%s", g_config.proxy_port, g_config.rdma_port,
-             g_config.backend_rdma ? "RDMA" : "TCP");
+    LOG_INFO(LC_MAIN, "transports: tcp-port=%d rdma-port=%d backend=%s rdma-rx-size=%d rdma-completion-vector=%d",
+             g_config.proxy_port, g_config.rdma_port, g_config.backend_rdma ? "RDMA" : "TCP", g_config.rdma_rx_size,
+             g_config.rdma_completion_vector);
 
     memset(g_slot_map, -1, sizeof(g_slot_map));
 
