@@ -65,8 +65,8 @@ typedef struct {
 #define RW_POOL_MAX(n, pt) \
     { n, P_INT, &g_pool_max[pt], 1, 1, pt, 1, 0 }
 
-/* In proxy.conf order; GET answers in this order. tls-key is left out on
- * purpose. */
+/* In proxy.conf order; GET answers in this order. tls-key and
+ * tls-backend-key-file are left out on purpose. */
 static const Param PARAMS[] = {
     RO_STR("server-ip", g_config.server_ip),
     RO_INT("server-port", &g_config.server_port),
@@ -97,6 +97,12 @@ static const Param PARAMS[] = {
     RW_POOL_MAX("max-acl-connection", POOL_ACL),
     RO_BOOL("tls-enabled", &g_config.tls_enabled),
     RO_STR("tls-cert", g_config.tls_cert),
+    RO_BOOL("tls-backend", &g_config.tls_backend),
+    RO_STR("tls-backend-ca-cert-file", g_config.tls_backend_ca_cert_file),
+    RO_STR("tls-backend-ca-cert-dir", g_config.tls_backend_ca_cert_dir),
+    RO_STR("tls-backend-cert-file", g_config.tls_backend_cert_file),
+    RO_BOOL("tls-backend-verify-peer", &g_config.tls_backend_verify_peer),
+    RO_STR("tls-backend-server-name", g_config.tls_backend_server_name),
     RO_STR("reported-version", g_config.reported_version),
     RO_STR("reported-role", g_config.reported_role),
     RO_STR("reported-modules", g_config.reported_modules),

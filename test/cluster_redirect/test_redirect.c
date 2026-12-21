@@ -63,10 +63,27 @@ static int rdr_owner(const char *key) {
     return -1;
 }
 
+/* The port MIGRATE from another node reaches dst on. A node with
+ * tls-cluster yes opens MIGRATE's connection over TLS, so that's dst's
+ * tls-port then (CI's TLS=1 cluster, see tools/ci/integration.sh), not the
+ * plain port this test talks to it on. */
+static void rdr_migrate_port(RdrNode *dst, char *out, size_t cap) {
+    char r[512];
+    snprintf(out, cap, "%d", dst->port);
+    if (NODE_CMD(dst, r, 3, "CONFIG", "GET", "tls-cluster") <= 0 || !strstr(r, "\r\nyes\r\n")) return;
+    if (NODE_CMD(dst, r, 3, "CONFIG", "GET", "tls-port") <= 0 || r[0] != '*') return;
+    /* *2 $8 tls-port $<n> <port>: the last line before the final CRLF. */
+    size_t len = strlen(r);
+    if (len < 3) return;
+    r[len - 2] = '\0';
+    const char *v = strrchr(r, '\n');
+    if (v && atoi(v + 1) > 0) snprintf(out, cap, "%d", atoi(v + 1));
+}
+
 /* Moves every key of slot from src to dst. */
 static int rdr_migrate_keys(RdrNode *src, RdrNode *dst, const char *slot) {
     char r[8192], port[16];
-    snprintf(port, sizeof(port), "%d", dst->port);
+    rdr_migrate_port(dst, port, sizeof(port));
     for (int round = 0; round < 10; round++) {
         int n = NODE_CMD(src, r, 4, "CLUSTER", "GETKEYSINSLOT", slot, "100");
         if (n <= 0 || r[0] != '*') return -1;
@@ -332,7 +349,7 @@ void run_redirect_tests(const char *host, int port, int *pass, int *fail) {
     rdr_start_migration(src, dst, slot);
     {
         char port_s[16];
-        snprintf(port_s, sizeof(port_s), "%d", dst->port);
+        rdr_migrate_port(dst, port_s, sizeof(port_s));
         NODE_CMD(src, r, 8, "MIGRATE", dst->host, port_s, "", "0", "5000", "KEYS", RDR_KEY);
         CHECK(!strcmp(r, "+OK\r\n"), "ASK: MIGRATE of the test key", pass, fail);
     }

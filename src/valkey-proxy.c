@@ -587,6 +587,8 @@ int main(int argc, char **argv) {
 
 #ifdef USE_TLS
     if (g_config.tls_enabled && init_tls() < 0) exit(1);
+    /* After adjust_open_files_limit(): the fd table is sized from it. */
+    if (g_config.tls_backend && backend_tls_init() < 0) exit(1);
 #endif
 
     /* Each worker's wake pipe is made here, before any other thread runs,

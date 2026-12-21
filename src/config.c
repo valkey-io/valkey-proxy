@@ -67,6 +67,15 @@ static void require_non_negative(const char *path, const char *name, int val) {
     exit(1);
 }
 
+/* A file path or name option: refused rather than cut short. */
+static void set_path(const char *path, int lineno, const char *key, const char *val, char *out, size_t cap) {
+    if (strlen(val) >= cap) {
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s is longer than %zu characters", path, lineno, key, cap - 1);
+        exit(1);
+    }
+    snprintf(out, cap, "%s", val);
+}
+
 void parse_conf(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -76,6 +85,8 @@ void parse_conf(const char *path) {
     g_config.worker_thread_no = 1;
     g_config.db = 0;
     g_config.tls_enabled = 0;
+    g_config.tls_backend = 0;
+    g_config.tls_backend_verify_peer = 1;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
     g_config.cluster_refresh_interval_ms = DEFAULT_CLUSTER_REFRESH_INTERVAL_MS; /* 0 = periodic refresh disabled */
@@ -126,6 +137,26 @@ void parse_conf(const char *path) {
             snprintf(g_config.tls_cert, 256, "%.255s", val);
         else if (!strcmp(key, "tls-key"))
             snprintf(g_config.tls_key, 256, "%.255s", val);
+        else if (!strcmp(key, "tls-backend") || !strcmp(key, "tls-backend-verify-peer")) {
+            if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be yes or no", path, lineno, key);
+                exit(1);
+            }
+            *(!strcmp(key, "tls-backend") ? &g_config.tls_backend : &g_config.tls_backend_verify_peer) =
+                !strcmp(val, "yes");
+        } else if (!strcmp(key, "tls-backend-ca-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_ca_cert_file,
+                     sizeof(g_config.tls_backend_ca_cert_file));
+        else if (!strcmp(key, "tls-backend-ca-cert-dir"))
+            set_path(path, lineno, key, val, g_config.tls_backend_ca_cert_dir,
+                     sizeof(g_config.tls_backend_ca_cert_dir));
+        else if (!strcmp(key, "tls-backend-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_cert_file, sizeof(g_config.tls_backend_cert_file));
+        else if (!strcmp(key, "tls-backend-key-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_key_file, sizeof(g_config.tls_backend_key_file));
+        else if (!strcmp(key, "tls-backend-server-name"))
+            set_path(path, lineno, key, val, g_config.tls_backend_server_name,
+                     sizeof(g_config.tls_backend_server_name));
         else if (!strcmp(key, "max-multikey-payload"))
             g_config.max_multikey_payload = atoi(val);
         else if (!strcmp(key, "max-connection"))
@@ -223,6 +254,12 @@ void parse_conf(const char *path) {
         exit(1);
     }
     require_non_negative(path, "db", g_config.db);
+#ifndef USE_TLS
+    if (g_config.tls_backend) {
+        LOG_CRITICAL(LC_CONFIG, "%s: tls-backend yes needs a build with TLS (this one was built with NO_TLS=1)", path);
+        exit(1);
+    }
+#endif
     /* backend-connect-timeout-ms: 0 would make every backend connect time
      * out at once, and as an SO_RCVTIMEO it means no timeout at all. */
     require_positive(path, "max-multikey-payload", g_config.max_multikey_payload);
@@ -253,7 +290,7 @@ void set_nonblocking(int fd) {
  * possibly still-booting promoted replica) and the periodic topology
  * refresh (its own thread, but retried every cycle) both want to fail fast
  * instead of tying up a thread for seconds on end. */
-static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
+static int tcp_connect_ipv4(const char *ip, const char *host, int port, int timeout_ms) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         LOG_ERROR(LC_POOL, "socket: %s", strerror(errno));
@@ -306,6 +343,17 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
      * small writes; under Nagle each would wait for the previous one's ACK. */
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#ifdef USE_TLS
+    /* Still non-blocking here, so the handshake gets its own timeout_ms,
+     * like the TCP connect. host, not ip: a configured hostname is what
+     * the certificate names. */
+    if (backend_tls_enabled() && backend_tls_handshake(fd, host, port, timeout_ms) < 0) {
+        close(fd);
+        return -1;
+    }
+#else
+    (void)host;
+#endif
     fcntl(fd, F_SETFL, flags);
     return fd;
 }
@@ -316,7 +364,7 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
  * getaddrinfo() uses the system resolver's own timeout. */
 int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     struct in_addr numeric;
-    if (inet_pton(AF_INET, host, &numeric) == 1) return tcp_connect_ipv4(host, port, timeout_ms);
+    if (inet_pton(AF_INET, host, &numeric) == 1) return tcp_connect_ipv4(host, host, port, timeout_ms);
 
     struct addrinfo hints = {0}, *addresses = NULL;
     hints.ai_family = AF_INET;
@@ -332,7 +380,7 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
         char ip[INET_ADDRSTRLEN];
         struct sockaddr_in *addr = (struct sockaddr_in *)a->ai_addr;
         if (!inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip))) continue;
-        fd = tcp_connect_ipv4(ip, port, timeout_ms);
+        fd = tcp_connect_ipv4(ip, host, port, timeout_ms);
         if (fd >= 0) break;
     }
     freeaddrinfo(addresses);

@@ -498,7 +498,7 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
         fd_unwatch(w, conn->fd, EL_WRITABLE);
         return;
     }
-    ssize_t n = write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
+    ssize_t n = backend_write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
     if (n < 0) {
         if (errno == EAGAIN) return;
         if (conn->acl_q_len > 0) {
@@ -600,12 +600,14 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
         return;
     }
     ClientConn *cl = conn->waiting_client;
-    /* Idle CONN_AVAILABLE connection (nobody's waiting on a reply) just got
-     * EOF/error from the backend -- destroy it instead of merely unwatching:
-     * leaving it in p->conns[] still marked CONN_AVAILABLE would make the
-     * next pool_acquire_nb() hand out a connection that's already dead. */
+    /* Idle CONN_AVAILABLE connection (nobody's waiting on a reply) turned
+     * readable. Over TLS that may be just a session ticket (see
+     * backend_idle_readable_ok()); otherwise it got EOF/error from the
+     * backend -- destroy it instead of merely unwatching: leaving it in
+     * p->conns[] still marked CONN_AVAILABLE would make the next
+     * pool_acquire_nb() hand out a connection that's already dead. */
     if (!cl) {
-        pool_destroy_conn(w, conn);
+        if (!backend_idle_readable_ok(conn->fd)) pool_destroy_conn(w, conn);
         return;
     }
     if (cl->waiting_acl_help) {
@@ -635,7 +637,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = backend_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             client_recover_after_backend_error(w, cl, conn, "backend connection error");

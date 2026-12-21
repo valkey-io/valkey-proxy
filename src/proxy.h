@@ -641,6 +641,12 @@ typedef struct {
     char unix_socket_path[256];
     int tls_enabled;
     char tls_cert[256], tls_key[256];
+    /* TLS to the backends (see src/tls.c). */
+    int tls_backend;
+    int tls_backend_verify_peer; /* 1 (default) = check the node's certificate */
+    char tls_backend_ca_cert_file[256], tls_backend_ca_cert_dir[256];
+    char tls_backend_cert_file[256], tls_backend_key_file[256];
+    char tls_backend_server_name[254]; /* "" = check against the address dialed */
     int max_multikey_payload;
     int max_connection;
     /* Multiplexing (see src/mux.c): single-key and fan-out commands share
@@ -756,6 +762,22 @@ int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
 #ifdef USE_TLS
 int init_tls(void);
+#endif
+
+/* ── backend I/O (see src/tls.c) ──────────────────────────────────────
+ * Every backend fd is read, written and closed through these: they speak
+ * TLS on a connection tcp_connect_timeout() set it up on, and are plain
+ * read() / write() / close() otherwise. */
+int backend_tls_enabled(void);
+ssize_t backend_read(int fd, void *buf, size_t len);
+ssize_t backend_write(int fd, const void *buf, size_t len);
+int backend_close(int fd);
+int backend_idle_readable_ok(int fd);
+#ifdef USE_TLS
+int backend_tls_init(void);
+int backend_tls_handshake(int fd, const char *host, int port, int timeout_ms);
+void backend_tls_cert_info(char *client_serial, size_t client_cap, long long *client_expires, char *ca_serial,
+                           size_t ca_cap, long long *ca_expires);
 #endif
 
 /* Monotonic microseconds, for measuring how long clients wait on a pool. */

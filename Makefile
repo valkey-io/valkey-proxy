@@ -25,7 +25,7 @@ POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
-# TLS support for client connections (disable with: make valkey-proxy NO_TLS=1)
+# TLS support for client and backend connections (disable with: make valkey-proxy NO_TLS=1)
 ifeq ($(NO_TLS),)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null || echo /usr)
 POOL_CFLAGS  += -DUSE_TLS -I$(OPENSSL_PREFIX)/include
@@ -37,7 +37,7 @@ POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
               src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c src/redirect.c \
-              src/release.c src/platform_cond.c
+              src/release.c src/platform_cond.c src/tls.c
 BUILD_DIR   = build
 
 # build/release.h: git commit, dirty marker and build id (see src/release.c).

@@ -215,7 +215,7 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
                  POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
         fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
-        close(c->fd);
+        backend_close(c->fd);
         c->fd = -1;
         mux_stat_add(&p->stats.destroys, 1);
     }
@@ -251,7 +251,7 @@ void mux_pool_reset(Worker *w, ConnPool *p, int reconnect, const char *msg) {
 
 void mux_conn_writable(Worker *w, PoolConn *c) {
     while (c->wbuf_off < c->wbuf_len) {
-        ssize_t n = write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
+        ssize_t n = backend_write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");
@@ -365,7 +365,7 @@ void mux_conn_readable(Worker *w, PoolConn *c) {
             c->rbuf = tmp;
             c->rbuf_cap = nc;
         }
-        ssize_t n = read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
+        ssize_t n = backend_read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");

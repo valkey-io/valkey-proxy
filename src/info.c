@@ -271,24 +271,27 @@ static void server_cert_info(char *serial, size_t cap, long long *expires_in) {
 }
 #endif
 
-/* Same fields as Valkey's own TLS section. The proxy has its own server
- * certificate only: it doesn't verify client certificates and doesn't
- * speak TLS to the backends, so the client and CA fields stay none/0. */
+/* Same fields as Valkey's own TLS section. As in Valkey, the client
+ * certificate is the one shown on outgoing connections -- here to the
+ * backends with tls-backend yes -- and the CA the one those are checked
+ * against (the proxy doesn't verify its own clients' certificates). */
 static int append_tls(GrowBuf *g) {
-    char serial[128] = "none";
-    long long expires_in = 0;
+    char serial[128] = "none", client_serial[128] = "none", ca_serial[128] = "none";
+    long long expires_in = 0, client_expires = 0, ca_expires = 0;
 #ifdef USE_TLS
     server_cert_info(serial, sizeof(serial), &expires_in);
+    backend_tls_cert_info(client_serial, sizeof(client_serial), &client_expires, ca_serial, sizeof(ca_serial),
+                          &ca_expires);
 #endif
     return gb_append_fmt(g,
                          "# TLS\r\n"
                          "tls_server_cert_serial:%s\r\n"
                          "tls_server_cert_expires_in_seconds:%lld\r\n"
-                         "tls_client_cert_serial:none\r\n"
-                         "tls_client_cert_expires_in_seconds:0\r\n"
-                         "tls_ca_cert_serial:none\r\n"
-                         "tls_ca_cert_expires_in_seconds:0\r\n",
-                         serial, expires_in);
+                         "tls_client_cert_serial:%s\r\n"
+                         "tls_client_cert_expires_in_seconds:%lld\r\n"
+                         "tls_ca_cert_serial:%s\r\n"
+                         "tls_ca_cert_expires_in_seconds:%lld\r\n",
+                         serial, expires_in, client_serial, client_expires, ca_serial, ca_expires);
 }
 
 static int append_clients(GrowBuf *g) {

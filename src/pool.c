@@ -64,9 +64,9 @@ static int send_select(int fd, int db) {
     char cmd[64], num[16];
     int nl = snprintf(num, sizeof(num), "%d", db);
     int n = snprintf(cmd, sizeof(cmd), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", nl, num);
-    if (write(fd, cmd, (size_t)n) != n) return -1;
+    if (backend_write(fd, cmd, (size_t)n) != n) return -1;
     char resp[32];
-    ssize_t r = read(fd, resp, sizeof(resp) - 1);
+    ssize_t r = backend_read(fd, resp, sizeof(resp) - 1);
     if (r <= 0) return -1;
     resp[r] = '\0';
     return (resp[0] == '+') ? 0 : -1;
@@ -87,7 +87,7 @@ int pool_new_fd(Worker *w, ConnPool *p) {
     if (p->db != 0 && send_select(fd, p->db) < 0) {
         LOG_WARN(LC_POOL, "[worker %d] [pool:%s] node=%s:%d: SELECT %d failed, closing fd=%d", w->thread_id,
                  POOL_NAME[p->type], node->ip, node->port, p->db, fd);
-        close(fd);
+        backend_close(fd);
         stat_add(&p->stats.connect_failures, 1);
         return -1;
     }
@@ -407,7 +407,7 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
     fd_unwatch(w, old_fd, EL_READABLE | EL_WRITABLE);
     if (old_fd >= 0) {
         if (old_fd < g_config.max_connection) w->backend_map[old_fd] = NULL;
-        close(old_fd);
+        backend_close(old_fd);
     }
     free(c->wbuf);
     c->wbuf = NULL;
@@ -513,7 +513,7 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
     fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
     if (c->fd >= 0) {
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
-        close(c->fd);
+        backend_close(c->fd);
     }
 
     free(c->wbuf);

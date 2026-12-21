@@ -110,6 +110,12 @@ tls-enabled  no
 # tls-cert  /etc/ssl/certs/proxy.crt
 # tls-key   /etc/ssl/private/proxy.key
 
+# TLS (proxy ↔ Valkey nodes); server-port is then the nodes' tls-port
+tls-backend  no
+# tls-backend-ca-cert-file  /etc/valkey/certs/ca.crt
+# tls-backend-cert-file     /etc/valkey/certs/client.crt
+# tls-backend-key-file      /etc/valkey/certs/client.key
+
 # Unix domain socket (optional)
 # unix-socket  /tmp/valkey-proxy.sock
 ```
@@ -205,6 +211,14 @@ counts:
 Step 6 (`base-nomux`) runs the `base` group again, on proxies started with
 `backend-multiplexing no`, so single-key and fan-out commands go over `POOL_NORMAL` connections
 instead of the shared ones. The module suites run after them, in a step of their own.
+
+The `integration tests tls` and `test-sanitizer-address-tls` jobs run the same steps with
+`TLS=1 tools/ci/integration.sh ...`: the nodes also listen on a `tls-port` (`TLS_BASE_PORT`,
+default `BASE_PORT + 100`) with `tls-cluster yes` and `tls-auth-clients yes`, using certificates
+the script makes with `openssl`, and the proxies reach them with `tls-backend yes` and a client
+certificate. run-test's own `--cluster` connections stay on the plain ports: a node reports the
+port of the connection's kind in `CLUSTER NODES` and `-MOVED` / `-ASK`, so the proxies only see
+the TLS ports.
 `tools/ci/integration.sh test <group>` (or `base-nomux`, `modules`) runs one step locally as CI does: it starts both proxies, runs the step, stops the
 proxies and prints `Step <group>: Passed: N, Failed: N, Skipped: N`; `tools/ci/integration.sh summary`
 prints the table of the steps run so far, which CI also adds to the job's summary page. Every step

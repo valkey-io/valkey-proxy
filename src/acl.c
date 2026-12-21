@@ -529,7 +529,7 @@ void handle_acl_help_readable(Worker *w, PoolConn *conn) {
             conn->rbuf = tmp;
             conn->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = backend_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             close_client(w, cl);
@@ -740,7 +740,7 @@ static void acl_fanout_readable(Worker *w, PoolConn *conn) {
             conn->rbuf = tmp;
             conn->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = backend_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0 && errno == EAGAIN) break;
         if (n <= 0) {
             acl_fanout_conn_fail(w, conn, n == 0 ? "backend connection closed" : "backend connection error");
@@ -846,7 +846,7 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = backend_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0 && errno == EAGAIN) return;
         if (n <= 0) {
             /* The probe's connection (e.g. closed by the backend while
