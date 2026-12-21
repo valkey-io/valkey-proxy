@@ -275,7 +275,7 @@ static int rdma_writable(const RdmaFd *c) {
 
 static int rdma_business(const RdmaFd *c) {
     int flags = 0;
-    if (c->failed || c->eof) return c->desired | RDMA_READABLE | RDMA_CLOSED;
+    if (c->failed || c->eof) return c->desired | RDMA_CLOSED;
     if (c->ready && c->rx_received > c->rx_consumed) flags |= RDMA_READABLE;
     if (rdma_writable(c) || (c->flushing && !c->data_outstanding)) flags |= RDMA_WRITABLE;
     return flags & c->desired;

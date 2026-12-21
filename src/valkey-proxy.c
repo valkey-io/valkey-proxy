@@ -403,7 +403,7 @@ static int worker_dispatch_fd(Worker *w, int fd, int mask) {
          * catches an in-place hand-off to a new owner (pool_release's
          * waiter reassignment) -- either way this fd's PoolConn is no
          * longer the one this event was originally reported for. */
-        if (pc == w->backend_map[fd] && pc->epoch == epoch && (mask & (EL_READABLE | RDMA_CLOSED))) {
+        if (pc == w->backend_map[fd] && pc->epoch == epoch && (mask & EL_READABLE)) {
             handle_backend_readable(w, pc);
             acted = 1;
         }
