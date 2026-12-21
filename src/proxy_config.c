@@ -33,7 +33,7 @@
  * Writes are serialized by config_lock and done with atomic stores; the
  * existing readers of these ints read them plainly. */
 
-typedef enum { P_INT, P_BOOL, P_STR, P_LEVEL } ParamType;
+typedef enum { P_INT, P_BOOL, P_STR, P_LEVEL, P_TRANSPORT } ParamType;
 
 typedef struct {
     const char *name;
@@ -52,6 +52,8 @@ typedef struct {
     { n, P_BOOL, p, 0, 0, -1, 0, 0 }
 #define RO_STR(n, p) \
     { n, P_STR, p, 0, 0, -1, 0, 0 }
+#define RO_TRANSPORT(n, p) \
+    { n, P_TRANSPORT, p, 0, 0, -1, 0, 0 }
 #define RW_INT(n, p, lo) \
     { n, P_INT, p, 1, lo, -1, 0, 0 }
 /* A log level: an int in memory, its name (see log_parse_level()) in GET,
@@ -70,12 +72,17 @@ typedef struct {
 static const Param PARAMS[] = {
     RO_STR("server-ip", g_config.server_ip),
     RO_INT("server-port", &g_config.server_port),
+    RO_TRANSPORT("backend-transport", &g_config.backend_rdma),
     RW_INT("cluster-refresh-interval-ms", &g_config.cluster_refresh_interval_ms, 0),
     RW_INT("cluster-node-fail-grace-ms", &g_config.cluster_node_fail_grace_ms, 0),
     RW_INT("backend-connect-timeout-ms", &g_config.backend_connect_timeout_ms, 1),
     RO_INT("startup-fetch-timeout-ms", &g_config.startup_fetch_timeout_ms),
     RO_STR("bind", g_config.bind_ip),
     RO_INT("port", &g_config.proxy_port),
+    RO_STR("rdma-bind", g_config.rdma_bind_ip),
+    RO_INT("rdma-port", &g_config.rdma_port),
+    RO_INT("rdma-rx-size", &g_config.rdma_rx_size),
+    RO_INT("rdma-completion-vector", &g_config.rdma_completion_vector),
     RO_STR("unix-socket", g_config.unix_socket_path),
     RO_INT("max-connection", &g_config.max_connection),
     RW_INT("max-multikey-payload", &g_config.max_multikey_payload, 1),
@@ -214,6 +221,8 @@ static void proxy_config_get(Worker *w, ClientConn *client) {
             val = (const char *)p->ptr;
         else if (p->type == P_BOOL)
             val = int_load(p) ? "yes" : "no";
+        else if (p->type == P_TRANSPORT)
+            val = int_load(p) ? "rdma" : "tcp";
         else if (p->type == P_LEVEL)
             val = log_level_conf_name(int_load(p));
         else

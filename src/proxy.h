@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <time.h>
 #include "event_loop.h"
+#include "transport.h"
 #include "log.h"
 #include "version.h"
 
@@ -274,7 +275,7 @@ typedef struct {
 
 /* ── client connection ──────────────────────────────────────────────── */
 struct ClientConn {
-    int fd, db;
+    int fd, db, worker_id;
     CmdLog cmdlog; /* the command in progress, when debug logging is on */
     int in_transaction, in_subscribe;
     ClientState state;
@@ -447,7 +448,7 @@ struct FanoutCtx {
 /* ── cluster / config ───────────────────────────────────────────────── */
 typedef struct {
     char node_id[64], ip[64];
-    int port;
+    int port, rdma_port;
     char flags[128];
     int is_master;
 } ClusterNode;
@@ -524,6 +525,18 @@ typedef struct {
      * client_run_buffered_input()). Sized to g_config.max_connection. */
     ClientConn **input_ready;
     int input_ready_len;
+    /* Connections (backend or client) with multiplexed output queued during the
+     * current event batch; flushed in one pass before el_poll() so small writes
+     * go out without an extra epoll round-trip or EL_WRITABLE arm/unarm churn. */
+    int *write_ready;
+    int *write_ready_next;
+    int write_ready_len;
+    uint8_t *write_queued;
+    /* Active RDMA fds owned by this worker for bounded userspace CQ polling.
+     * rdma_pos[fd] holds the index in rdma_fds[], or -1 if untracked. */
+    int *rdma_fds;
+    int *rdma_pos;
+    int rdma_fd_count;
     /* Set once worker_thread() has initialized db_lock and db_groups, so
      * PROXY POOLS on another worker knows it's safe to walk this one's
      * pools (see src/metrics.c). */
@@ -568,6 +581,11 @@ typedef struct {
     int server_port;
     char bind_ip[64];
     int proxy_port;
+    char rdma_bind_ip[254];
+    int rdma_port;
+    int rdma_rx_size;
+    int rdma_completion_vector;
+    int backend_rdma;
     int worker_thread_no, db;
     char unix_socket_path[256];
     int tls_enabled;
@@ -660,15 +678,38 @@ extern SSL_CTX *g_ssl_ctx;
 
 /* ── event mask helpers ─────────────────────────────────────────────── */
 void client_queue_buffered_input(Worker *w, ClientConn *client);
-static inline void fd_watch(Worker *w, int fd, int events) {
-    if (fd < 0 || fd >= g_config.max_connection) return;
+static inline void fd_rdma_untrack(Worker *w, int fd) {
+    if (fd < 0 || fd >= g_config.max_connection || !w->rdma_pos) return;
+    int idx = w->rdma_pos[fd];
+    if (idx >= 0) {
+        int last = w->rdma_fds[--w->rdma_fd_count];
+        w->rdma_fds[idx] = last;
+        w->rdma_pos[last] = idx;
+        w->rdma_pos[fd] = -1;
+    }
+}
+static inline int fd_watch(Worker *w, int fd, int events) {
+    if (fd < 0 || fd >= g_config.max_connection) return -1;
+    int tracked_new = 0;
+    if (w->rdma_pos && w->rdma_pos[fd] < 0 && rdma_is_fd(fd)) {
+        int idx = w->rdma_fd_count++;
+        w->rdma_fds[idx] = fd;
+        w->rdma_pos[fd] = idx;
+        tracked_new = 1;
+    }
+    uint8_t prev_mask = w->fd_mask[fd];
     w->fd_mask[fd] |= (uint8_t)events;
-    el_add(w->el, fd, w->fd_mask[fd]);
+    if (el_add(w->el, fd, w->fd_mask[fd]) < 0) {
+        w->fd_mask[fd] = prev_mask;
+        if (tracked_new) fd_rdma_untrack(w, fd);
+        return -1;
+    }
     /* Every path that finishes a client command hands the client back to
      * input via fd_watch(EL_READABLE) -- the one choke point where pipelined
      * commands still sitting in qbuf can be picked up again. */
     if ((events & EL_READABLE) && w->client_map[fd] && w->client_map[fd]->qbuf_len > 0)
         client_queue_buffered_input(w, w->client_map[fd]);
+    return 0;
 }
 static inline void fd_unwatch(Worker *w, int fd, int events) {
     if (fd < 0 || fd >= g_config.max_connection) return;
@@ -802,6 +843,7 @@ void mux_client_flush(Worker *w, ClientConn *client);
 void mux_client_release(ClientConn *client);
 void mux_conn_writable(Worker *w, PoolConn *conn);
 void mux_conn_readable(Worker *w, PoolConn *conn);
+void mux_flush_pending_writes(Worker *w);
 
 /* ── command routing ────────────────────────────────────────────────── */
 PoolType cmd_get_pool_type(const char *cmd);
@@ -835,6 +877,7 @@ int cmd_resp2_nil_array_depth(const char *cmd);
 int cmd_resp3_pair_transform(const char *cmd);
 
 /* ── client helpers ─────────────────────────────────────────────────── */
+int client_wants_input(ClientConn *client);
 void client_send_error(Worker *w, ClientConn *client, const char *msg);
 void client_send_crossslot(ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed

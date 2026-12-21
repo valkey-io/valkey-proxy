@@ -41,10 +41,53 @@ static void mux_stats_publish(ConnPool *p) {
     atomic_store_explicit(&p->stats.in_use, p->in_use, memory_order_relaxed);
 }
 
-/* fd_watch() costs a syscall every time; with many requests or replies
- * per event-loop pass, only the first one needs to arm EL_WRITABLE. */
+/* Queue fd for coalesced write flush before el_poll() instead of immediately
+ * calling fd_watch(EL_WRITABLE); only falls back to EL_WRITABLE on EAGAIN. */
 static void mux_watch_writable(Worker *w, int fd) {
-    if (fd >= 0 && fd < g_config.max_connection && !(w->fd_mask[fd] & EL_WRITABLE)) fd_watch(w, fd, EL_WRITABLE);
+    if (fd < 0 || fd >= g_config.max_connection) return;
+    if (w->fd_mask[fd] & EL_WRITABLE) return;
+    if (!w->write_queued[fd]) {
+        w->write_queued[fd] = 1;
+        w->write_ready[w->write_ready_len++] = fd;
+    }
+}
+
+void mux_flush_pending_writes(Worker *w) {
+    for (int pass = 0; pass < 4 && w->write_ready_len > 0; pass++) {
+        int *batch = w->write_ready;
+        int n = w->write_ready_len;
+        w->write_ready = w->write_ready_next;
+        w->write_ready_next = batch;
+        w->write_ready_len = 0;
+        for (int i = 0; i < n; i++) {
+            int fd = batch[i];
+            w->write_queued[fd] = 0;
+            if (w->backend_map[fd]) {
+                PoolConn *pc = w->backend_map[fd];
+                if (pc->wbuf_off < pc->wbuf_len) {
+                    mux_conn_writable(w, pc);
+                    if (w->backend_map[fd] == pc && pc->wbuf_off < pc->wbuf_len && !(w->fd_mask[fd] & EL_WRITABLE))
+                        fd_watch(w, fd, EL_WRITABLE);
+                }
+            } else if (w->client_map[fd]) {
+                ClientConn *cl = w->client_map[fd];
+                if (cl->wbuf_off < cl->wbuf_len || cl->obuf_len > 0) {
+                    handle_client_writable(w, cl);
+                    if (w->client_map[fd] == cl && (cl->wbuf_off < cl->wbuf_len || cl->obuf_len > 0) &&
+                        !(w->fd_mask[fd] & EL_WRITABLE))
+                        fd_watch(w, fd, EL_WRITABLE);
+                }
+            }
+        }
+    }
+    /* If re-entrant work kept queueing writes beyond the pass cap, fall back
+     * to EL_WRITABLE so nothing sits unflushed. */
+    for (int i = 0; i < w->write_ready_len; i++) {
+        int fd = w->write_ready[i];
+        w->write_queued[fd] = 0;
+        if ((w->backend_map[fd] || w->client_map[fd]) && !(w->fd_mask[fd] & EL_WRITABLE)) fd_watch(w, fd, EL_WRITABLE);
+    }
+    w->write_ready_len = 0;
 }
 
 /* ── shared connections ─────────────────────────────────────────────── */
@@ -199,8 +242,9 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
         LOG_WARN(LC_POOL, "[worker %d] [pool:%s] destroy fd=%d node=%s:%d db=%d in-flight=%d (%s)", w->thread_id,
                  POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
         fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
+        fd_rdma_untrack(w, c->fd);
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
-        close(c->fd);
+        transport_close(c->fd);
         c->fd = -1;
         mux_stat_add(&p->stats.destroys, 1);
     }
@@ -236,7 +280,7 @@ void mux_pool_reset(Worker *w, ConnPool *p, int reconnect, const char *msg) {
 
 void mux_conn_writable(Worker *w, PoolConn *c) {
     while (c->wbuf_off < c->wbuf_len) {
-        ssize_t n = write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
+        ssize_t n = transport_write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");
@@ -245,7 +289,8 @@ void mux_conn_writable(Worker *w, PoolConn *c) {
         c->wbuf_off += (int)n;
     }
     c->wbuf_off = c->wbuf_len = 0;
-    fd_unwatch(w, c->fd, EL_WRITABLE);
+    if (c->fd >= 0 && c->fd < g_config.max_connection && (w->fd_mask[c->fd] & EL_WRITABLE))
+        fd_unwatch(w, c->fd, EL_WRITABLE);
 }
 
 /* Hands one complete reply to the entry it answers. Returns -1 if the reply
@@ -296,7 +341,7 @@ void mux_conn_readable(Worker *w, PoolConn *c) {
             c->rbuf = tmp;
             c->rbuf_cap = nc;
         }
-        ssize_t n = read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
+        ssize_t n = transport_read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");
@@ -328,7 +373,7 @@ void mux_conn_readable(Worker *w, PoolConn *c) {
             off += rlen;
         }
         if (off > 0) {
-            memmove(c->rbuf, c->rbuf + off, (size_t)(c->rbuf_len - off));
+            if (off < c->rbuf_len) memmove(c->rbuf, c->rbuf + off, (size_t)(c->rbuf_len - off));
             c->rbuf_len -= off;
             atomic_store_explicit(&c->pool->stats.in_use, c->pool->in_use, memory_order_relaxed);
         }
@@ -370,7 +415,8 @@ int client_mux_busy(const ClientConn *client) {
 }
 
 int mux_client_output_full(const ClientConn *client) {
-    return client->req_count >= g_config.max_pipeline_inflight || mux_pending_output(client) > MUX_MAX_PENDING_OUTPUT;
+    int pending = mux_pending_output(client) + (client->obuf_len - client->obuf_off);
+    return client->req_count >= g_config.max_pipeline_inflight || pending > MUX_MAX_PENDING_OUTPUT;
 }
 
 Req *mux_req_new(ClientConn *client) {
@@ -549,7 +595,8 @@ int mux_send_sub(Worker *w, FanoutSub *sub, int db, const char *buf, int len) {
 void mux_client_flush(Worker *w, ClientConn *client) {
     while (client->wbuf_off < client->wbuf_len) {
         cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
-        ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
+        ssize_t n =
+            transport_write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
         if (n < 0) {
             if (errno == EAGAIN) return;
             close_client(w, client);
@@ -558,7 +605,17 @@ void mux_client_flush(Worker *w, ClientConn *client) {
         client->wbuf_off += (int)n;
     }
     client->wbuf_off = client->wbuf_len = 0;
-    if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
+    if (client->close_after_reply && client->obuf_len == 0 && !client->req_head) {
+        if (rdma_is_fd(client->fd) && rdma_flush_fd(client->fd) == 0) {
+            fd_watch(w, client->fd, EL_WRITABLE);
+            return;
+        }
+        close_client(w, client);
+        return;
+    }
+    if (client->obuf_len == 0 && client->fd >= 0 && client->fd < g_config.max_connection &&
+        (w->fd_mask[client->fd] & EL_WRITABLE))
+        fd_unwatch(w, client->fd, EL_WRITABLE);
     mux_client_resume(w, client);
 }
 

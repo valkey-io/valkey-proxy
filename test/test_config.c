@@ -26,6 +26,10 @@ static void check_config(const char *host) {
     } else {
         parse_conf(path);
         assert(strcmp(g_config.server_ip, host) == 0);
+        assert(g_config.rdma_port == 0 && !g_config.backend_rdma);
+        assert(strcmp(g_config.rdma_bind_ip, "*") == 0);
+        assert(g_config.rdma_rx_size == (int)RDMA_DEFAULT_RX_SIZE);
+        assert(g_config.rdma_completion_vector == RDMA_COMP_VECTOR_AUTO);
     }
     assert(unlink(path) == 0);
 }
@@ -81,6 +85,59 @@ static void check_validation(void) {
     /* an option with no value */
     snprintf(buf, sizeof(buf), "%smax-connection\n", base);
     assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-port 0\nbackend-transport tcp\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sbackend-transport invalid\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sfrontend-transport rdma\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-rdma-port-offset 1\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-port 65536\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-port xyz\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-bind 127.0.0.1 127.0.0.2\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sport 0\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-rdma-node 127.0.0.1 6379 192.0.2.1 9001\n", base);
+    assert(parse_status(buf) == 1);
+    /* rdma-rx-size and rdma-completion-vector validation (aligned with Valkey) */
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 65536\nrdma-completion-vector -1\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 16777216\nrdma-completion-vector 0\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 4194304\nrdma-completion-vector 1024\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 65535\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 16777217\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 0\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size abc\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-rx-size 1048576x\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-completion-vector -2\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-completion-vector 1025\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-completion-vector xyz\n", base);
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%sbackend-transport rdma\n", base);
+#ifdef USE_RDMA
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%srdma-bind 127.0.0.2\nrdma-port 7778\ntls-enabled yes\nbackend-transport rdma\n", base);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sport 0\nrdma-port 7778\n", base);
+    assert(parse_status(buf) == 0);
+#else
+    assert(parse_status(buf) == 1);
+    snprintf(buf, sizeof(buf), "%srdma-port 7778\n", base);
+    assert(parse_status(buf) == 1);
+#endif
 }
 
 int main(void) {

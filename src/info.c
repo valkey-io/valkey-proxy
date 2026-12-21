@@ -230,17 +230,23 @@ static int append_server(GrowBuf *g) {
                       "uptime_in_seconds:%lld\r\n"
                       "uptime_in_days:%lld\r\n"
                       "executable:%s\r\n"
-                      "config_file:%s\r\n"
-                      "listener0:name=%s,bind=%s,port=%d\r\n",
+                      "config_file:%s\r\n",
                       redis_version, valkey_version[0] ? "valkey_version:" : "", valkey_version,
                       valkey_version[0] ? "\r\n" : "", valkey_version[0] ? "server_name:valkey\r\n" : "", un.sysname,
                       un.release, un.machine, el_backend_name(), gcc_major, gcc_minor, gcc_patch, (long)getpid(),
                       g_run_id, g_config.proxy_port, (long long)tv.tv_sec * 1000000LL + tv.tv_usec, uptime,
-                      uptime / 86400, g_executable, g_config_file, g_config.tls_enabled ? "tls" : "tcp",
+                      uptime / 86400, g_executable, g_config_file) < 0)
+        return -1;
+    int listener = 0;
+    if (g_config.proxy_port &&
+        gb_append_fmt(g, "listener%d:name=%s,bind=%s,port=%d\r\n", listener++, g_config.tls_enabled ? "tls" : "tcp",
                       g_config.bind_ip, g_config.proxy_port) < 0)
         return -1;
+    if (g_config.rdma_port && gb_append_fmt(g, "listener%d:name=rdma,bind=%s,port=%d\r\n", listener++,
+                                           g_config.rdma_bind_ip, g_config.rdma_port) < 0)
+        return -1;
     if (g_config.unix_socket_path[0] &&
-        gb_append_fmt(g, "listener1:name=unix,bind=%s\r\n", g_config.unix_socket_path) < 0)
+        gb_append_fmt(g, "listener%d:name=unix,bind=%s\r\n", listener, g_config.unix_socket_path) < 0)
         return -1;
     return gb_append_fmt(g,
                          "proxy_version:%s\r\n"

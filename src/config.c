@@ -67,6 +67,32 @@ static void require_non_negative(const char *path, const char *name, int val) {
     exit(1);
 }
 
+static int parse_port(const char *val, int min) {
+    char *end;
+    errno = 0;
+    long port = strtol(val, &end, 10);
+    return end != val && !*end && errno == 0 && port >= min && port <= 65535 ? (int)port : -1;
+}
+
+static int parse_int_range(const char *path, int lineno, const char *key, const char *val, int min_v, int max_v) {
+    char *end;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end != '\0' || errno != 0 || v < min_v || v > max_v) {
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be an integer between %d and %d (got \"%s\")", path, lineno, key, min_v,
+                     max_v, val);
+        exit(1);
+    }
+    return (int)v;
+}
+
+static int parse_transport(const char *path, int lineno, const char *key, const char *val) {
+    if (!strcmp(val, "tcp")) return 0;
+    if (!strcmp(val, "rdma")) return 1;
+    LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be tcp or rdma", path, lineno, key);
+    exit(1);
+}
+
 void parse_conf(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -76,6 +102,11 @@ void parse_conf(const char *path) {
     g_config.worker_thread_no = 1;
     g_config.db = 0;
     g_config.tls_enabled = 0;
+    g_config.rdma_port = 0;
+    strcpy(g_config.rdma_bind_ip, "*");
+    g_config.rdma_rx_size = (int)RDMA_DEFAULT_RX_SIZE;
+    g_config.rdma_completion_vector = RDMA_COMP_VECTOR_AUTO;
+    g_config.backend_rdma = 0;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
     g_config.cluster_refresh_interval_ms = DEFAULT_CLUSTER_REFRESH_INTERVAL_MS; /* 0 = periodic refresh disabled */
@@ -112,9 +143,27 @@ void parse_conf(const char *path) {
         } else if (!strcmp(key, "bind"))
             snprintf(g_config.bind_ip, 64, "%.63s", val);
         else if (!strcmp(key, "port")) {
-            g_config.proxy_port = atoi(val);
+            g_config.proxy_port = parse_port(val, 0);
             have_port = 1;
-        } else if (!strcmp(key, "worker-thread-no"))
+        } else if (!strcmp(key, "rdma-port"))
+            g_config.rdma_port = parse_port(val, 0);
+        else if (!strcmp(key, "rdma-rx-size"))
+            g_config.rdma_rx_size =
+                parse_int_range(path, lineno, key, val, (int)RDMA_MIN_RX_SIZE, (int)RDMA_MAX_RX_SIZE);
+        else if (!strcmp(key, "rdma-completion-vector"))
+            g_config.rdma_completion_vector =
+                parse_int_range(path, lineno, key, val, RDMA_COMP_VECTOR_AUTO, RDMA_MAX_COMP_VECTOR);
+        else if (!strcmp(key, "rdma-bind")) {
+            char extra[2];
+            if (strlen(val) >= sizeof(g_config.rdma_bind_ip) ||
+                (sscanf(p, "%*s %*s %1s", extra) == 1 && extra[0] != '#')) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: rdma-bind requires one address", path, lineno);
+                exit(1);
+            }
+            memcpy(g_config.rdma_bind_ip, val, strlen(val) + 1);
+        } else if (!strcmp(key, "backend-transport"))
+            g_config.backend_rdma = parse_transport(path, lineno, key, val);
+        else if (!strcmp(key, "worker-thread-no"))
             g_config.worker_thread_no = atoi(val);
         else if (!strcmp(key, "db"))
             g_config.db = atoi(val);
@@ -213,10 +262,20 @@ void parse_conf(const char *path) {
         LOG_CRITICAL(LC_CONFIG, "%s: server-port must be set to a port number between 1 and 65535", path);
         exit(1);
     }
-    if (!have_port || g_config.proxy_port < 1 || g_config.proxy_port > 65535) {
-        LOG_CRITICAL(LC_CONFIG, "%s: port must be set to a port number between 1 and 65535", path);
+    if (g_config.rdma_port < 0) {
+        LOG_CRITICAL(LC_CONFIG, "%s: rdma-port must be between 0 and 65535", path);
         exit(1);
     }
+    if (!have_port || g_config.proxy_port < 0 || (!g_config.proxy_port && !g_config.rdma_port)) {
+        LOG_CRITICAL(LC_CONFIG, "%s: port must be set to 1..65535, or 0 with an enabled rdma-port", path);
+        exit(1);
+    }
+#ifndef USE_RDMA
+    if (g_config.rdma_port || g_config.backend_rdma) {
+        LOG_CRITICAL(LC_CONFIG, "%s: RDMA requires a Linux build with USE_RDMA=1", path);
+        exit(1);
+    }
+#endif
     if (g_config.worker_thread_no < 1 || g_config.worker_thread_no > MAX_WORKERS) {
         LOG_CRITICAL(LC_CONFIG, "%s: worker-thread-no must be between 1 and %d (got %d)", path, MAX_WORKERS,
                      g_config.worker_thread_no);
@@ -240,6 +299,10 @@ void parse_conf(const char *path) {
 
 /* ── TCP / Unix helpers ─────────────────────────────────────────────── */
 void set_nonblocking(int fd) {
+    if (rdma_is_fd(fd)) {
+        rdma_nonblocking(fd);
+        return;
+    }
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }

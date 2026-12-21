@@ -77,7 +77,7 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
             sub->rbuf = tmp;
             sub->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, sub->rbuf + sub->rbuf_len, (size_t)(sub->rbuf_cap - sub->rbuf_len));
+        ssize_t n = transport_read(conn->fd, sub->rbuf + sub->rbuf_len, (size_t)(sub->rbuf_cap - sub->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return; /* drained; wait for more data */
             sub->error = 1;

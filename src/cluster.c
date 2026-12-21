@@ -7,8 +7,7 @@
  * but never answers (process hung, wrong service behind the port) would
  * otherwise block the caller forever. */
 static void set_recv_timeout(int fd, int ms) {
-    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    transport_recv_timeout(fd, ms);
 }
 
 /* Returns whatever arrived before EOF, an error or the receive timeout, so
@@ -33,7 +32,7 @@ static char *recv_bulk(int fd, size_t *out_len) {
             }
             buf = tmp;
         }
-        ssize_t n = read(fd, buf + len, cap - len - 1);
+        ssize_t n = transport_read(fd, buf + len, cap - len - 1);
         if (n <= 0) break;
         len += n;
         buf[len] = '\0';
@@ -49,6 +48,59 @@ static char *recv_bulk(int fd, size_t *out_len) {
     }
     *out_len = len;
     return buf;
+}
+
+/* A fresh TCP connection uses RESP2; the reply is a two-element array of bulk strings. */
+static int fetch_rdma_port(const ClusterNode *node, int timeout_ms) {
+    static const char cmd[] = "*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$9\r\nrdma-port\r\n";
+    static const char prefix[] = "*2\r\n$9\r\nrdma-port\r\n$";
+    enum { PREFIX = sizeof(prefix) - 1, HEADER = PREFIX + 3 };
+    char reply[HEADER + 5 + 2];
+    int fd = tcp_connect_timeout(node->ip, node->port, timeout_ms);
+    if (fd < 0) return -1;
+    set_recv_timeout(fd, timeout_ms);
+    int port = -1;
+    size_t sent = 0;
+    while (sent < sizeof(cmd) - 1) {
+        ssize_t n = write(fd, cmd + sent, sizeof(cmd) - 1 - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto done;
+        sent += (size_t)n;
+    }
+    size_t used = 0;
+    while (used < sizeof(reply)) {
+        ssize_t n = read(fd, reply + used, sizeof(reply) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (memcmp(reply, prefix, used < PREFIX ? used : PREFIX)) break;
+        if (used < HEADER) continue;
+        if (reply[PREFIX] < '1' || reply[PREFIX] > '5' || memcmp(reply + PREFIX + 1, "\r\n", 2)) break;
+        size_t digits = (size_t)(reply[PREFIX] - '0');
+        if (used < HEADER + digits + 2) continue;
+        if (used != HEADER + digits + 2 || memcmp(reply + HEADER + digits, "\r\n", 2)) break;
+        int value = 0;
+        for (size_t i = 0; i < digits; i++) {
+            char ch = reply[HEADER + i];
+            if (ch < '0' || ch > '9') goto done;
+            value = value * 10 + (ch - '0');
+        }
+        if (value <= 65535) port = value;
+        break;
+    }
+done:
+    close(fd);
+    return port;
+}
+
+static void discover_rdma_port(ClusterNode *node, int startup) {
+    node->rdma_port = fetch_rdma_port(node, startup ? g_config.startup_fetch_timeout_ms : g_config.backend_connect_timeout_ms);
+    if (startup && node->rdma_port <= 0) {
+        LOG_CRITICAL(LC_CLUSTER, "node %s:%d: %s", node->ip, node->port,
+                     node->rdma_port == 0 ? "rdma-port is disabled"
+                                          : "CONFIG GET rdma-port failed or returned an invalid port; check TCP and ACL");
+        exit(1);
+    }
 }
 
 /* ── backend version probe ─────────────────────────────────────────── */
@@ -142,13 +194,13 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
         int fd = tcp_connect_timeout(nodes[i].ip, nodes[i].port, ms);
         if (fd < 0) continue;
         set_recv_timeout(fd, ms);
-        if (write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
-            close(fd);
+        if (transport_write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
+            transport_close(fd);
             continue;
         }
         size_t len;
         char *resp = recv_bulk(fd, &len);
-        close(fd);
+        transport_close(fd);
         if (bulk_complete(resp, len)) {
             char v[32], r[32];
             info_field(resp, "valkey_version", v, sizeof(v));
@@ -262,6 +314,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
                     snprintf(r->node.flags, sizeof(r->node.flags), "%.127s", flags);
                     r->node.is_master = 0;
                     r->node.port = rport;
+                    r->node.rdma_port = 0;
                     snprintf(r->master_id, sizeof(r->master_id), "%.63s", master);
                 }
             }
@@ -294,6 +347,7 @@ static void parse_cluster_nodes_into(const char *data, ClusterNode *out_nodes, i
         snprintf(nd->node_id, sizeof(nd->node_id), "%.63s", id);
         snprintf(nd->ip, sizeof(nd->ip), "%.63s", addr);
         nd->port = nport;
+        nd->rdma_port = 0;
         snprintf(nd->flags, sizeof(nd->flags), "%.127s", flags);
         nd->is_master = 1;
 
@@ -340,14 +394,14 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
     /* Without it, one node that accepts but never answers would stall this
      * thread for good, and no later failover would ever be noticed. */
     set_recv_timeout(fd, g_config.backend_connect_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = transport_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
-        close(fd);
+        transport_close(fd);
         return -1;
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    transport_close(fd);
     /* An error reply, a timeout or a cut-off reply: try the next source. */
     if (!bulk_complete(resp, len)) {
         free(resp);
@@ -371,7 +425,7 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
 }
 
 void fetch_cluster_nodes(void) {
-    LOG_INFO(LC_CLUSTER, "connecting to %s:%d to fetch cluster topology", g_config.server_ip, g_config.server_port);
+    LOG_INFO(LC_CLUSTER, "fetching cluster topology from seed %s:%d via TCP", g_config.server_ip, g_config.server_port);
     /* Startup discovery may wait longer than the refresh thread: nothing is
      * serving yet. startup-fetch-timeout-ms bounds the connect and each read. */
     int fd = tcp_connect_timeout(g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms);
@@ -380,16 +434,16 @@ void fetch_cluster_nodes(void) {
         exit(1);
     }
     set_recv_timeout(fd, g_config.startup_fetch_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = transport_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
                      strerror(errno));
-        close(fd);
+        transport_close(fd);
         exit(1);
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    transport_close(fd);
     if (len > 0 && resp[0] == '-') {
         /* Up to the first CR/LF: the error line, without its terminator. */
         int elen = 0;
@@ -419,6 +473,10 @@ void fetch_cluster_nodes(void) {
     g_node_count = 0;
     memset(g_slot_map, -1, sizeof(g_slot_map));
     parse_cluster_nodes_into(body, g_nodes, &g_node_count, g_slot_map, g_replicas, &g_replica_count, /*verbose=*/1);
+    if (g_config.backend_rdma) {
+        for (int i = 0; i < g_node_count; i++) discover_rdma_port(&g_nodes[i], 1);
+        for (int i = 0; i < g_replica_count; i++) discover_rdma_port(&g_replicas[i].node, 1);
+    }
     memset(g_replica_gen, 0, sizeof(g_replica_gen));
     for (int i = 0; i < g_replica_count; i++) g_replica_alive[i] = 1;
     free(resp);
@@ -494,12 +552,20 @@ void wake_all_workers(void) {
  *   - slots claimed by a node_id never seen before  -> brand new index
  *     (scenario 1)
  */
+/* A failed query can reuse a port only for the same node at the same TCP endpoint. */
+static int refreshed_rdma_port(const ClusterNode *node, const ClusterNode *old) {
+    if (node->rdma_port >= 0) return node->rdma_port;
+    if (old && old->port == node->port && !strcmp(old->ip, node->ip) && !strcmp(old->node_id, node->node_id))
+        return old->rdma_port;
+    return 0;
+}
+
 /* Reconciles freshly discovered replicas (dr/drcount) against the published
  * ones into reps/rgen/ralive/rcount: a node_id keeps its index; an address
  * change, or coming back, bumps gen; one no longer listed (failed or
  * removed) goes alive=0 with a gen bump; a new one is appended. Indices are
  * never reused, like the masters'. Returns 1 if anything changed. */
-static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *reps, int *rgen, int *ralive,
+static int reconcile_replicas(ReplicaNode *dr, int drcount, ReplicaNode *reps, int *rgen, int *ralive,
                               int *rcount) {
     pthread_rwlock_rdlock(&g_topology_lock);
     memcpy(reps, g_replicas, sizeof(g_replicas));
@@ -516,6 +582,7 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
                 idx = i;
                 break;
             }
+        dr[j].node.rdma_port = refreshed_rdma_port(&dr[j].node, idx >= 0 ? &reps[idx].node : NULL);
         if (idx < 0) {
             if (*rcount >= MAX_REPLICAS) {
                 LOG_WARN(LC_CLUSTER, "MAX_REPLICAS(%d) reached, ignoring replica %s:%d", MAX_REPLICAS, dr[j].node.ip,
@@ -528,7 +595,8 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
             ralive[idx] = 1;
             changed = 1;
             LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- NEW", idx, dr[j].node.ip, dr[j].node.port);
-        } else if (!ralive[idx] || strcmp(reps[idx].node.ip, dr[j].node.ip) || reps[idx].node.port != dr[j].node.port) {
+        } else if (!ralive[idx] || strcmp(reps[idx].node.ip, dr[j].node.ip) || reps[idx].node.port != dr[j].node.port ||
+                   reps[idx].node.rdma_port != dr[j].node.rdma_port) {
             LOG_INFO(LC_CLUSTER, "replica [r%d] %s:%d <-- %s", idx, dr[j].node.ip, dr[j].node.port,
                      ralive[idx] ? "ADDRESS CHANGED" : "BACK");
             reps[idx] = dr[j];
@@ -551,7 +619,7 @@ static int reconcile_replicas(const ReplicaNode *dr, int drcount, ReplicaNode *r
     return changed;
 }
 
-static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const ReplicaNode *dr, int drcount,
+static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, ReplicaNode *dr, int drcount,
                                   const char *src_ip, int src_port) {
     time_t now = time(NULL);
 
@@ -606,10 +674,11 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
                 if (!still_present) idx = cand;
             }
         }
+        dn[j].rdma_port = refreshed_rdma_port(&dn[j], idx >= 0 ? &nodes[idx] : NULL);
         if (idx >= 0) {
             matched_old[idx] = 1;
             int addr_changed = strcmp(nodes[idx].node_id, dn[j].node_id) != 0 || strcmp(nodes[idx].ip, dn[j].ip) != 0 ||
-                               nodes[idx].port != dn[j].port;
+                               nodes[idx].port != dn[j].port || nodes[idx].rdma_port != dn[j].rdma_port;
             nodes[idx] = dn[j];
             nodes[idx].is_master = 1;
             if (addr_changed) {
@@ -721,6 +790,74 @@ static void reconcile_and_publish(ClusterNode *dn, int dcount, int *dslot, const
     probe_backend_versions(nodes, count, has_slots);
 }
 
+static int cached_rdma_port(const ClusterNode *node, const ClusterNode *known_nodes, int knc,
+                            const ReplicaNode *known_reps, int krc) {
+    for (int i = 0; i < knc; i++) {
+        if (known_nodes[i].rdma_port > 0 && known_nodes[i].port == node->port &&
+            !strcmp(known_nodes[i].ip, node->ip) && !strcmp(known_nodes[i].node_id, node->node_id))
+            return known_nodes[i].rdma_port;
+    }
+    for (int i = 0; i < krc; i++) {
+        if (known_reps[i].node.rdma_port > 0 && known_reps[i].node.port == node->port &&
+            !strcmp(known_reps[i].node.ip, node->ip) && !strcmp(known_reps[i].node.node_id, node->node_id))
+            return known_reps[i].node.rdma_port;
+    }
+    return 0;
+}
+
+/* Refresh RDMA ports without letting slow unchanged replicas delay failover
+ * publication: reuse cached ports for unchanged endpoints, probe newly seen
+ * primaries/replicas first, and bound steady-state re-probes with a shared
+ * deadline and rotating cursor so runtime CONFIG SET rdma-port is still seen. */
+static void refresh_rdma_ports(ClusterNode *dn, int dcount, ReplicaNode *dr, int drcount) {
+    static unsigned rr_cursor = 0;
+    ClusterNode known_nodes[MAX_NODES];
+    static ReplicaNode known_reps[MAX_REPLICAS];
+    int knc, krc;
+    pthread_rwlock_rdlock(&g_topology_lock);
+    knc = g_node_count;
+    memcpy(known_nodes, g_nodes, sizeof(known_nodes));
+    krc = g_replica_count;
+    memcpy(known_reps, g_replicas, sizeof(known_reps));
+    pthread_rwlock_unlock(&g_topology_lock);
+
+    int timeout_ms = g_config.backend_connect_timeout_ms;
+    int saw_new = 0;
+    for (int i = 0; i < dcount; i++) {
+        int cached = cached_rdma_port(&dn[i], known_nodes, knc, known_reps, krc);
+        if (cached > 0) {
+            dn[i].rdma_port = cached;
+        } else {
+            saw_new = 1;
+            dn[i].rdma_port = fetch_rdma_port(&dn[i], timeout_ms);
+        }
+    }
+    for (int i = 0; i < drcount; i++) {
+        int cached = cached_rdma_port(&dr[i].node, known_nodes, knc, known_reps, krc);
+        if (cached > 0) {
+            dr[i].node.rdma_port = cached;
+        } else {
+            saw_new = 1;
+            dr[i].node.rdma_port = fetch_rdma_port(&dr[i].node, timeout_ms);
+        }
+    }
+    if (saw_new) return;
+
+    int total = dcount + drcount;
+    if (total <= 0) return;
+    uint64_t deadline = mono_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1) * 1000ULL;
+    unsigned start = rr_cursor++ % (unsigned)total;
+    for (int k = 0; k < total; k++) {
+        uint64_t now = mono_us();
+        if (now >= deadline) break;
+        int left_ms = (int)((deadline - now + 999ULL) / 1000ULL);
+        int idx = (int)((start + (unsigned)k) % (unsigned)total);
+        ClusterNode *target = idx < dcount ? &dn[idx] : &dr[idx - dcount].node;
+        int probed = fetch_rdma_port(target, left_ms);
+        if (probed >= 0) target->rdma_port = probed;
+    }
+}
+
 static void *topology_refresh_loop(void *arg) {
     (void)arg;
     char last_ip[sizeof(g_config.server_ip)];
@@ -782,6 +919,7 @@ static void *topology_refresh_loop(void *arg) {
                      last_port);
             fail_streak = 0;
         }
+        if (g_config.backend_rdma) refresh_rdma_ports(dn, dcount, dr, drcount);
         reconcile_and_publish(dn, dcount, dslot, dr, drcount, last_ip, last_port);
     }
     return NULL;
