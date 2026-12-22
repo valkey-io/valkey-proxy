@@ -187,7 +187,7 @@ of that command's routing decisions are based on the same layout.
 |---|---|
 | `CS_READING_HDR` | Reading the start of the next command and working out its name, key and length (`resp_parse_header()`). |
 | `CS_STREAMING_CMD` | A large single-key command: its remaining bytes are passed on to the backend as they arrive, instead of being held in memory first. |
-| `CS_BUFFERING_CMD` | Collecting a whole multi-key or blocking command (or `AUTH`) before handling it. A command larger than `max-multikey-payload` (default 64MB) is rejected with `-ERR command too large`. |
+| `CS_BUFFERING_CMD` | Collecting a whole multi-key or blocking command (or `AUTH`, `PUBSUB`, `SCRIPT`, `FUNCTION`, `COMMAND`) before handling it. A command larger than `max-multikey-payload` (default 64MB) is rejected with `-ERR command too large`. |
 | `CS_WAITING_CONN` | All backend connections are busy; waiting in line (`wait_queue`) for one to free up. |
 | `CS_WAITING_RESP` / `CS_WRITING_RESP` | Waiting for the backend's reply, then sending it to the client. |
 | `CS_DISCARDING_CMD` | Throwing away the rest of a rejected command (for example, one that is too large). |

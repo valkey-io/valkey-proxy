@@ -498,8 +498,7 @@ void handle_acl_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    client_send_error(w, client, "unknown ACL subcommand");
-    client->hbuf_len = 0;
+    client_reject_error(w, client, "unknown ACL subcommand");
 }
 
 /* handle_backend_readable()'s "this reply is for an ACL HELP probe" branch:
