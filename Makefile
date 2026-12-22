@@ -83,6 +83,7 @@ $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 # ── install ──────────────────────────────────────────────────────────────
 # Usage: make install [DESTDIR=<staging dir>] [PREFIX=/usr/local]
 # Pass the same build flags (CFLAGS, NO_TLS, ...) as to make, or it rebuilds.
+# It also rebuilds release.c if git can't read the repository, e.g. as another user.
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man

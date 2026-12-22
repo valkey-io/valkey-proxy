@@ -47,6 +47,7 @@ keeps your edited `proxy.conf`; on Debian and Ubuntu it asks first if the packag
 
 - **PROXY CONFIG** needs a user listed in `proxy-config-admin-users`. `PROXY CONFIG SAVE` writes
   `/etc/valkey-proxy/proxy.conf`.
+- **Port**: use 1024 or higher. The service has no capabilities, so it can't bind a lower port.
 - **Unix socket**: set `unix-socket /run/valkey-proxy/valkey-proxy.sock`. Only root and the `valkey-proxy`
   user can connect to it.
 - **Log file**: with `log-path /var/log/valkey-proxy/` the proxy writes `valkey-proxy.log` there and
@@ -70,8 +71,13 @@ Requires GCC and (optionally) OpenSSL for TLS support. Supported on Linux, macOS
 ```bash
 make            # build → produces ./valkey-proxy
 make NO_TLS=1   # build without TLS support
+make install    # install to /usr/local; also takes PREFIX and DESTDIR
 make clean      # remove binary
 ```
+
+Pass the same flags to `make install` as to `make` (for example `NO_TLS=1`), or it rebuilds with other
+settings. `CPPFLAGS`, `CFLAGS` and `LDFLAGS` are added to the built-in flags, also when they are set in
+the environment.
 
 ### Memory-leak testing (sanitizer builds)
 
@@ -200,7 +206,12 @@ Before the first release, add a repository tag ruleset for `v*` that restricts t
 deletion to the maintainers team. Release tags can publish `:latest`, so the tag ref must be protected
 independently of this workflow.
 
-1. Set `PROXY_VERSION` in `src/version.h` to the new version and merge it to `main`.
+1. Set these in `src/version.h` and merge it to `main`:
+   - `PROXY_VERSION`: the new version, such as `0.2.0`, also for a pre-release.
+   - `PROXY_VERSION_NUM`: the same as `0x00MMmmpp`, one byte each for major, minor and patch:
+     `0x00000200` for `0.2.0`.
+   - `PROXY_RELEASE_STAGE`: `rc1`, `rc2`, ... for a pre-release, `ga` for a release. `--version`, `INFO`
+     and the log show it. Set it back to `dev` after the release.
 2. Tag that commit and push the tag:
 
    ```bash
@@ -208,7 +219,8 @@ independently of this workflow.
    git push origin v0.1.0
    ```
 
-The [Release workflow](.github/workflows/release.yml) fails if the tag doesn't match `PROXY_VERSION`.
+The [Release workflow](.github/workflows/release.yml) fails if the tag doesn't match `PROXY_VERSION`; it
+doesn't check the other two.
 Otherwise it builds the image natively on amd64 and arm64 runners and pushes it as `:X.Y.Z`, `:X.Y` and
 `:latest`, and builds and tests the [RPM and DEB packages](packaging/README.md). It then creates the GitHub
 release with the packages and generated notes. A pre-release tag must end in `-rcN`: `v0.2.0-rc1`
