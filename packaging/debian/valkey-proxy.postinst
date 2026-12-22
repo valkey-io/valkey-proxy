@@ -19,9 +19,10 @@ then
 	# Does nothing if the user is already there.
 	adduser --system --group --quiet --home / --no-create-home \
 		--gecos "Valkey Cluster proxy" "$USER"
-	# Group-writable for PROXY CONFIG SAVE; sticky, so that the proxy can
-	# only replace files it owns.
-	add_override root "$USER" 1770 "$CONFDIR"
+	# Group-writable for PROXY CONFIG SAVE. Not sticky: with
+	# fs.protected_regular, root couldn't edit the service-owned proxy.conf
+	# in place.
+	add_override root "$USER" 770 "$CONFDIR"
 	add_override "$USER" "$USER" 640 "$CONFDIR/proxy.conf"
 fi
 

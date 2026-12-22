@@ -128,9 +128,9 @@ exit 0
 %else
 %{_sysusersdir}/%{name}.conf
 %endif
-# Group-writable for PROXY CONFIG SAVE; sticky, so that the proxy can only
-# replace files it owns.
-%dir %attr(1770,root,%{name}) %{_sysconfdir}/%{name}
+# Group-writable for PROXY CONFIG SAVE. Not sticky: with fs.protected_regular,
+# root couldn't edit the service-owned proxy.conf in place.
+%dir %attr(0770,root,%{name}) %{_sysconfdir}/%{name}
 %config(noreplace) %attr(0640,%{name},%{name}) %{_sysconfdir}/%{name}/proxy.conf
 
 %changelog
