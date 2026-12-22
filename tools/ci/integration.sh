@@ -31,7 +31,8 @@
 #   all       cluster + test (+ sanitizer when ./valkey-proxy is a sanitizer
 #             build) + summary, always followed by stop
 #
-# TLS=1: the proxies reach the nodes over TLS (tls-backend yes). Every node
+# TLS=1: run-test reaches the proxies, and they the nodes, over TLS (what a
+# BUILD_TLS=yes proxy always does; TLS=0 needs one built without). Every node
 # then also listens on tls-port TLS_BASE_PORT+i, with tls-cluster yes and
 # tls-auth-clients yes, and the proxies are pointed at it with a client
 # certificate; "cluster" makes a CA, a node certificate (IP SAN HOST) and a
@@ -43,8 +44,8 @@
 #
 # Needs: valkey-server and valkey-cli on PATH (or VALKEY_SERVER/VALKEY_CLI),
 # ./valkey-proxy and ./run-test already built (make && make test); with
-# TLS=1 also openssl, and a valkey-server and valkey-proxy built with TLS
-# (make BUILD_TLS=yes).
+# TLS=1 also openssl, a valkey-server built with TLS, and valkey-proxy and
+# run-test built with make BUILD_TLS=yes.
 # Logs and node data go to CI_DIR (default build/ci), sanitizer reports to
 # CI_DIR/sanitizer.
 set -euo pipefail
@@ -97,7 +98,8 @@ module_conf() {
 
 # A CA, a certificate for the nodes (also used on their cluster bus and
 # replication links, so it is good for both server and client auth) and one
-# for the proxies, in TLS_DIR.
+# for the proxies to show the nodes, and one for them to show their clients,
+# in TLS_DIR.
 gen_certs() {
     local d=$TLS_DIR who
     rm -rf "$d" && mkdir -p "$d"
@@ -105,7 +107,8 @@ gen_certs() {
         -keyout "$d/ca.key" -out "$d/ca.crt" 2>/dev/null
     printf 'subjectAltName=IP:%s,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n' "$HOST" >"$d/node.ext"
     printf 'extendedKeyUsage=clientAuth\n' >"$d/client.ext"
-    for who in node client; do
+    printf 'subjectAltName=IP:%s,DNS:localhost\nextendedKeyUsage=serverAuth\n' "$HOST" >"$d/proxy.ext"
+    for who in node client proxy; do
         openssl req -newkey rsa:2048 -nodes -subj "/O=valkey-proxy CI/CN=$who" \
             -keyout "$d/$who.key" -out "$d/$who.csr" 2>/dev/null
         openssl x509 -req -in "$d/$who.csr" -CA "$d/ca.crt" -CAkey "$d/ca.key" -CAcreateserial -days 2 \
@@ -190,14 +193,29 @@ EOF
     return 1
 }
 
-# The proxies' backend TLS settings, for TLS=1.
+# The proxies' TLS settings, for TLS=1.
 proxy_tls_conf() {
     cat <<EOF
-tls-backend  yes
+tls-cert-file  $TLS_DIR/proxy.crt
+tls-key-file   $TLS_DIR/proxy.key
+tls-ca-cert-file  $TLS_DIR/ca.crt
 tls-backend-ca-cert-file  $TLS_DIR/ca.crt
 tls-backend-cert-file     $TLS_DIR/client.crt
 tls-backend-key-file      $TLS_DIR/client.key
 EOF
+}
+
+wait_for_proxy() { # port
+    for _ in $(seq 1 100); do
+        if [ "$TLS" = 1 ]; then
+            "$VALKEY_CLI" --tls --cacert "$TLS_DIR/ca.crt" --cert "$TLS_DIR/client.crt" \
+                --key "$TLS_DIR/client.key" -h "$HOST" -p "$1" ping 2>/dev/null | grep -q PONG && return 0
+        else
+            "$VALKEY_CLI" -h "$HOST" -p "$1" ping 2>/dev/null | grep -q PONG && return 0
+        fi
+        sleep 0.1
+    done
+    return 1
 }
 
 start_proxy() { # port extra-config
@@ -225,7 +243,12 @@ EOF
         TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
         "$ROOT/valkey-proxy" "$conf" >"$CI_DIR/proxy-$port.log" 2>&1 &
     echo $! >"$CI_DIR/proxy-$port.pid"
-    wait_for_ping "$HOST" "$port" "valkey-proxy (log: $CI_DIR/proxy-$port.log)"
+    if ! wait_for_proxy "$port"; then
+        echo "error: valkey-proxy on $HOST:$port did not come up (built $([ "$TLS" = 1 ] && echo with || echo without)" \
+            "BUILD_TLS=yes? see $CI_DIR/proxy-$port.log)" >&2
+        tail -5 "$CI_DIR/proxy-$port.log" >&2
+        return 1
+    fi
     log "valkey-proxy listening on $HOST:$port"
 }
 
@@ -239,6 +262,7 @@ ${1:-}"
     start_proxy "$REPORTED_PORT" "reported-version  8.0.2
 reported-role     replica
 reported-modules  search:10002,json
+$([ "$TLS" = 1 ] && echo "tls-auth-clients  optional")
 ${1:-}"
 }
 
@@ -279,6 +303,7 @@ run_step() {
         log "step $step: MODULE_SUITES is empty, nothing to run"
         return 0
     fi
+    if [ "$TLS" = 1 ]; then args="--tls-ca=$TLS_DIR/ca.crt --tls-cert=$TLS_DIR/client.crt --tls-key=$TLS_DIR/client.key $args"; fi
     logf="$CI_DIR/run-test-$step.log"
     before="$(ls "$SAN_DIR" 2>/dev/null | sort || true)"
     start_proxies "$(step_config "$step")"
@@ -346,7 +371,7 @@ print_summary() {
     echo "$table"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {
-            echo "### Integration tests$([ "$TLS" = 1 ] && echo " (TLS to the backends)")"
+            echo "### Integration tests$([ "$TLS" = 1 ] && echo " (TLS)")"
             echo
             echo "$table"
         } >>"$GITHUB_STEP_SUMMARY"

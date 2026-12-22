@@ -215,7 +215,7 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
                  POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
         fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
         if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
-        backend_close(c->fd);
+        conn_close(c->fd);
         c->fd = -1;
         mux_stat_add(&p->stats.destroys, 1);
     }
@@ -251,7 +251,7 @@ void mux_pool_reset(Worker *w, ConnPool *p, int reconnect, const char *msg) {
 
 void mux_conn_writable(Worker *w, PoolConn *c) {
     while (c->wbuf_off < c->wbuf_len) {
-        ssize_t n = backend_write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
+        ssize_t n = conn_write(c->fd, c->wbuf + c->wbuf_off, (size_t)(c->wbuf_len - c->wbuf_off));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");
@@ -365,7 +365,7 @@ void mux_conn_readable(Worker *w, PoolConn *c) {
             c->rbuf = tmp;
             c->rbuf_cap = nc;
         }
-        ssize_t n = backend_read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
+        ssize_t n = conn_read(c->fd, c->rbuf + c->rbuf_len, (size_t)(c->rbuf_cap - c->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             mux_conn_fail(w, c, "backend connection error");
@@ -422,8 +422,7 @@ int client_can_mux(const ClientConn *client, const char *cmd, int total_cmd_len)
     CmdClass cls = classify_command(cmd, pt);
     /* Whole command must fit in hbuf: the streaming path for bigger ones
      * hands the client's socket straight through to one connection. */
-    if (cls == CMD_CLASS_SINGLE_KEY)
-        return total_cmd_len <= HDR_BUF_SIZE && !cmd_in_list(cmd, MUX_SPECIAL_KEY_CMDS);
+    if (cls == CMD_CLASS_SINGLE_KEY) return total_cmd_len <= HDR_BUF_SIZE && !cmd_in_list(cmd, MUX_SPECIAL_KEY_CMDS);
     if (cls == CMD_CLASS_MULTI_KEY) return cmd_is_fanout(cmd);
     return 0;
 }
@@ -439,7 +438,8 @@ int client_mux_busy(const ClientConn *client) {
 }
 
 int mux_client_output_full(const ClientConn *client) {
-    return client->req_count >= g_config.max_pipeline_inflight || mux_pending_output(client) > MUX_MAX_PENDING_OUTPUT;
+    return client->req_count >= g_config.max_pipeline_inflight || mux_pending_output(client) > MUX_MAX_PENDING_OUTPUT ||
+           client->obuf_len - client->obuf_off > MUX_MAX_PENDING_OUTPUT;
 }
 
 Req *mux_req_new(ClientConn *client) {
@@ -630,15 +630,17 @@ int mux_send_sub(Worker *w, FanoutSub *sub, int db, const char *buf, int len) {
 void mux_client_flush(Worker *w, ClientConn *client) {
     while (client->wbuf_off < client->wbuf_len) {
         cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
-        ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
-        if (n < 0) {
-            if (errno == EAGAIN) return;
+        ssize_t n =
+            conn_write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
+        if (n < 0 && errno != EAGAIN) {
             close_client(w, client);
             return;
         }
+        client->wbuf_started = 1;
+        if (n < 0) return;
         client->wbuf_off += (int)n;
     }
-    client->wbuf_off = client->wbuf_len = 0;
+    client->wbuf_off = client->wbuf_len = client->wbuf_started = 0;
     if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
     mux_client_resume(w, client);
 }

@@ -434,7 +434,8 @@ Clients can use either version of the protocol, RESP2 or RESP3, and switch with 
 | File | What's in it |
 |---|---|
 | `valkey-proxy.c` | `main()`, listeners, the accept loop, worker threads, handing clients to workers |
-| `config.c` | Reading `proxy.conf`, socket helpers (`tcp_connect_timeout()`, listeners), TLS setup |
+| `config.c` | Reading `proxy.conf`, socket helpers (`tcp_connect_timeout()`, listeners) |
+| `tls.c` | TLS on both sides (`BUILD_TLS=yes`): contexts, handshakes, and `conn_read()` / `conn_write()` / `conn_close()`, used for every client and backend fd in either build |
 | `event_loop.c`, `el_*.c` | The event loop, on top of epoll / kqueue / event ports / select |
 | `cluster.c` | Discovering the cluster with `CLUSTER NODES`, periodic and on-demand refresh, publishing changes, `key_slot()` |
 | `client.c` | The client state machine, command dispatch, single-key commands, delivering backend replies |

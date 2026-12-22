@@ -110,10 +110,11 @@ jobs:
             build/ci/node-*/*.conf
           retention-days: 7
 
-  # The integration run again with the proxies reaching the nodes over TLS
+  # The integration run again with TLS on both sides of the proxies
   # (tools/ci/integration.sh TLS=1): the nodes also listen on a tls-port with
   # tls-cluster yes and tls-auth-clients yes, and the proxies connect to it
-  # with tls-backend yes and a client certificate. run-test's own --cluster
+  # with a client certificate; run-test connects to the proxies over TLS
+  # (--tls-ca). run-test's own --cluster
   # connections stay on the plain ports.
   test-tls:
     name: integration tests tls
@@ -240,7 +241,7 @@ jobs:
             build/ci/node-*/valkey.log
           retention-days: 7
 
-  # test-sanitizer-address with TLS to the backends (see test-tls): covers
+  # test-sanitizer-address with TLS on both sides (see test-tls): covers
   # the TLS paths (src/tls.c) for leaks and memory errors.
   test-sanitizer-address-tls:
     name: test-sanitizer-address-tls

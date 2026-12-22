@@ -231,12 +231,13 @@ static int append_server(GrowBuf *g) {
                       "uptime_in_days:%lld\r\n"
                       "executable:%s\r\n"
                       "config_file:%s\r\n"
-                      "listener0:name=tcp,bind=%s,port=%d\r\n",
+                      "listener0:name=%s,bind=%s,port=%d\r\n",
                       redis_version, valkey_version[0] ? "valkey_version:" : "", valkey_version,
                       valkey_version[0] ? "\r\n" : "", valkey_version[0] ? "server_name:valkey\r\n" : "", un.sysname,
                       un.release, un.machine, el_backend_name(), gcc_major, gcc_minor, gcc_patch, (long)getpid(),
                       g_run_id, g_config.proxy_port, (long long)tv.tv_sec * 1000000LL + tv.tv_usec, uptime,
-                      uptime / 86400, g_executable, g_config_file, g_config.bind_ip, g_config.proxy_port) < 0)
+                      uptime / 86400, g_executable, g_config_file, PROXY_TLS ? "tls" : "tcp", g_config.bind_ip,
+                      g_config.proxy_port) < 0)
         return -1;
     if (g_config.unix_socket_path[0] &&
         gb_append_fmt(g, "listener1:name=unix,bind=%s\r\n", g_config.unix_socket_path) < 0)
@@ -253,25 +254,25 @@ static int append_server(GrowBuf *g) {
 
 /* Same fields as Valkey's own TLS section. As in Valkey, the client
  * certificate is the one shown on outgoing connections -- here to the
- * backends with tls-backend yes -- and the CA the one those are checked
- * against. The server certificate is always none: clients connect to the
- * proxy in plaintext. */
+ * backends -- and the CA the one those are checked against. All none in a
+ * build without TLS. */
 static int append_tls(GrowBuf *g) {
-    char client_serial[128] = "none", ca_serial[128] = "none";
-    long long client_expires = 0, ca_expires = 0;
+    char serial[128] = "none", client_serial[128] = "none", ca_serial[128] = "none";
+    long long expires = 0, client_expires = 0, ca_expires = 0;
 #ifdef USE_TLS
+    client_tls_cert_info(serial, sizeof(serial), &expires);
     backend_tls_cert_info(client_serial, sizeof(client_serial), &client_expires, ca_serial, sizeof(ca_serial),
                           &ca_expires);
 #endif
     return gb_append_fmt(g,
                          "# TLS\r\n"
-                         "tls_server_cert_serial:none\r\n"
-                         "tls_server_cert_expires_in_seconds:0\r\n"
+                         "tls_server_cert_serial:%s\r\n"
+                         "tls_server_cert_expires_in_seconds:%lld\r\n"
                          "tls_client_cert_serial:%s\r\n"
                          "tls_client_cert_expires_in_seconds:%lld\r\n"
                          "tls_ca_cert_serial:%s\r\n"
                          "tls_ca_cert_expires_in_seconds:%lld\r\n",
-                         client_serial, client_expires, ca_serial, ca_expires);
+                         serial, expires, client_serial, client_expires, ca_serial, ca_expires);
 }
 
 static int append_clients(GrowBuf *g) {

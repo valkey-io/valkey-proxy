@@ -25,8 +25,9 @@ POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
-# TLS to the backends (tls-backend yes), off by default as in Valkey:
-# make BUILD_TLS=yes (needs the OpenSSL headers and libraries)
+# TLS, on both sides of the proxy: off by default (clients and backends in
+# plaintext), make BUILD_TLS=yes turns it on for both (needs the OpenSSL
+# headers and libraries). run-test built with it can test such a proxy.
 ifneq ($(filter-out yes no,$(BUILD_TLS)),)
 $(error BUILD_TLS must be yes or no)
 endif
@@ -82,10 +83,14 @@ $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 # ── integration tests ────────────────────────────────────────────────────
 TEST_CC     = gcc
 TEST_CFLAGS = -O0 -g -Wall -Wextra -Itest -pthread
+ifeq ($(BUILD_TLS),yes)
+TEST_TLS_CFLAGS  = -DUSE_TLS -I$(OPENSSL_PREFIX)/include
+TEST_TLS_LDFLAGS = -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto
+endif
 
-TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitmap/test_bitmap.c \
+TEST_SRCS = test/run-test.c test/tls_client.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitmap/test_bitmap.c \
             test/blocking/test_blocking.c \
-            test/general/test_general.c test/general/test_reported.c test/general/test_split_cmd.c test/hash/test_hash.c \
+            test/general/test_general.c test/general/test_reported.c test/general/test_split_cmd.c test/general/test_client_io.c test/hash/test_hash.c \
             test/geospatial/test_geospatial.c \
             test/hyperloglog/test_hyperloglog.c \
             test/list/test_list.c \
@@ -106,14 +111,14 @@ TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitm
 
 TEST_OBJS = $(TEST_SRCS:%.c=$(BUILD_DIR)/%.o)
 
-run-test: $(TEST_OBJS)
+run-test: $(TEST_OBJS) $(BUILD_DIR)/.make-settings
 	@echo "    LINK $@"
-	$(Q)$(TEST_CC) $(TEST_CFLAGS) -o $@ $(TEST_OBJS)
+	$(Q)$(TEST_CC) $(TEST_CFLAGS) -o $@ $(TEST_OBJS) $(TEST_TLS_LDFLAGS)
 
-$(TEST_OBJS): $(BUILD_DIR)/%.o: %.c
+$(TEST_OBJS): $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 	@mkdir -p $(dir $@)
 	@echo "    CC   $<"
-	$(Q)$(TEST_CC) $(TEST_CFLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(TEST_CC) $(TEST_CFLAGS) $(TEST_TLS_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(TEST_OBJS:.o=.d)
 

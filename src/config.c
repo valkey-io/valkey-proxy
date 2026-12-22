@@ -84,7 +84,7 @@ void parse_conf(const char *path) {
     }
     g_config.worker_thread_no = 1;
     g_config.db = 0;
-    g_config.tls_backend = 0;
+    snprintf(g_config.tls_auth_clients, sizeof(g_config.tls_auth_clients), "yes");
     g_config.tls_backend_verify_peer = 1;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
@@ -109,6 +109,13 @@ void parse_conf(const char *path) {
             LOG_CRITICAL(LC_CONFIG, "%s:%d: config option \"%s\" has no value", path, lineno, key);
             exit(1);
         }
+#ifndef USE_TLS
+        /* Refused rather than ignored: whoever sets one expects TLS. */
+        if (!strncmp(key, "tls-", 4)) {
+            LOG_CRITICAL(LC_CONFIG, "%s:%d: %s needs a build with TLS (make BUILD_TLS=yes)", path, lineno, key);
+            exit(1);
+        }
+#endif
         if (!strcmp(key, "server-ip")) {
             if (strlen(val) >= sizeof(g_config.server_ip)) {
                 LOG_CRITICAL(LC_CONFIG, "%s:%d: server-ip exceeds the maximum hostname length of %zu characters", path,
@@ -130,13 +137,26 @@ void parse_conf(const char *path) {
             g_config.db = atoi(val);
         else if (!strcmp(key, "unix-socket"))
             snprintf(g_config.unix_socket_path, 256, "%.255s", val);
-        else if (!strcmp(key, "tls-backend") || !strcmp(key, "tls-backend-verify-peer")) {
+        else if (!strcmp(key, "tls-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_cert_file, sizeof(g_config.tls_cert_file));
+        else if (!strcmp(key, "tls-key-file"))
+            set_path(path, lineno, key, val, g_config.tls_key_file, sizeof(g_config.tls_key_file));
+        else if (!strcmp(key, "tls-ca-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_ca_cert_file, sizeof(g_config.tls_ca_cert_file));
+        else if (!strcmp(key, "tls-ca-cert-dir"))
+            set_path(path, lineno, key, val, g_config.tls_ca_cert_dir, sizeof(g_config.tls_ca_cert_dir));
+        else if (!strcmp(key, "tls-auth-clients")) {
+            if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0 && strcmp(val, "optional") != 0) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: tls-auth-clients must be yes, no or optional", path, lineno);
+                exit(1);
+            }
+            set_path(path, lineno, key, val, g_config.tls_auth_clients, sizeof(g_config.tls_auth_clients));
+        } else if (!strcmp(key, "tls-backend-verify-peer")) {
             if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0) {
                 LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be yes or no", path, lineno, key);
                 exit(1);
             }
-            *(!strcmp(key, "tls-backend") ? &g_config.tls_backend : &g_config.tls_backend_verify_peer) =
-                !strcmp(val, "yes");
+            g_config.tls_backend_verify_peer = !strcmp(val, "yes");
         } else if (!strcmp(key, "tls-backend-ca-cert-file"))
             set_path(path, lineno, key, val, g_config.tls_backend_ca_cert_file,
                      sizeof(g_config.tls_backend_ca_cert_file));
@@ -247,12 +267,6 @@ void parse_conf(const char *path) {
         exit(1);
     }
     require_non_negative(path, "db", g_config.db);
-#ifndef USE_TLS
-    if (g_config.tls_backend) {
-        LOG_CRITICAL(LC_CONFIG, "%s: tls-backend yes needs a build with TLS (make BUILD_TLS=yes)", path);
-        exit(1);
-    }
-#endif
     /* backend-connect-timeout-ms: 0 would make every backend connect time
      * out at once, and as an SO_RCVTIMEO it means no timeout at all. */
     require_positive(path, "max-multikey-payload", g_config.max_multikey_payload);
@@ -340,7 +354,7 @@ static int tcp_connect_ipv4(const char *ip, const char *host, int port, int time
     /* Still non-blocking here, so the handshake gets its own timeout_ms,
      * like the TCP connect. host, not ip: a configured hostname is what
      * the certificate names. */
-    if (backend_tls_enabled() && backend_tls_handshake(fd, host, port, timeout_ms) < 0) {
+    if (backend_tls_handshake(fd, host, port, timeout_ms) < 0) {
         close(fd);
         return -1;
     }
