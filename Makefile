@@ -1,8 +1,9 @@
 POOL_CC      = gcc
 POOL_CFLAGS  = -O2 -Wall -Wextra -Isrc -pthread
 POOL_LDFLAGS = -pthread
+# CPPFLAGS, CFLAGS and LDFLAGS (e.g. from a package build) are added after the
+# built-in flags; CFLAGS is also passed to the link, for LTO.
 # Extra compiler flags, e.g. make EXTRA_CFLAGS=-Werror (used by CI)
-POOL_CFLAGS += $(EXTRA_CFLAGS)
 
 # Sanitizer builds for memory-leak / memory-error testing:
 #   make SANITIZER=address    ASan + LeakSanitizer (leaks, use-after-free, overflows)
@@ -22,6 +23,7 @@ ifeq ($(SANITIZER),undefined)
 SAN_FLAGS   += -fno-sanitize-recover=all
 endif
 POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
+override CFLAGS := $(filter-out -O2,$(CFLAGS))
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
@@ -50,7 +52,10 @@ POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 # Rebuild everything when the build options change (e.g. switching between
 # a normal and a SANITIZER build), so objects built with different flags
 # are never linked together.
-BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
+BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS) \
+    CPPFLAGS=$(CPPFLAGS) CFLAGS=$(CFLAGS) LDFLAGS=$(LDFLAGS)
+# Flags may contain single quotes (-DX='"y"'): escape them for the shell.
+BUILD_SETTINGS := $(subst ','\'',$(BUILD_SETTINGS))
 settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
     printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
     printf '%s\n' '$(BUILD_SETTINGS)' > $(BUILD_DIR)/.make-settings)
@@ -64,16 +69,27 @@ endif
 
 $(POOL_TARGET): $(POOL_OBJS) $(BUILD_DIR)/.make-settings
 	@echo "    LINK $@"
-	$(Q)$(POOL_CC) -o $@ $(POOL_OBJS) $(POOL_LDFLAGS)
+	$(Q)$(POOL_CC) $(CFLAGS) $(LDFLAGS) -o $@ $(POOL_OBJS) $(POOL_LDFLAGS)
 
 # -MMD -MP tracks header dependencies, including the el_*.c files that
 # event_loop.c #include's
 $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 	@mkdir -p $(dir $@)
 	@echo "    CC   $<"
-	$(Q)$(POOL_CC) $(POOL_CFLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(POOL_CC) $(POOL_CFLAGS) $(CPPFLAGS) $(CFLAGS) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(POOL_OBJS:.o=.d)
+
+# ── install ──────────────────────────────────────────────────────────────
+# Usage: make install [DESTDIR=<staging dir>] [PREFIX=/usr/local]
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+
+install: $(POOL_TARGET)
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(MANDIR)/man1"
+	install -m 0755 $(POOL_TARGET) "$(DESTDIR)$(BINDIR)/$(POOL_TARGET)"
+	install -m 0644 docs/$(POOL_TARGET).1 "$(DESTDIR)$(MANDIR)/man1/$(POOL_TARGET).1"
 
 # ── integration tests ────────────────────────────────────────────────────
 TEST_CC     = gcc
@@ -137,7 +153,7 @@ test-platform-cond:
 # Fan-out sum aggregation unit tests (src/fanout.c); no cluster required.
 test-fanout-sum: $(filter-out $(BUILD_DIR)/src/valkey-proxy.o,$(POOL_OBJS)) $(BUILD_DIR)/.make-settings
 	@mkdir -p $(BUILD_DIR)/test
-	$(POOL_CC) $(POOL_CFLAGS) -o $(BUILD_DIR)/test/test_fanout_sum test/test_fanout_sum.c $(filter-out $(BUILD_DIR)/src/valkey-proxy.o,$(POOL_OBJS)) $(POOL_LDFLAGS)
+	$(POOL_CC) $(POOL_CFLAGS) $(CPPFLAGS) $(CFLAGS) $(EXTRA_CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/test/test_fanout_sum test/test_fanout_sum.c $(filter-out $(BUILD_DIR)/src/valkey-proxy.o,$(POOL_OBJS)) $(POOL_LDFLAGS)
 	$(BUILD_DIR)/test/test_fanout_sum
 
 # Memory-leak check against a running cluster: builds a sanitizer proxy,
@@ -161,5 +177,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log test-platform-cond test-fanout-sum sanitizer-test format format-check
+.PHONY: install clean test test-config test-log test-platform-cond test-fanout-sum sanitizer-test format format-check
 
