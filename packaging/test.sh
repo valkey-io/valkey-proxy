@@ -7,8 +7,9 @@
 # Prints one line per check. Exits 0 only if every check passed on every image.
 #
 # Needs bash, docker and jq. The first run on an image installs systemd and the
-# test tools in it, and keeps the result as valkey-proxy-test:<id>-<image>. To
-# rebuild these images or to free the space, remove them:
+# test tools in it, and keeps the result as valkey-proxy-test:<id>-<image>-<hash
+# of the install script>. To pick up a newer base image or to free the space,
+# remove them:
 #   docker rmi $(docker images -q valkey-proxy-test)
 set -euo pipefail
 
@@ -35,8 +36,9 @@ format=$(jq -r .format <<<"$platform")
 if [ $# -eq 2 ]; then
     images=("$2")
 else
-    mapfile -t images < <(jq -r '.test_images[]' <<<"$platform")
+    mapfile -t images < <(jq -r '.test_images // [] | .[]' <<<"$platform")
 fi
+[ ${#images[@]} -gt 0 ] || die "$platform_id: no test_images in platforms.json"
 
 packages=$packaging/../build/packages/$platform_id
 shopt -s nullglob
@@ -54,11 +56,17 @@ backend_image=valkey/valkey:9.2.0
 conf=/etc/valkey-proxy/proxy.conf
 socket=/run/valkey-proxy/valkey-proxy.sock
 limits=(--cpus 2 --memory 2g)
-# The containers of the image under test; the names are unique to this run.
-box=valkey-proxy-test-$$
+# The containers of the image under test
+box=valkey-proxy-test-$$-$RANDOM$RANDOM
 backend=$box-backend
+# Marks what this run creates; cleanup goes by it, not by name.
+label=valkey-proxy-test.run
 
-cleanup() { docker rm -fv "$backend" "$box" >/dev/null 2>&1 || true; }
+cleanup() {
+    local ids
+    mapfile -t ids < <(docker ps -aq --filter "label=$label=$box")
+    [ ${#ids[@]} -eq 0 ] || docker rm -fv "${ids[@]}" >/dev/null 2>&1 || true
+}
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -83,12 +91,15 @@ else
     # In a container image this file keeps packages from (re)starting services.
     rm -f /usr/sbin/policy-rc.d
 fi'
+prepare_hash=$(sha256sum <<<"$prepare_script")
+prepare_hash=${prepare_hash:0:8}
 
 # Makes $test_image from $image, unless it is there.
 prepare_image() {
     if docker image inspect "$test_image" >/dev/null 2>&1; then return; fi
-    docker run --name "$box" "${limits[@]}" "$image" bash -c "$prepare_script"
-    docker commit "$box" "$test_image" >/dev/null
+    docker run --name "$box" --label "$label=$box" "${limits[@]}" "$image" \
+        bash -c "$prepare_script"
+    docker commit --change "LABEL $label=" "$box" "$test_image" >/dev/null
     cleanup
 }
 
@@ -99,7 +110,7 @@ prepare_image() {
 # container's own view of its own cgroup.
 # shellcheck disable=SC2016
 start_box() {
-    docker run -d --name "$box" "${limits[@]}" --network none \
+    docker run -d --name "$box" --label "$label=$box" "${limits[@]}" --network none \
         --cap-add SYS_ADMIN --security-opt apparmor=unconfined --cgroupns=private \
         --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
         -e container=docker --stop-signal SIGRTMIN+3 \
@@ -112,7 +123,8 @@ start_box() {
 booted() { [[ $(in_box systemctl is-system-running 2>&1) =~ ^(running|degraded)$ ]]; }
 
 start_backend() {
-    docker run -d --name "$backend" "${limits[@]}" --network "container:$box" "$backend_image" \
+    docker run -d --name "$backend" --label "$label=$box" "${limits[@]}" \
+        --network "container:$box" "$backend_image" \
         valkey-server --bind 127.0.0.1 --cluster-enabled yes \
         --cluster-announce-ip 127.0.0.1 --save '' >/dev/null
     wait_for 20 backend_answers || fail "the backend does not answer"
@@ -121,7 +133,9 @@ start_backend() {
 backend_answers() { [ "$(backend_cli PING 2>&1)" = PONG ]; }
 
 in_box() { docker exec "$box" "$@"; }
-backend_cli() { docker exec "$backend" valkey-cli "$@"; }
+# valkey-cli has no timeout of its own: without one, a server that accepts but
+# never answers would hang the test.
+backend_cli() { docker exec "$backend" timeout 5 valkey-cli "$@"; }
 proxy_cli() { backend_cli -p 7777 "$@"; }
 proxy_admin_cli() { proxy_cli --user ops --pass ops-password --no-auth-warning "$@"; }
 
@@ -151,6 +165,7 @@ wait_until_serving() {
     wait_for "$1" proxy_answers || fail "no PONG from the proxy within $1s"
     is "service" "$(in_box systemctl is-active valkey-proxy)" active
 }
+is_disabled() { is "is-enabled" "$(in_box systemctl is-enabled valkey-proxy)" disabled; }
 restart_service() {
     in_box systemctl restart valkey-proxy
     wait_until_serving 20
@@ -178,7 +193,7 @@ reinstall_package() {
 check_install() {
     install_package
     in_box getent passwd valkey-proxy
-    is "is-enabled" "$(in_box systemctl is-enabled valkey-proxy)" disabled
+    is_disabled
     is "is-active" "$(in_box systemctl is-active valkey-proxy)" inactive
     is "${conf%/*}" "$(owner_mode "${conf%/*}")" "root:valkey-proxy 770"
     is "$conf" "$(owner_mode "$conf")" "valkey-proxy:valkey-proxy 640"
@@ -255,7 +270,8 @@ check_unix_socket() {
 is_restarted() {
     local pid
     pid=$(property MainPID)
-    [ "$pid" != 0 ] && [ "$pid" != "$1" ]
+    # Not empty, as after a failed docker exec, and not 0
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$1" ]
 }
 check_reinstall_running() {
     local pid checksum
@@ -265,6 +281,8 @@ check_reinstall_running() {
     # With newer RPM macros the restart may come after the transaction.
     wait_for 30 is_restarted "$pid" || fail "not restarted"
     wait_until_serving 20
+    is_restarted "$pid" || fail "the old process answers"
+    is_disabled
     is "checksum" "$(in_box sha256sum "$conf")" "$checksum"
     is "$conf" "$(owner_mode "$conf")" "valkey-proxy:valkey-proxy 640"
 }
@@ -275,6 +293,7 @@ check_reinstall_stopped() {
     sleep 5 # for a restart after the transaction
     is "is-active" "$(in_box systemctl is-active valkey-proxy)" inactive
     is "MainPID" "$(property MainPID)" 0
+    is_disabled
 }
 
 check_remove() {
@@ -345,7 +364,7 @@ checks=(
 # Stops at the first failed check: the later ones build on it.
 test_image() {
     local i failed=0
-    test_image=valkey-proxy-test:$platform_id-${1//[\/:]/-}
+    test_image=valkey-proxy-test:$platform_id-${1//[\/:]/-}-$prepare_hash
     for ((i = 0; i < ${#checks[@]} && !failed; i += 2)); do
         run_check "$1" "${checks[i]}" "${checks[i + 1]}"
     done
@@ -356,6 +375,7 @@ test_image() {
 log=$(mktemp)
 trap 'cleanup; rm -f "$log"' EXIT
 failures=0
+echo "test.sh: testing ${package##*/}"
 for image in "${images[@]}"; do
     test_image "$image"
 done
