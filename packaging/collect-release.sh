@@ -6,8 +6,9 @@
 #   artifacts-dir   one directory packages-<platform-id>-<arch> per platform of
 #                   platforms.json and architecture (x86_64, aarch64)
 #   output-dir      created if missing; must be empty
-# Takes the main package of each, and the source RPM of el9. Debug packages, the
-# other source packages and build records are left out.
+# Takes the main package of each, and one source RPM: that of el9 or, without el9
+# in platforms.json, of the first RPM platform there. Debug packages, the other
+# source packages and build records are left out.
 set -euo pipefail
 
 die() {
@@ -61,7 +62,8 @@ while read -r id format; do
     done
 done <<<"$list"
 # Both architectures build the same source RPM: take one.
-collect packages-el9-x86_64 "valkey-proxy-[0-9]*.src.rpm"
+source_id=$(jq -r 'map(select(.format == "rpm").id) | if index("el9") then "el9" else first end' "$platforms")
+collect "packages-$source_id-x86_64" "valkey-proxy-[0-9]*.src.rpm"
 
 [ "$errors" -eq 0 ] || die "$errors errors"
 collected=("$output"/*)

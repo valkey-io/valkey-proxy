@@ -69,6 +69,7 @@ ARM for pushes to `main` and for pull requests that touch the packages. The resu
 run, named `packages-<platform>-<arch>`.
 
 A release tag runs the same workflow on the tagged commit (see [Releasing](../README.md#releasing)).
-`collect-release.sh` then takes the main package of every platform and architecture and the el9 source
-RPM, changes `~` to `.` in the file names as GitHub would, and writes `SHA256SUMS`. It fails if a package
-is missing. Debug packages stay in the artifacts of the run, which are kept for 7 days.
+`collect-release.sh` then takes the main package of every platform and architecture and one source RPM
+(from el9 or, without it, the first RPM platform), changes `~` to `.` in the file names as GitHub would,
+and writes `SHA256SUMS`. It fails if a package is missing, and also runs at the end of every Packages
+run. Debug packages stay in the artifacts of the run, which are kept for 7 days.

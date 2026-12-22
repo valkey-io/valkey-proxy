@@ -249,16 +249,25 @@ jobs:
           # A release that exists, e.g. one made by hand in the web interface,
           # keeps its notes and state and only gets the files it lacks. All of
           # them are uploaded then: rebuilt packages have other checksums.
-          if release="$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft)"; then
+          # SHA256SUMS is deleted first and uploaded last: it marks a complete
+          # set, also after an upload that was interrupted.
+          if release="$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft,isPrerelease)"; then
             missing="$(comm -23 <(cd release && printf '%s\n' * | sort) \
               <(jq -r '.assets[] | select(.state == "uploaded").name' <<< "$release" | sort))"
             if [[ -z "$missing" ]]; then
               echo "Release ${GITHUB_REF_NAME} already has all files, leaving it unchanged."
             else
-              gh release upload "$GITHUB_REF_NAME" --clobber release/*
+              if jq -e 'any(.assets[]; .name == "SHA256SUMS")' <<< "$release" > /dev/null; then
+                gh release delete-asset "$GITHUB_REF_NAME" SHA256SUMS --yes
+              fi
+              gh release upload "$GITHUB_REF_NAME" --clobber release/valkey-proxy*
+              gh release upload "$GITHUB_REF_NAME" --clobber release/SHA256SUMS
             fi
             if [[ "$(jq .isDraft <<< "$release")" == "true" ]]; then
               echo "::warning::Release ${GITHUB_REF_NAME} is a draft. Publish it by hand."
+            fi
+            if [[ "$PRERELEASE" == "true" && "$(jq .isPrerelease <<< "$release")" == "false" ]]; then
+              echo "::warning::Release ${GITHUB_REF_NAME} is not marked as a pre-release. Mark it by hand."
             fi
             exit 0
           fi

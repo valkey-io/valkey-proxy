@@ -89,3 +89,22 @@ jobs:
           # A re-run of a failed job replaces what its first attempt uploaded.
           overwrite: true
           retention-days: 7
+
+  # As release.yml does, so that a problem shows before there is a tag.
+  collect:
+    name: Collect release files
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: packages-*
+
+      - name: Collect release files
+        run: packaging/collect-release.sh "${RUNNER_TEMP}/artifacts" "${RUNNER_TEMP}/release"
