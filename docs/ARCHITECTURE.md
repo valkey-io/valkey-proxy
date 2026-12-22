@@ -392,9 +392,10 @@ The proxy follows both itself, so clients never see them (the behaviour is descr
   unknown target, or when the command isn't held whole (a non-multiplexed command over 16KB is
   streamed: `client_cmd_resendable()`), the client gets `REDIRECT_TRYAGAIN`. An orphaned request
   (its client gone) is just completed.
-- **Fan-out errors:** `fanout_agg_mget()`, `fanout_agg_lcs()` and the count for `DEL`, `EXISTS`,
-  `TOUCH`, `UNLINK` return the first failed piece's error (`fanout_first_error()`) instead of a nil,
-  an empty string or a 0 in its place.
+- **Fan-out errors:** `fanout_agg_mget()`, `fanout_agg_lcs()` and `fanout_agg_sum()` (`DEL`,
+  `EXISTS`, `TOUCH`, `UNLINK`, `DBSIZE`, `SLOWLOG LEN`, `COMMANDLOG LEN`, `PUBSUB NUMPAT`) return
+  the first failed piece's error (`fanout_first_error()`) instead of a nil, an empty string or a
+  partial count in its place.
 
 Transactions follow `-MOVED` their own way (see the next section) and don't follow `-ASK`.
 
