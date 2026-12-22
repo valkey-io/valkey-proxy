@@ -16,6 +16,7 @@ RestartSec=5
 LimitNOFILE=65536
 RuntimeDirectory=valkey-proxy
 LogsDirectory=valkey-proxy
+LogsDirectoryMode=0750
 # Writable: PROXY CONFIG SAVE replaces the config file.
 ProtectSystem=strict
 ReadWritePaths=/etc/valkey-proxy

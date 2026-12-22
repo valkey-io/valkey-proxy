@@ -9,7 +9,7 @@
 %global pie_ldflags -pie -Wl,-z,relro,-z,now
 %endif
 
-# The same settings for build and install: make install rebuilds if they differ.
+# The same settings for every make call: make rebuilds if they differ.
 %global make_flags \\\
     POOL_CC="%{__cc}" \\\
     CPPFLAGS= \\\
@@ -72,6 +72,7 @@ make install DESTDIR=%{buildroot} %{make_flags}
 sh %{SOURCE3} proxy.conf proxy.conf.packaged
 install -Dm0640 proxy.conf.packaged %{buildroot}%{_sysconfdir}/%{name}/proxy.conf
 install -Dm0644 %{SOURCE1} %{buildroot}%{_unitdir}/%{name}.service
+install -d %{buildroot}%{_localstatedir}/log/%{name}
 %if 0%{?suse_version}
 install -Dm0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/%{name}-user.conf
 %else
@@ -80,7 +81,7 @@ install -Dm0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/%{name}.conf
 
 %check
 %{git_env}
-make test-config test-log test-platform-cond
+make %{make_flags} test-config test-log test-platform-cond
 
 %if 0%{?suse_version}
 %pre -f %{name}.pre
@@ -120,6 +121,7 @@ exit 0
 
 %files
 %license LICENSE
+%doc README.md
 %{_bindir}/%{name}
 %{_mandir}/man1/%{name}.1*
 %{_unitdir}/%{name}.service
@@ -132,5 +134,7 @@ exit 0
 # root couldn't edit the service-owned proxy.conf in place.
 %dir %attr(0770,root,%{name}) %{_sysconfdir}/%{name}
 %config(noreplace) %attr(0640,%{name},%{name}) %{_sysconfdir}/%{name}/proxy.conf
+# Made by systemd when the service starts, with the same owner and mode.
+%ghost %dir %attr(0750,%{name},%{name}) %{_localstatedir}/log/%{name}
 
 %changelog

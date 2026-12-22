@@ -37,14 +37,16 @@ full_sha=$(git -C "$repo" rev-parse HEAD)
 sha=${full_sha:0:8}
 epoch=$(git -C "$repo" log -1 --format=%ct HEAD)
 
+base=$(git -C "$repo" show HEAD:src/version.h |
+    sed -n 's/^#define PROXY_VERSION[[:space:]]*"\(.*\)"$/\1/p')
 # "~" sorts before the release: 0.2.0~rc1 is older than 0.2.0
 tilde='~'
 if [ $# -eq 2 ]; then
     [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || usage
     version=${2/-/$tilde}
+    [ "${2%%-*}" = "$base" ] ||
+        echo "build.sh: warning: version $2, but PROXY_VERSION in src/version.h is '$base'" >&2
 else
-    base=$(git -C "$repo" show HEAD:src/version.h |
-        sed -n 's/^#define PROXY_VERSION[[:space:]]*"\(.*\)"$/\1/p')
     [[ $base =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no usable PROXY_VERSION in src/version.h"
     date=$(TZ=UTC0 git -C "$repo" log -1 --date=format-local:%Y%m%d --format=%cd HEAD)
     version=$base${tilde}git$date.$sha
