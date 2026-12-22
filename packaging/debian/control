@@ -1,7 +1,7 @@
 Source: valkey-proxy
 Section: database
 Priority: optional
-Maintainer: Valkey Proxy maintainers <build@valkey.io>
+Maintainer: lucasyonge <lucasyonge@gmail.com>
 Build-Depends: debhelper-compat (= 13), libssl-dev
 Standards-Version: 4.6.0
 Rules-Requires-Root: no

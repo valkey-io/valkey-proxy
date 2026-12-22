@@ -69,7 +69,7 @@ rpm)
         sed -e "s/^Version:.*/Version:        $version/" \
             -e "s/^%global git_sha1 .*/%global git_sha1 $sha/" \
             "$packaging/rpm/valkey-proxy.spec"
-        printf '* %s Valkey Proxy maintainers - %s-1\n- Build of %s\n' \
+        printf '* %s lucasyonge <lucasyonge@gmail.com> - %s-1\n- Build of %s\n' \
             "$(LC_ALL=C date -u -d "@$epoch" '+%a %b %d %Y')" "$version" "$sha"
     } >"$stage/valkey-proxy.spec"
     ;;
