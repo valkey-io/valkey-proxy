@@ -1,0 +1,30 @@
+#!/bin/sh
+
+set -eu
+
+USER="valkey-proxy"
+CONFDIR="/etc/valkey-proxy"
+
+# add_override <owner> <group> <mode> <path>
+# An override that is already there, e.g. the admin's own, is left alone.
+add_override() {
+	if ! dpkg-statoverride --list "$4" >/dev/null 2>&1
+	then
+		dpkg-statoverride --update --add "$1" "$2" "$3" "$4"
+	fi
+}
+
+if [ "$1" = "configure" ]
+then
+	# Does nothing if the user is already there.
+	adduser --system --group --quiet --home / --no-create-home \
+		--gecos "Valkey Cluster proxy" "$USER"
+	# Group-writable for PROXY CONFIG SAVE; sticky, so that the proxy can
+	# only replace files it owns.
+	add_override root "$USER" 1770 "$CONFDIR"
+	add_override "$USER" "$USER" 640 "$CONFDIR/proxy.conf"
+fi
+
+#DEBHELPER#
+
+exit 0

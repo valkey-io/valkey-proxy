@@ -1,0 +1,20 @@
+#!/bin/sh
+
+set -eu
+
+CONFDIR="/etc/valkey-proxy"
+
+# The user is kept: files it owns may remain.
+if [ "$1" = "purge" ]
+then
+	for path in "$CONFDIR/proxy.conf" "$CONFDIR"
+	do
+		# 2: there is no such override
+		dpkg-statoverride --remove "$path" || test $? -eq 2
+	done
+	rm -rf /var/log/valkey-proxy
+fi
+
+#DEBHELPER#
+
+exit 0

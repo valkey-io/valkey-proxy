@@ -31,7 +31,6 @@ if [ -z "$platform" ]; then
 fi
 field() { jq -r ".$1" <<<"$platform"; }
 format=$(field format)
-[ "$format" = rpm ] || die "$platform_id: $format packages are not supported yet, only rpm"
 image=${IMAGE:-$(field image)}
 
 full_sha=$(git -C "$repo" rev-parse HEAD)
@@ -58,19 +57,40 @@ fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-git -C "$repo" archive --format=tar.gz --prefix="valkey-proxy-$version/" \
-    -o "$stage/valkey-proxy-$version.tar.gz" HEAD
-{
-    sed -e "s/^Version:.*/Version:        $version/" \
-        -e "s/^%global git_sha1 .*/%global git_sha1 $sha/" \
-        "$packaging/rpm/valkey-proxy.spec"
-    printf '* %s Valkey Proxy maintainers - %s-1\n- Build of %s\n' \
-        "$(LC_ALL=C date -u -d "@$epoch" '+%a %b %d %Y')" "$version" "$sha"
-} >"$stage/valkey-proxy.spec"
+# source_tarball <name>: HEAD, under valkey-proxy-<version>/
+source_tarball() {
+    git -C "$repo" archive --format=tar.gz --prefix="valkey-proxy-$version/" \
+        -o "$stage/$1" HEAD
+}
+case $format in
+rpm)
+    source_tarball "valkey-proxy-$version.tar.gz"
+    {
+        sed -e "s/^Version:.*/Version:        $version/" \
+            -e "s/^%global git_sha1 .*/%global git_sha1 $sha/" \
+            "$packaging/rpm/valkey-proxy.spec"
+        printf '* %s Valkey Proxy maintainers - %s-1\n- Build of %s\n' \
+            "$(LC_ALL=C date -u -d "@$epoch" '+%a %b %d %Y')" "$version" "$sha"
+    } >"$stage/valkey-proxy.spec"
+    ;;
+deb)
+    source_tarball "valkey-proxy_$version.orig.tar.gz"
+    codename=$(field codename)
+    cp -r "$packaging/debian" "$stage/debian"
+    cp "$packaging/common/valkey-proxy.service" "$packaging/common/gen-conf.sh" \
+        "$stage/debian/"
+    echo "$sha" >"$stage/debian/git-sha1"
+    sed -i -e "1s/.*/valkey-proxy ($version-1.$codename) $codename; urgency=medium/" \
+        -e "s/^  \* .*/  * Build of $sha/" \
+        -e "s/^\( -- .*>  \).*/\1$(LC_ALL=C date -u -R -d "@$epoch")/" \
+        "$stage/debian/changelog"
+    ;;
+*) die "$platform_id: unknown package format '$format'" ;;
+esac
 
 output=$repo/build/packages/$platform_id
 mkdir -p "$output"
-rm -f "$output"/*.rpm
+rm -f "$output"/*
 
 echo "build.sh: valkey-proxy $version ($sha) for $platform_id in $image"
 docker run --rm \
