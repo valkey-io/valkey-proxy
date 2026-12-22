@@ -7,6 +7,7 @@ CONFDIR="/etc/valkey-proxy"
 # The service user can replace proxy.conf with a symlink. On purge dpkg would
 # follow it and delete its target: delete the symlink before, on remove, which
 # dpkg also runs first when it purges an installed package.
+# dpkg still follows a symlink planted between a remove and a later purge.
 if [ "$1" = "remove" ] && [ -L "$CONFDIR/proxy.conf" ]
 then
 	rm -f "$CONFDIR/proxy.conf"

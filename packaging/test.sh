@@ -335,6 +335,19 @@ check_purge_symlink() {
     done
 }
 
+# Nor may postinst change the target's owner and mode, which it sets on
+# proxy.conf if there is no override for it.
+check_install_symlink() {
+    local target=/root/symlink-target
+    install_package
+    in_box dpkg-statoverride --remove "$conf"
+    in_box sh -c "echo secret >$target && chmod 600 $target"
+    in_box runuser -u valkey-proxy -- ln -sf "$target" "$conf"
+    reinstall_package
+    is "symlink target" "$(owner_mode "$target")" "root:root 600"
+    is "symlink target" "$(in_box cat "$target")" secret
+}
+
 # --- Run ---------------------------------------------------------------------
 
 diagnose() {
@@ -374,7 +387,10 @@ checks=(
     "6 reinstall while stopped" check_reinstall_stopped
     "7 remove" check_remove
 )
-[ "$format" = rpm ] || checks+=("7 purge with a symlinked proxy.conf" check_purge_symlink)
+[ "$format" = rpm ] || checks+=(
+    "7 purge with a symlinked proxy.conf" check_purge_symlink
+    "7 reinstall with a symlinked proxy.conf" check_install_symlink
+)
 
 # Stops at the first failed check: the later ones build on it.
 test_image() {

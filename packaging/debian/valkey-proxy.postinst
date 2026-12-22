@@ -7,9 +7,16 @@ CONFDIR="/etc/valkey-proxy"
 
 # add_override <owner> <group> <mode> <path>
 # An override that is already there, e.g. the admin's own, is left alone.
+# --update follows a symlink, which the service user could have planted.
 add_override() {
-	if ! dpkg-statoverride --list "$4" >/dev/null 2>&1
+	if dpkg-statoverride --list "$4" >/dev/null 2>&1
 	then
+		return 0
+	fi
+	if [ -L "$4" ]
+	then
+		echo "valkey-proxy: warning: $4 is a symlink, not setting its owner and mode" >&2
+	else
 		dpkg-statoverride --update --add "$1" "$2" "$3" "$4"
 	fi
 }
