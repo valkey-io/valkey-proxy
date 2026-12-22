@@ -5,6 +5,7 @@
 void run_bitmap_tests(const char *host, int port, int *pass, int *fail);
 void run_blocking_tests(const char *host, int port, int *pass, int *fail);
 void run_general_tests(const char *host, int port, int *pass, int *fail);
+void run_client_io_tests(const char *host, int port, int *pass, int *fail);
 void run_split_cmd_tests(const char *host, int port, int *pass, int *fail);
 void run_script_tests(const char *host, int port, int *pass, int *fail);
 void run_function_tests(const char *host, int port, int *pass, int *fail);
@@ -35,6 +36,8 @@ void run_proxy_config_admin_tests(const char *host, int port, int *pass, int *fa
 int test_acl_fixture_setup(const char *seed);
 void test_acl_fixture_teardown(void);
 extern const char *g_test_acl_user;
+int tls_client_init(const char *ca_file, const char *cert, const char *key);
+void tls_client_add_proxy(const char *host, int port);
 
 /* The default run's test groups, for --group (CI runs one group per step):
  *   base          everything that needs nothing but the proxy
@@ -76,7 +79,8 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [--bloomfilter] [--json] [--search] [--string] [--pubsub] [--transaction] [--proxy-config] "
             "[--redirect] "
-            "[-h=<host>] [-p=<port>] [--cluster=<host:port>] [--reported=<host:port>] [--group=<group>[,...]]\n",
+            "[-h=<host>] [-p=<port>] [--cluster=<host:port>] [--reported=<host:port>] [--tls-ca=<file>] "
+            "[--group=<group>[,...]]\n",
             prog);
     fprintf(stderr, "  -h=<host>      proxy IP address (default: 127.0.0.1)\n");
     fprintf(stderr, "  -p=<port>      proxy port      (default: 7777)\n");
@@ -86,6 +90,12 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --reported=<host:port>  a second proxy whose config sets reported-version 8.0.2,\n"
                     "                 reported-role replica and reported-modules search:10002,json:\n"
                     "                 checks HELLO and INFO report the overrides (without it they SKIP)\n");
+    fprintf(stderr, "  --tls-ca=<file>  connect to the proxies (not to --cluster's nodes) over TLS and\n"
+                    "                 check their certificate against this CA; needs run-test and\n"
+                    "                 the proxies built with BUILD_TLS=yes\n"
+                    "  --tls-cert=<file> --tls-key=<file>  client certificate to show the proxies;\n"
+                    "                 needed unless they run with tls-auth-clients no or optional\n"
+                    "                 (the tests expect yes, and optional on the --reported one)\n");
     fprintf(stderr, "  --group=<group>[,<group>...]  run only these groups of the default suites\n"
                     "                 (default: all of them):\n"
                     "                   base          needs nothing but the proxy\n"
@@ -122,6 +132,7 @@ int main(int argc, char *argv[]) {
     int run_defaults = 1;
     char cluster_seed[128] = "";
     char reported_host[64] = "";
+    char tls_ca[256] = "", tls_cert[256] = "", tls_key[256] = "";
     int reported_port = 0;
     int groups = TG_ALL;
 
@@ -130,6 +141,9 @@ int main(int argc, char *argv[]) {
         if (sscanf(argv[i], "-p=%d", &port) == 1) continue;
         if (sscanf(argv[i], "--cluster=%127s", cluster_seed) == 1) continue;
         if (sscanf(argv[i], "--reported=%63[^:]:%d", reported_host, &reported_port) == 2) continue;
+        if (sscanf(argv[i], "--tls-ca=%255s", tls_ca) == 1) continue;
+        if (sscanf(argv[i], "--tls-cert=%255s", tls_cert) == 1) continue;
+        if (sscanf(argv[i], "--tls-key=%255s", tls_key) == 1) continue;
         if (!strncmp(argv[i], "--group=", 8)) {
             groups = parse_groups(argv[i] + 8);
             if (groups < 0) {
@@ -183,7 +197,13 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("Running integration tests against proxy %s:%d\n", host, port);
+    if (tls_ca[0]) {
+        if (tls_client_init(tls_ca, tls_cert, tls_key) < 0) return 1;
+        tls_client_add_proxy(host, port);
+        if (reported_port) tls_client_add_proxy(reported_host, reported_port);
+    }
+
+    printf("Running integration tests against proxy %s:%d%s\n", host, port, tls_ca[0] ? " (TLS)" : "");
 
     if (cluster_seed[0] && test_acl_fixture_setup(cluster_seed) < 0)
         fprintf(stderr, "warning: ACL fixture unavailable, AUTH-as-real-user tests will SKIP\n");
@@ -206,6 +226,7 @@ int main(int argc, char *argv[]) {
             RUN_SUITE("string", run_string_tests);
             RUN_SUITE("general", run_general_tests);
             RUN_SUITE("split_cmd", run_split_cmd_tests);
+            RUN_SUITE("client_io", run_client_io_tests);
             RUN_SUITE("proxy_config", run_proxy_config_tests);
             RUN_SUITE("script", run_script_tests);
             RUN_SUITE("function", run_function_tests);

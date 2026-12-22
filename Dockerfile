@@ -12,7 +12,10 @@ COPY src ./src
 COPY tools/mkreleasehdr.sh ./tools/
 COPY Makefile .
 COPY proxy.conf .
-RUN make BUILD_TLS=yes
+# Plaintext by default; --build-arg BUILD_TLS=yes for an image that uses TLS
+# on both sides (it then needs tls-cert-file / tls-key-file in its config).
+ARG BUILD_TLS=no
+RUN make BUILD_TLS=$BUILD_TLS
 
 FROM debian:12
 RUN apt update 

@@ -10,6 +10,28 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+/* ── TLS to the proxy (run-test --tls-ca, see test/tls_client.c) ────────── */
+
+/* A build with BUILD_TLS=yes sends every read() / write() / close() below
+ * and in the suites through these: TLS on a connection to a proxy, the
+ * plain calls on any other fd. */
+int tls_client_wanted(const char *host, int port);
+int tls_client_start(int fd, const char *host);
+/* Whether a proxy answers a PING from a client with no certificate, or with
+ * one no CA it knows has signed. */
+enum { TLS_NO_CERT, TLS_STRANGER_CERT };
+int tls_client_served(const char *host, int port, int cert);
+#ifdef USE_TLS
+ssize_t tls_client_read(int fd, void *buf, size_t len);
+ssize_t tls_client_write(int fd, const void *buf, size_t len);
+int tls_client_close(int fd);
+#ifndef TLS_CLIENT_IMPL
+#define read(fd, buf, len)  tls_client_read(fd, buf, len)
+#define write(fd, buf, len) tls_client_write(fd, buf, len)
+#define close(fd)           tls_client_close(fd)
+#endif
+#endif
+
 /* ── low-level I/O ─────────────────────────────────────────────────────── */
 
 static int read_line(int fd, char *buf, int size) {
@@ -349,7 +371,8 @@ static __attribute__((unused)) long long proxy_cmd_first_int(int fd, int argc, .
 
 /* ── connection ────────────────────────────────────────────────────────── */
 
-static int proxy_connect(const char *host, int port) {
+/* A TCP connection, without TLS even when it goes to a TLS proxy. */
+static int tcp_connect(const char *host, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         perror("socket");
@@ -366,6 +389,16 @@ static int proxy_connect(const char *host, int port) {
     }
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         perror("connect");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* To a proxy or directly to a node; TLS for a proxy under --tls-ca. */
+static __attribute__((unused)) int proxy_connect(const char *host, int port) {
+    int fd = tcp_connect(host, port);
+    if (fd >= 0 && tls_client_wanted(host, port) && tls_client_start(fd, host) < 0) {
         close(fd);
         return -1;
     }

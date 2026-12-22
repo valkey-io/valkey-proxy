@@ -89,7 +89,7 @@ Each section comes from one of three sources:
 | Section | Source |
 |---|---|
 | `server` | Proxy. `redis_version`/`valkey_version` are the lowest seen across the shards (probed at startup and after each topology change, so an in-place upgrade that leaves the topology unchanged shows up only after the next change or a restart. A master that doesn't answer a probe is left out until the next one); `server_mode:standalone`; uptime, `process_id`, `run_id`, `tcp_port`, `executable`, `config_file` and listeners are the proxy's own; adds `proxy_version`, `proxy_release_stage`, `proxy_git_sha1`, `proxy_git_dirty` (0/1) and `proxy_build_id` |
-| `tls` | Proxy. Serial and seconds to expiry of the proxy's server certificate; the client and CA fields stay `none`/`0` |
+| `tls` | Proxy. Serial and seconds to expiry of the certificate shown to clients (server), the one shown to the nodes (client) and the CA the nodes are checked against; `none`/`0` in a build without TLS |
 | `clients` | Proxy. `connected_clients` across all workers, `maxclients` = `max-connection` |
 | `replication` | Proxy. `role` is the one `HELLO` reports, `connected_slaves:0`. The backends' own replication is in `PROXY INFO replication` |
 | `cluster` | Proxy. Always `cluster_enabled:0` |
@@ -141,7 +141,7 @@ reassigned after a failover, which `gen` makes visible.
 
 `PROXY CONFIG GET <pattern> [<pattern> ...]` returns the proxy's own `proxy.conf` settings whose
 names match any of the glob patterns (case-insensitive, `*` `?` `\`), as name/value pairs (a map
-for a RESP3 client); `tls-backend-key-file` is never shown. `PROXY CONFIG SET <parameter> <value> [<parameter>
+for a RESP3 client); `tls-key-file` and `tls-backend-key-file` are never shown. `PROXY CONFIG SET <parameter> <value> [<parameter>
 <value> ...]` changes them at runtime, in memory only until saved. Every pair is
 checked before anything changes, so one bad pair leaves all of them as they were. Errors use
 Valkey's `CONFIG SET` wording (`can't set immutable config`, `Unknown option ...`). Settable:

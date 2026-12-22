@@ -128,7 +128,7 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
             sub->rbuf = tmp;
             sub->rbuf_cap = nc;
         }
-        ssize_t n = backend_read(conn->fd, sub->rbuf + sub->rbuf_len, (size_t)(sub->rbuf_cap - sub->rbuf_len));
+        ssize_t n = conn_read(conn->fd, sub->rbuf + sub->rbuf_len, (size_t)(sub->rbuf_cap - sub->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return; /* drained; wait for more data */
             sub->error = 1;
@@ -722,8 +722,8 @@ bad:
 static char *node_failed(Worker *w, const FanoutSub *s, const char *what, int *out_len) {
     const ClusterNode *n = s->replica ? &w->topo.replicas[s->node_idx].node : &w->topo.nodes[s->node_idx];
     char buf[192];
-    int len = snprintf(buf, sizeof(buf), "-ERR %s failed on %s %s:%d\r\n", what,
-                       s->replica ? "replica" : "primary", n->ip, n->port);
+    int len = snprintf(buf, sizeof(buf), "-ERR %s failed on %s %s:%d\r\n", what, s->replica ? "replica" : "primary",
+                       n->ip, n->port);
     if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
     char *r = malloc((size_t)len);
     if (!r) return NULL;
@@ -2113,8 +2113,8 @@ static void fanout_mux_dispatched(Worker *w, ClientConn *client, int fd) {
     if (w->client_map[fd] == client && client->mux_cmd) mux_input_done(w, client);
 }
 
-static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd, const char **ap, int *al,
-                                 int nargs, const char **sub_args, int *scratch) {
+static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd, const char **ap, int *al, int nargs,
+                                 const char **sub_args, int *scratch) {
     int fd = client->fd;
     int is_mset = (!strcmp(cmd, "MSET") || !strcmp(cmd, "MSETNX"));
     int is_msetex = !strcmp(cmd, "MSETEX");
@@ -2796,7 +2796,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         const char *ch;
         int chl;
         if (!resp_get_nth_arg(buf, len, 2, &ch, &chl)) {
-            client_send_raw(client, "*0\r\n", 4);
+            client_send_raw(w, client, "*0\r\n", 4);
             pubsub_inspect_done(w, client);
             return;
         }
@@ -4650,7 +4650,7 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd) {
         int slot = key_slot(kp[0], kl[0]);
         for (int i = 1; i < nkeys; i++) {
             if (key_slot(kp[i], kl[i]) != slot) {
-                client_send_crossslot(client);
+                client_send_crossslot(w, client);
                 client->pbuf_len = 0;
                 client->hbuf_len = 0;
                 client->using_pbuf = 0;

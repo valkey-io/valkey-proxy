@@ -53,8 +53,14 @@ static int reply_is(int fd, const char *want) {
 }
 
 static int no_reply_ready(int fd) {
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    return poll(&pfd, 1, 100) == 0;
+    /* A read that times out, not poll(): a TLS connection turns readable for
+     * records without data too (session tickets). */
+    struct timeval brief = {.tv_usec = 100000}, timeout = {.tv_sec = 3};
+    char c;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &brief, sizeof(brief));
+    int none = read(fd, &c, 1) < 0 && errno == EAGAIN;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    return none;
 }
 
 /* Uses the PROXY CONFIG admin connection already prepared by the suite.

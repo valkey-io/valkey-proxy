@@ -68,6 +68,11 @@ static void check_validation(void) {
              "min-normal-connection 1\nmax-acl-connection 5\nreported-role master\n",
              base);
     assert(parse_status(buf) == 0);
+    /* TLS settings in a build without TLS (this test's): refused, so nobody
+     * takes a plaintext proxy for a TLS one */
+    assert(parse_status("server-ip 127.0.0.1\nserver-port 6379\nport 7777\ntls-cert-file /tmp/x.crt\n") == 1);
+    assert(parse_status("server-ip 127.0.0.1\nserver-port 6379\nport 7777\ntls-backend-verify-peer no\n") == 1);
+
     /* missing or invalid ports */
     assert(parse_status("server-ip 127.0.0.1\nport 7777\n") == 1);
     assert(parse_status("server-ip 127.0.0.1\nserver-port 6379\n") == 1);
