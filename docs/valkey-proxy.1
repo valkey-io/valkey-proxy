@@ -29,7 +29,10 @@ and
 and then listens on
 .B bind
 and
-.BR port .
+.BR port ,
+and on a Unix socket when
+.B unix\-socket
+is set.
 It runs in the foreground and logs to standard error, or to a file when
 .B log\-path
 is set.
@@ -64,7 +67,8 @@ status 1.
 No signal reloads the configuration; restart the proxy after editing the file.
 Some settings can be changed at run time with the
 .B PROXY CONFIG SET
-command.
+command, by a user listed in
+.BR proxy\-config\-admin\-users .
 .SH SEE ALSO
 .BR valkey\-cli (1),
 .BR valkey\-server (1)

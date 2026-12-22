@@ -2,8 +2,8 @@ POOL_CC      = gcc
 POOL_CFLAGS  = -O2 -Wall -Wextra -Isrc -pthread
 POOL_LDFLAGS = -pthread
 # CPPFLAGS, CFLAGS and LDFLAGS (e.g. from a package build) are added after the
-# built-in flags; CFLAGS is also passed to the link, for LTO.
-# Extra compiler flags, e.g. make EXTRA_CFLAGS=-Werror (used by CI)
+# built-in flags; CFLAGS is also passed to the link, for LTO. EXTRA_CFLAGS comes
+# last and only affects compiling, e.g. make EXTRA_CFLAGS=-Werror (used by CI).
 
 # Sanitizer builds for memory-leak / memory-error testing:
 #   make SANITIZER=address    ASan + LeakSanitizer (leaks, use-after-free, overflows)
@@ -82,6 +82,7 @@ $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 
 # ── install ──────────────────────────────────────────────────────────────
 # Usage: make install [DESTDIR=<staging dir>] [PREFIX=/usr/local]
+# Pass the same build flags (CFLAGS, NO_TLS, ...) as to make, or it rebuilds.
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
