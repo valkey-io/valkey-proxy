@@ -2,6 +2,67 @@
 
 A single-threaded, non-blocking proxy for Valkey/Redis Cluster written in C. It routes commands to the correct shard based on CRC16 key hashing, follows `MOVED` and `ASK` redirects itself, and fans out multi-key commands across nodes.
 
+## Install from packages
+
+RPM and DEB packages for x86_64 and ARM are attached to the
+[GitHub releases](https://github.com/valkey-io/valkey-proxy/releases), starting with the first release
+made after packaging was added. There is no apt or yum repository, and the packages are not signed.
+
+| Distribution | File name contains |
+|---|---|
+| RHEL, Oracle Linux, Rocky Linux, AlmaLinux 8 / 9 / 10 | `el8` / `el9` / `el10` |
+| Amazon Linux 2023 | `amzn2023` |
+| Fedora 43 / 44 | `fc43` / `fc44` |
+| openSUSE Leap 15.6 | `lp156` |
+| Debian 12 / 13 | `bookworm` / `trixie` |
+| Ubuntu 22.04 / 24.04 | `jammy` / `noble` |
+
+Download the package and `SHA256SUMS` from the same release, and check the file. This finds a damaged
+download; it doesn't prove who built the package.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Install it (the file names are examples):
+
+```bash
+sudo dnf install ./valkey-proxy-0.2.0-1.el9.x86_64.rpm                             # RHEL family, Fedora, Amazon Linux
+sudo zypper install --allow-unsigned-rpm ./valkey-proxy-0.2.0-1.lp156.x86_64.rpm   # openSUSE
+sudo apt install ./valkey-proxy_0.2.0-1.noble_amd64.deb                            # Debian, Ubuntu
+```
+
+The service is neither enabled nor started. Set `server-ip` and `server-port` in
+`/etc/valkey-proxy/proxy.conf` to a node of your cluster, and `bind` to the address that clients connect
+to (`127.0.0.1` in the packaged file). Then start it:
+
+```bash
+sudo systemctl enable --now valkey-proxy
+sudo journalctl -u valkey-proxy   # its log
+```
+
+While the cluster node can't be reached, systemd restarts the proxy every 5 seconds. After editing the
+file, run `sudo systemctl restart valkey-proxy`. An upgrade restarts the service if it is running and
+keeps your edited `proxy.conf`; on Debian and Ubuntu it asks first if the packaged file changed too.
+
+- **PROXY CONFIG** needs a user listed in `proxy-config-admin-users`. `PROXY CONFIG SAVE` writes
+  `/etc/valkey-proxy/proxy.conf`.
+- **Unix socket**: set `unix-socket /run/valkey-proxy/valkey-proxy.sock`. Only root and the `valkey-proxy`
+  user can connect to it.
+- **Log file**: with `log-path /var/log/valkey-proxy/` the proxy writes `valkey-proxy.log` there and
+  rotates it daily by itself. Old files are never deleted: remove them yourself.
+- **TLS key**: `tls-key` must be readable by the `valkey-proxy` user. Don't keep it in `/etc/valkey-proxy`,
+  where that user can replace any file; use for example a directory under `/etc/ssl` or `/etc/pki`:
+
+  ```bash
+  sudo install -d -m 0750 -g valkey-proxy /etc/ssl/valkey-proxy
+  sudo install -m 0640 -g valkey-proxy proxy.key /etc/ssl/valkey-proxy/
+  ```
+
+  TLS for clients has a known problem, see [issue #17](https://github.com/valkey-io/valkey-proxy/issues/17).
+
+To build the packages yourself, see [packaging/README.md](packaging/README.md).
+
 ## Build
 
 Requires GCC and (optionally) OpenSSL for TLS support. Supported on Linux, macOS, and BSD.
@@ -149,7 +210,8 @@ independently of this workflow.
 
 The [Release workflow](.github/workflows/release.yml) fails if the tag doesn't match `PROXY_VERSION`.
 Otherwise it builds the image natively on amd64 and arm64 runners and pushes it as `:X.Y.Z`, `:X.Y` and
-`:latest`. It then creates the GitHub release with generated notes. A pre-release tag such as `v0.2.0-rc1`
+`:latest`, and builds and tests the [RPM and DEB packages](packaging/README.md). It then creates the GitHub
+release with the packages and generated notes. A pre-release tag must end in `-rcN`: `v0.2.0-rc1`
 needs `PROXY_VERSION` set to `0.2.0`, is pushed only as `:0.2.0-rc1`, and is marked as a pre-release.
 Release notes are grouped by PR label (`enhancement`, `bug`) as configured in
 [.github/release.yml](.github/release.yml).

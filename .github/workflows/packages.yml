@@ -1,0 +1,91 @@
+name: Packages
+
+# Builds the RPM and DEB packages of every platform in packaging/platforms.json
+# on a native x86_64 and ARM runner, and tests them (see packaging/README.md).
+# release.yml calls this workflow for a tag and attaches the packages to the
+# release; elsewhere they are only kept as artifacts of the run.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Tag version, like 0.2.0 or 0.2.0-rc1. Default is a snapshot version.
+        type: string
+        required: false
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'Makefile'
+      - 'src/**'
+      - 'proxy.conf'
+      - 'docs/valkey-proxy.1'
+      - 'tools/mkreleasehdr.sh'
+      - '.github/workflows/packages.yml'
+
+# A new commit on a PR cancels the run still going for its previous commit.
+# Every other run has a group of its own. The prefix is spelled out because in
+# a called workflow github.workflow is the caller, whose group this must not be.
+concurrency:
+  group: packages-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  platforms:
+    name: List platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ids: ${{ steps.list.outputs.ids }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: List platforms
+        id: list
+        run: |
+          ids="$(jq -c 'map(.id)' packaging/platforms.json)"
+          echo "ids=${ids}" | tee -a "$GITHUB_OUTPUT"
+
+  package:
+    name: ${{ matrix.platform }} (${{ matrix.arch }})
+    needs: [platforms]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.platforms.outputs.ids) }}
+        arch: [x86_64, aarch64]
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      # The commit that started the run: for a release, the tagged one.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build packages
+        id: build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: packaging/build.sh "$PLATFORM" ${VERSION:+"$VERSION"}
+
+      - name: Test package
+        run: packaging/test.sh "$PLATFORM"
+
+      # Also after a failed test, to reproduce it with the same package.
+      - name: Upload packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.platform }}-${{ matrix.arch }}
+          path: build/packages/${{ matrix.platform }}/
+          if-no-files-found: error
+          # A re-run of a failed job replaces what its first attempt uploaded.
+          overwrite: true
+          retention-days: 7
