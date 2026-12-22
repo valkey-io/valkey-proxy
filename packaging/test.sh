@@ -321,6 +321,20 @@ check_remove() {
     in_box test ! -e "${conf%/*}" || fail "purge leaves ${conf%/*}"
 }
 
+# The service user can replace proxy.conf with a symlink. dpkg follows it on
+# purge, as root, unless the package deletes it first.
+check_purge_symlink() {
+    local target=/root/symlink-target steps step
+    for steps in "-P" "-r -P"; do
+        install_package
+        in_box sh -c "echo secret >$target"
+        in_box runuser -u valkey-proxy -- ln -sf "$target" "$conf"
+        for step in $steps; do in_box dpkg "$step" valkey-proxy; done
+        is "symlink target after dpkg $steps" "$(in_box cat "$target")" secret
+        in_box test ! -e "${conf%/*}" || fail "dpkg $steps leaves ${conf%/*}"
+    done
+}
+
 # --- Run ---------------------------------------------------------------------
 
 diagnose() {
@@ -360,6 +374,7 @@ checks=(
     "6 reinstall while stopped" check_reinstall_stopped
     "7 remove" check_remove
 )
+[ "$format" = rpm ] || checks+=("7 purge with a symlinked proxy.conf" check_purge_symlink)
 
 # Stops at the first failed check: the later ones build on it.
 test_image() {
