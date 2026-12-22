@@ -28,8 +28,8 @@ endif
 # them into debian/.
 override_dh_auto_install:
 	dh_auto_install -- $(make_flags)
-	sh debian/gen-conf.sh proxy.conf debian/proxy.conf.packaged
-	install -D -m 0644 debian/proxy.conf.packaged debian/valkey-proxy/etc/valkey-proxy/proxy.conf
+	install -d debian/valkey-proxy/etc/valkey-proxy
+	sh debian/gen-conf.sh proxy.conf debian/valkey-proxy/etc/valkey-proxy/proxy.conf
 
 # Installed, but neither enabled nor started. An upgrade restarts it only if it
 # runs: with --no-start alone, debhelper stops it before the upgrade and leaves

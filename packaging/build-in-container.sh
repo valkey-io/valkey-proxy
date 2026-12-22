@@ -53,7 +53,7 @@ build_deb() {
     cp -r /input/debian "$work"/valkey-proxy-*/
     (cd "$work"/valkey-proxy-*/ && dpkg-buildpackage -us -uc)
     # Binary and source packages, .buildinfo and .changes
-    find "$work" -maxdepth 1 -type f -exec cp {} /output/ \;
+    find "$work" -maxdepth 1 -type f -exec cp -t /output/ {} +
 }
 
 if [ -d /input/debian ]; then
