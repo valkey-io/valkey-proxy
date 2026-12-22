@@ -84,7 +84,6 @@ void parse_conf(const char *path) {
     }
     g_config.worker_thread_no = 1;
     g_config.db = 0;
-    g_config.tls_enabled = 0;
     g_config.tls_backend = 0;
     g_config.tls_backend_verify_peer = 1;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
@@ -131,12 +130,6 @@ void parse_conf(const char *path) {
             g_config.db = atoi(val);
         else if (!strcmp(key, "unix-socket"))
             snprintf(g_config.unix_socket_path, 256, "%.255s", val);
-        else if (!strcmp(key, "tls-enabled"))
-            g_config.tls_enabled = (!strcmp(val, "yes"));
-        else if (!strcmp(key, "tls-cert"))
-            snprintf(g_config.tls_cert, 256, "%.255s", val);
-        else if (!strcmp(key, "tls-key"))
-            snprintf(g_config.tls_key, 256, "%.255s", val);
         else if (!strcmp(key, "tls-backend") || !strcmp(key, "tls-backend-verify-peer")) {
             if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0) {
                 LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be yes or no", path, lineno, key);
@@ -256,7 +249,7 @@ void parse_conf(const char *path) {
     require_non_negative(path, "db", g_config.db);
 #ifndef USE_TLS
     if (g_config.tls_backend) {
-        LOG_CRITICAL(LC_CONFIG, "%s: tls-backend yes needs a build with TLS (this one was built with NO_TLS=1)", path);
+        LOG_CRITICAL(LC_CONFIG, "%s: tls-backend yes needs a build with TLS (make BUILD_TLS=yes)", path);
         exit(1);
     }
 #endif
@@ -441,35 +434,3 @@ int create_unix_listener(const char *path) {
     }
     return fd;
 }
-
-/* ── TLS ────────────────────────────────────────────────────────────── */
-#ifdef USE_TLS
-int init_tls(void) {
-    if (!g_config.tls_cert[0] || !g_config.tls_key[0]) {
-        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key not set");
-        return -1;
-    }
-    SSL_library_init();
-    OpenSSL_add_all_algorithms();
-    SSL_load_error_strings();
-    g_ssl_ctx = SSL_CTX_new(TLS_server_method());
-    if (!g_ssl_ctx) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (SSL_CTX_use_certificate_file(g_ssl_ctx, g_config.tls_cert, SSL_FILETYPE_PEM) <= 0) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, g_config.tls_key, SSL_FILETYPE_PEM) <= 0) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (!SSL_CTX_check_private_key(g_ssl_ctx)) {
-        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key mismatch");
-        return -1;
-    }
-    LOG_INFO(LC_CONFIG, "TLS enabled, cert=%s", g_config.tls_cert);
-    return 0;
-}
-#endif

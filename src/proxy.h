@@ -448,9 +448,6 @@ struct ClientConn {
                                        (see acl.c); 0 = none */
     /* ── RESP protocol version (see src/hello.c) ────────────────────────── */
     int resp; /* 2 or 3; set at accept() time, changed by HELLO */
-#ifdef USE_TLS
-    SSL *ssl;
-#endif
 };
 
 /* ── fan-out sub-request and context ───────────────────────────────── */
@@ -639,9 +636,8 @@ typedef struct {
     int proxy_port;
     int worker_thread_no, db;
     char unix_socket_path[256];
-    int tls_enabled;
-    char tls_cert[256], tls_key[256];
-    /* TLS to the backends (see src/tls.c). */
+    /* TLS to the backends (see src/tls.c); clients always connect in
+     * plaintext. */
     int tls_backend;
     int tls_backend_verify_peer; /* 1 (default) = check the node's certificate */
     char tls_backend_ca_cert_file[256], tls_backend_ca_cert_dir[256];
@@ -729,9 +725,6 @@ extern atomic_llong g_next_client_id;
 extern pthread_rwlock_t g_topology_lock;
 extern Worker g_workers[MAX_WORKERS];
 extern int g_tcp_fd, g_unix_fd;
-#ifdef USE_TLS
-extern SSL_CTX *g_ssl_ctx;
-#endif
 
 /* ── event mask helpers ─────────────────────────────────────────────── */
 void client_queue_buffered_input(Worker *w, ClientConn *client);
@@ -760,9 +753,6 @@ void set_nonblocking(int fd);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
-#ifdef USE_TLS
-int init_tls(void);
-#endif
 
 /* ── backend I/O (see src/tls.c) ──────────────────────────────────────
  * Every backend fd is read, written and closed through these: they speak

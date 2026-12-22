@@ -25,8 +25,12 @@ POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
-# TLS support for client and backend connections (disable with: make valkey-proxy NO_TLS=1)
-ifeq ($(NO_TLS),)
+# TLS to the backends (tls-backend yes), off by default as in Valkey:
+# make BUILD_TLS=yes (needs the OpenSSL headers and libraries)
+ifneq ($(filter-out yes no,$(BUILD_TLS)),)
+$(error BUILD_TLS must be yes or no)
+endif
+ifeq ($(BUILD_TLS),yes)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null || echo /usr)
 POOL_CFLAGS  += -DUSE_TLS -I$(OPENSSL_PREFIX)/include
 POOL_LDFLAGS += -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto
@@ -50,7 +54,7 @@ POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 # Rebuild everything when the build options change (e.g. switching between
 # a normal and a SANITIZER build), so objects built with different flags
 # are never linked together.
-BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
+BUILD_SETTINGS := SANITIZER=$(SANITIZER) BUILD_TLS=$(BUILD_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
 settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
     printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
     printf '%s\n' '$(BUILD_SETTINGS)' > $(BUILD_DIR)/.make-settings)

@@ -7,9 +7,9 @@ A single-threaded, non-blocking proxy for Valkey/Redis Cluster written in C. It 
 Requires GCC and (optionally) OpenSSL for TLS support. Supported on Linux, macOS, and BSD.
 
 ```bash
-make            # build → produces ./valkey-proxy
-make NO_TLS=1   # build without TLS support
-make clean      # remove binary
+make                # build → produces ./valkey-proxy, without TLS
+make BUILD_TLS=yes  # build with TLS to the backends (needs OpenSSL, e.g. libssl-dev)
+make clean          # remove binary
 ```
 
 ### Memory-leak testing (sanitizer builds)
@@ -105,12 +105,8 @@ min-subscription-connection  0
 min-transaction-connection   0
 min-acl-connection           0
 
-# TLS (client ↔ proxy)
-tls-enabled  no
-# tls-cert  /etc/ssl/certs/proxy.crt
-# tls-key   /etc/ssl/private/proxy.key
-
-# TLS (proxy ↔ Valkey nodes); server-port is then the nodes' tls-port
+# TLS (proxy ↔ Valkey nodes), needs make BUILD_TLS=yes; server-port is then the
+# nodes' tls-port. Clients always connect to the proxy in plaintext.
 tls-backend  no
 # tls-backend-ca-cert-file  /etc/valkey/certs/ca.crt
 # tls-backend-cert-file     /etc/valkey/certs/client.crt
@@ -212,7 +208,7 @@ Step 6 (`base-nomux`) runs the `base` group again, on proxies started with
 `backend-multiplexing no`, so single-key and fan-out commands go over `POOL_NORMAL` connections
 instead of the shared ones. The module suites run after them, in a step of their own.
 
-The `integration tests tls` and `test-sanitizer-address-tls` jobs run the same steps with
+The `integration tests tls` and `test-sanitizer-address-tls` jobs build with `BUILD_TLS=yes` and run the same steps with
 `TLS=1 tools/ci/integration.sh ...`: the nodes also listen on a `tls-port` (`TLS_BASE_PORT`,
 default `BASE_PORT + 100`) with `tls-cluster yes` and `tls-auth-clients yes`, using certificates
 the script makes with `openssl`, and the proxies reach them with `tls-backend yes` and a client

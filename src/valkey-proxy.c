@@ -27,9 +27,6 @@ atomic_llong g_next_client_id = 0;
 pthread_rwlock_t g_topology_lock = PTHREAD_RWLOCK_INITIALIZER;
 Worker g_workers[MAX_WORKERS];
 int g_tcp_fd = -1, g_unix_fd = -1;
-#ifdef USE_TLS
-SSL_CTX *g_ssl_ctx = NULL;
-#endif
 
 /* ── resource limits ───────────────────────────────────────────────── */
 /* g_config.max_connection only caps how many fds the proxy's own bookkeeping
@@ -300,29 +297,9 @@ static void client_attach(Worker *w, int fd) {
         !format_sockaddr(&lsa, client->laddr, sizeof(client->laddr)))
         snprintf(client->laddr, sizeof(client->laddr), "%s:0", g_config.unix_socket_path);
 
-#ifdef USE_TLS
-    if (g_config.tls_enabled && g_ssl_ctx) {
-        client->ssl = SSL_new(g_ssl_ctx);
-        SSL_set_fd(client->ssl, fd);
-        int rc;
-        do {
-            rc = SSL_accept(client->ssl);
-        } while (rc <= 0 && SSL_get_error(client->ssl, rc) == SSL_ERROR_WANT_READ);
-        if (rc <= 0) {
-            LOG_WARN(LC_PROXY, "[worker %d] TLS handshake failed: %s fd=%d", w->thread_id, client->addr, fd);
-            ERR_print_errors_fp(stderr);
-            SSL_free(client->ssl);
-            close(fd);
-            free(client);
-            atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
-            return;
-        }
-    }
-#endif
-
     if (sa.ss_family == AF_INET || sa.ss_family == AF_INET6) {
-        LOG_INFO(LC_PROXY, "[worker %d] client connected: %s fd=%d id=%llu%s", w->thread_id, client->addr, fd,
-                 (unsigned long long)client->id, g_config.tls_enabled ? " (TLS)" : "");
+        LOG_INFO(LC_PROXY, "[worker %d] client connected: %s fd=%d id=%llu", w->thread_id, client->addr, fd,
+                 (unsigned long long)client->id);
     } else {
         LOG_INFO(LC_PROXY, "[worker %d] client connected: unix socket fd=%d id=%llu", w->thread_id, fd,
                  (unsigned long long)client->id);
@@ -495,10 +472,10 @@ static void show_banner(void) {
     snprintf(text[2], sizeof(text[2]), "valkey-proxy %s (%s)  %d bit", PROXY_VERSION, PROXY_RELEASE_STAGE,
              (int)(sizeof(long) * 8));
     snprintf(text[3], sizeof(text[3]), "sha=%s  build=%.8s", proxy_git_sha1(), proxy_build_id());
-    snprintf(text[5], sizeof(text[5]), "Listen: %s:%d  TLS: %s", g_config.bind_ip, g_config.proxy_port,
-             g_config.tls_enabled ? "yes" : "no");
+    snprintf(text[5], sizeof(text[5]), "Listen: %s:%d", g_config.bind_ip, g_config.proxy_port);
     snprintf(text[6], sizeof(text[6]), "PID: %-12ld Workers: %d", (long)getpid(), g_config.worker_thread_no);
-    snprintf(text[7], sizeof(text[7]), "Backend: %s:%d", g_config.server_ip, g_config.server_port);
+    snprintf(text[7], sizeof(text[7]), "Backend: %s:%d  TLS: %s", g_config.server_ip, g_config.server_port,
+             g_config.tls_backend ? "yes" : "no");
 
     char dashes[LOGO_BOX_INNER + 1];
     memset(dashes, '-', LOGO_BOX_INNER);
@@ -586,7 +563,6 @@ int main(int argc, char **argv) {
     if (g_config.config_command_enable) config_command_log(1);
 
 #ifdef USE_TLS
-    if (g_config.tls_enabled && init_tls() < 0) exit(1);
     /* After adjust_open_files_limit(): the fd table is sized from it. */
     if (g_config.tls_backend && backend_tls_init() < 0) exit(1);
 #endif

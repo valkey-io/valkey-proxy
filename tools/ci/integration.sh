@@ -43,7 +43,8 @@
 #
 # Needs: valkey-server and valkey-cli on PATH (or VALKEY_SERVER/VALKEY_CLI),
 # ./valkey-proxy and ./run-test already built (make && make test); with
-# TLS=1 also openssl, and a valkey-server and valkey-proxy built with TLS.
+# TLS=1 also openssl, and a valkey-server and valkey-proxy built with TLS
+# (make BUILD_TLS=yes).
 # Logs and node data go to CI_DIR (default build/ci), sanitizer reports to
 # CI_DIR/sanitizer.
 set -euo pipefail
