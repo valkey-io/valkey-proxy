@@ -259,12 +259,6 @@ void close_client(Worker *w, ClientConn *client) {
     free(client->obuf);
     free(client->pbuf);
     free(client->qbuf);
-#ifdef USE_TLS
-    if (client->ssl) {
-        SSL_free(client->ssl);
-        client->ssl = NULL;
-    }
-#endif
     close(fd);
     free(client);
 }

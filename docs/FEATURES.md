@@ -141,7 +141,7 @@ reassigned after a failover, which `gen` makes visible.
 
 `PROXY CONFIG GET <pattern> [<pattern> ...]` returns the proxy's own `proxy.conf` settings whose
 names match any of the glob patterns (case-insensitive, `*` `?` `\`), as name/value pairs (a map
-for a RESP3 client); `tls-key` is never shown. `PROXY CONFIG SET <parameter> <value> [<parameter>
+for a RESP3 client); `tls-backend-key-file` is never shown. `PROXY CONFIG SET <parameter> <value> [<parameter>
 <value> ...]` changes them at runtime, in memory only until saved. Every pair is
 checked before anything changes, so one bad pair leaves all of them as they were. Errors use
 Valkey's `CONFIG SET` wording (`can't set immutable config`, `Unknown option ...`). Settable:

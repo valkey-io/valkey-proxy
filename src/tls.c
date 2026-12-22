@@ -6,7 +6,7 @@
  * after the TCP connect, inside tcp_connect_timeout() (config.c). Callers
  * keep working with a plain int fd: the SSL object lives in a table indexed
  * by fd, and backend_read() / backend_write() / backend_close() look it up.
- * With tls-backend no (or a NO_TLS build) they are read() / write() /
+ * With tls-backend no (or a build without TLS) they are read() / write() /
  * close().
  *
  * backend_read() / backend_write() follow read() / write(): > 0 bytes, 0 at
