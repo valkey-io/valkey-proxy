@@ -16,7 +16,7 @@ RestartSec=5
 LimitNOFILE=65536
 RuntimeDirectory=valkey-proxy
 LogsDirectory=valkey-proxy
-# Writable: PROXY CONFIG REWRITE replaces the config file.
+# Writable: PROXY CONFIG SAVE replaces the config file.
 ProtectSystem=strict
 ReadWritePaths=/etc/valkey-proxy
 # Hardening. An older systemd ignores, with a warning, what it does not know.

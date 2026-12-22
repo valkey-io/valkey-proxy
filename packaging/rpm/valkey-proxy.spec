@@ -128,7 +128,7 @@ exit 0
 %else
 %{_sysusersdir}/%{name}.conf
 %endif
-# Group-writable for PROXY CONFIG REWRITE; sticky, so that the proxy can only
+# Group-writable for PROXY CONFIG SAVE; sticky, so that the proxy can only
 # replace files it owns.
 %dir %attr(1770,root,%{name}) %{_sysconfdir}/%{name}
 %config(noreplace) %attr(0640,%{name},%{name}) %{_sysconfdir}/%{name}/proxy.conf

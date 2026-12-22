@@ -10,8 +10,8 @@ set -eu
 require() {
     grep -Eq "$2" "$1" || { echo "gen-conf.sh: no $3 in $1" >&2; exit 1; }
 }
-require "$1" '^server-ip[[:space:]]' "server-ip setting"
-require "$1" '^bind[[:space:]]' "bind setting"
+require "$1" '^server-ip[[:space:]]+[^[:space:]]' "server-ip setting"
+require "$1" '^bind[[:space:]]+[^[:space:]]' "bind setting"
 require "$1" '/tmp/valkey-proxy\.sock' "/tmp/valkey-proxy.sock"
 
 sed -E \
