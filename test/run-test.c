@@ -5,6 +5,7 @@
 void run_bitmap_tests(const char *host, int port, int *pass, int *fail);
 void run_blocking_tests(const char *host, int port, int *pass, int *fail);
 void run_general_tests(const char *host, int port, int *pass, int *fail);
+void run_split_cmd_tests(const char *host, int port, int *pass, int *fail);
 void run_script_tests(const char *host, int port, int *pass, int *fail);
 void run_function_tests(const char *host, int port, int *pass, int *fail);
 void run_string_tests(const char *host, int port, int *pass, int *fail);
@@ -204,6 +205,7 @@ int main(int argc, char *argv[]) {
             RUN_SUITE("hash", run_hash_tests);
             RUN_SUITE("string", run_string_tests);
             RUN_SUITE("general", run_general_tests);
+            RUN_SUITE("split_cmd", run_split_cmd_tests);
             RUN_SUITE("proxy_config", run_proxy_config_tests);
             RUN_SUITE("script", run_script_tests);
             RUN_SUITE("function", run_function_tests);

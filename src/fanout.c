@@ -3166,8 +3166,7 @@ void send_multibulk_reply(Worker *w, ClientConn *client, const char **lines, int
     if (client->wbuf_cap < total) {
         char *tmp = zrealloc(client->wbuf, (size_t)total);
         if (!tmp) {
-            client_send_error(w, client, "oom");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "oom");
             return;
         }
         client->wbuf = tmp;
@@ -3181,6 +3180,8 @@ void send_multibulk_reply(Worker *w, ClientConn *client, const char **lines, int
     client->wbuf_len = off;
     client->wbuf_off = 0;
     client->hbuf_len = 0;
+    client->pbuf_len = 0;
+    client->using_pbuf = 0;
     client->state = CS_WRITING_RESP;
     fd_watch(w, client->fd, EL_WRITABLE);
 }
@@ -3547,13 +3548,15 @@ void handle_cluster_cmd(Worker *w, ClientConn *client, int cmdlen) {
     fd_watch(w, client->fd, EL_WRITABLE);
 }
 
+/* SCRIPT, FUNCTION and COMMAND: whole in pbuf (cmdlen bytes), see
+ * NOSLOT_BUFFERED_CMDS in client.c. */
 void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
     (void)cmdlen;
+    client->using_pbuf = 1;
     const char *sub;
     int sublen;
-    if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 1, &sub, &sublen)) {
-        client_send_error(w, client, "missing SCRIPT subcommand");
-        client->hbuf_len = 0;
+    if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 1, &sub, &sublen)) {
+        client_reject_error(w, client, "missing SCRIPT subcommand");
         return;
     }
     char subcmd[32];
@@ -3604,8 +3607,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("SCRIPT", 6, args, arglens, 1, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3635,8 +3637,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("SCRIPT", 6, args, arglens, 2, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3665,9 +3666,8 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "LOAD")) {
         const char *script;
         int scriptlen;
-        if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &script, &scriptlen)) {
-            client_send_error(w, client, "wrong number of arguments for 'script|load' command");
-            client->hbuf_len = 0;
+        if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &script, &scriptlen)) {
+            client_reject_error(w, client, "wrong number of arguments for 'script|load' command");
             return;
         }
         const char *args[2] = {"LOAD", script};
@@ -3675,8 +3675,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("SCRIPT", 6, args, arglens, 2, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3698,17 +3697,17 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    client_send_error(w, client, "unknown SCRIPT subcommand");
-    client->hbuf_len = 0;
+    client_reject_error(w, client, "unknown SCRIPT subcommand");
 }
 
+/* Whole in pbuf, like SCRIPT. */
 void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
     (void)cmdlen;
+    client->using_pbuf = 1;
     const char *sub;
     int sublen;
-    if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 1, &sub, &sublen)) {
-        client_send_error(w, client, "missing FUNCTION subcommand");
-        client->hbuf_len = 0;
+    if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 1, &sub, &sublen)) {
+        client_reject_error(w, client, "missing FUNCTION subcommand");
         return;
     }
     char subcmd[32];
@@ -3772,8 +3771,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("FUNCTION", 8, args, arglens, 1, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3802,8 +3800,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("FUNCTION", 8, args, arglens, 2, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3829,9 +3826,8 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "DELETE")) {
         const char *libname;
         int libnamelen;
-        if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &libname, &libnamelen)) {
-            client_send_error(w, client, "wrong number of arguments for 'function|delete' command");
-            client->hbuf_len = 0;
+        if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &libname, &libnamelen)) {
+            client_reject_error(w, client, "wrong number of arguments for 'function|delete' command");
             return;
         }
         const char *args[2] = {"DELETE", libname};
@@ -3839,8 +3835,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("FUNCTION", 8, args, arglens, 2, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3869,8 +3864,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("FUNCTION", 8, args, arglens, 1, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3896,18 +3890,16 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "LOAD")) {
         const char *arg2;
         int arg2len;
-        if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &arg2, &arg2len)) {
-            client_send_error(w, client, "wrong number of arguments for 'function|load' command");
-            client->hbuf_len = 0;
+        if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &arg2, &arg2len)) {
+            client_reject_error(w, client, "wrong number of arguments for 'function|load' command");
             return;
         }
         int replace = (arg2len == 7 && strncasecmp(arg2, "REPLACE", 7) == 0);
         const char *code;
         int codelen;
         if (replace) {
-            if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 3, &code, &codelen)) {
-                client_send_error(w, client, "wrong number of arguments for 'function|load' command");
-                client->hbuf_len = 0;
+            if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 3, &code, &codelen)) {
+                client_reject_error(w, client, "wrong number of arguments for 'function|load' command");
                 return;
             }
         } else {
@@ -3927,8 +3919,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             built = build_resp_cmd("FUNCTION", 8, args, arglens, 2, &built_len);
         }
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -3948,8 +3939,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    client_send_error(w, client, "unknown FUNCTION subcommand");
-    client->hbuf_len = 0;
+    client_reject_error(w, client, "unknown FUNCTION subcommand");
 }
 
 void send_bulk_reply(Worker *w, ClientConn *client, const char *data, int len) {
@@ -3976,11 +3966,14 @@ void send_bulk_reply(Worker *w, ClientConn *client, const char *data, int len) {
     fd_watch(w, client->fd, EL_WRITABLE);
 }
 
+/* Whole in pbuf, like SCRIPT. */
 void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
+    client->using_pbuf = 1;
     const char *sub;
     int sublen;
     /* Bare COMMAND (no subcommand) has the same reply shape as COMMAND INFO
      * with no arguments, so it reuses that path verbatim. */
+
     if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 1, &sub, &sublen)) {
         FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
@@ -3992,7 +3985,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDINFO_ALL");
         client->fanout_ctx = ctx;
 
-        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->pbuf, cmdlen);
         return;
     }
     char subcmd[32];
@@ -4014,7 +4007,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "INFO")) {
         const char *tmp;
         int tmplen;
-        int has_args = resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &tmp, &tmplen);
+        int has_args = resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &tmp, &tmplen);
 
         FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
@@ -4026,7 +4019,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), has_args ? "CMDINFO_NAMED" : "CMDINFO_ALL");
         client->fanout_ctx = ctx;
 
-        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->pbuf, cmdlen);
         return;
     }
 
@@ -4044,7 +4037,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDDOCS");
         client->fanout_ctx = ctx;
 
-        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->pbuf, cmdlen);
         return;
     }
 
@@ -4062,7 +4055,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         snprintf(ctx->cmd, sizeof(ctx->cmd), "CMDLIST");
         client->fanout_ctx = ctx;
 
-        fanout_one_primary(w, client, ctx, client->hbuf, cmdlen);
+        fanout_one_primary(w, client, ctx, client->pbuf, cmdlen);
         return;
     }
 
@@ -4076,8 +4069,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int built_len;
         char *built = build_resp_cmd("COMMAND", 7, args, arglens, 1, &built_len);
         if (!built) {
-            client_send_error(w, client, "out of memory");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "out of memory");
             return;
         }
 
@@ -4104,9 +4096,8 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "GETKEYS") || !strcmp(subcmd, "GETKEYSANDFLAGS")) {
         const char *tgt;
         int tgtlen;
-        if (!resp_get_nth_arg(client->hbuf, client->hbuf_len, 2, &tgt, &tgtlen)) {
-            client_send_error(w, client, "wrong number of arguments for 'command|getkeys' command");
-            client->hbuf_len = 0;
+        if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &tgt, &tgtlen)) {
+            client_reject_error(w, client, "wrong number of arguments for 'command|getkeys' command");
             return;
         }
         char tgtcmd[64];
@@ -4116,8 +4107,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         for (int i = 0; tgtcmd[i]; i++) tgtcmd[i] = (char)toupper((unsigned char)tgtcmd[i]);
 
         if (!cmd_is_supported(tgtcmd)) {
-            client_send_error(w, client, "Invalid command specified");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "Invalid command specified");
             return;
         }
 
@@ -4126,8 +4116,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    client_send_error(w, client, "unknown COMMAND subcommand");
-    client->hbuf_len = 0;
+    client_reject_error(w, client, "unknown COMMAND subcommand");
 }
 
 void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdlen) {

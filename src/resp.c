@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include <limits.h>
 #include <stdarg.h>
 
 /* ── RESP parsing ───────────────────────────────────────────────────── */
@@ -36,7 +37,9 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
         int arglen = atoi(p2);
         if (arglen < 0) return -1;
         int hdr_end = (int)(eol2 - buf) + 1;
-        total += (hdr_end - off) + arglen + 2;
+        total += (hdr_end - off) + (long long)arglen + 2;
+        /* Every length here is an int: past that they would wrap around. */
+        if (total > INT_MAX) return -1;
 
         if (i == 0) {
             if (hdr_end + arglen + 2 > len) return 0;

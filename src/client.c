@@ -951,6 +951,24 @@ void handle_client_readable(Worker *w, ClientConn *client) {
     } while (client_has_buffered_input(client) || (!client->read_eagain && client_wants_input(client)));
 }
 
+/* Keyless commands collected whole in pbuf before being handled: a script,
+ * a library or COMMAND GETKEYS's arguments can be bigger than hbuf. */
+static const char *NOSLOT_BUFFERED_CMDS[] = {"COMMAND", "FUNCTION", "SCRIPT", NULL};
+
+/* Keyless commands only ever sent on to one node as they are, by
+ * route_to_node(), which streams whatever hasn't arrived yet. */
+static const char *NOSLOT_STREAMED_CMDS[] = {"FT.AGGREGATE", "FT.CREATE", "FT.CURSOR", "FT.DROPINDEX",
+                                             "FT.HYBRID",    "FT.SEARCH", NULL};
+
+/* 1 if this keyless command is handled straight from hbuf, so all of it has
+ * to be there first. That is the default: a new keyless command is safe
+ * unless it is listed above. PUBSUB collects itself in pbuf, and inside
+ * MULTI src/txn.c does its own buffering. */
+static int noslot_needs_whole(const ClientConn *client, const char *cmd) {
+    return !client->in_transaction && strcmp(cmd, "PUBSUB") != 0 && !cmd_in_list(cmd, NOSLOT_BUFFERED_CMDS) &&
+           !cmd_in_list(cmd, NOSLOT_STREAMED_CMDS);
+}
+
 static void client_process_input(Worker *w, ClientConn *client) {
     /* E.g. a readable event racing a reply still being written: leave the
      * bytes in the socket -- going back to reading always re-arms EL_READABLE
@@ -1106,6 +1124,8 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 handle_auth_cmd(w, client);
             else if (!strcmp(cmd2, "PUBSUB"))
                 handle_pubsub_inspect_cmd(w, client);
+            else if (cmd_in_list(cmd2, NOSLOT_BUFFERED_CMDS))
+                handle_noslot_cmd(w, client, cmd2, client->pbuf_len);
             else
                 handle_multikey_complete(w, client, cmd2);
         }
@@ -1204,14 +1224,17 @@ static void client_process_input(Worker *w, ClientConn *client) {
      * (always small) command is in hbuf before dispatching it. PROXY and
      * INFO parse all their arguments from hbuf too, so they need the same,
      * and so does CLIENT (CLIENT LIST's filters), and ACL CAT (its category).
-     * CONFIG GET/SET are forwarded whole from hbuf to every primary. */
+     * CONFIG GET/SET are forwarded whole from hbuf to every primary, and
+     * the other keyless commands (SCAN, SLOWLOG, ...) are read or copied from
+     * it by their full length too, see noslot_needs_whole(). */
     /* A multiplexed single-key command is likewise sent whole from hbuf
      * (client_can_mux() made sure it fits), and so is every command bound
      * for a subscription connection (handle_pubsub_cmd()). */
     int need_whole = !strcmp(cmd, "HELLO") || !strcmp(cmd, "PROXY") || !strcmp(cmd, "INFO") || !strcmp(cmd, "CLIENT") ||
                      !strcmp(cmd, "CLUSTER") || !strcmp(cmd, "CONFIG") ||
                      (client->mux_cmd && cls == CMD_CLASS_SINGLE_KEY) ||
-                     (!strcmp(cmd, "ACL") && keylen == 3 && !strncasecmp(key, "CAT", 3)) || cls == CMD_CLASS_PUBSUB;
+                     (!strcmp(cmd, "ACL") && keylen == 3 && !strncasecmp(key, "CAT", 3)) || cls == CMD_CLASS_PUBSUB ||
+                     (cls == CMD_CLASS_NO_SLOT && noslot_needs_whole(client, cmd));
     if (need_whole && client->hbuf_len < total_cmd_len) {
         /* Too big to hold: reply with an error and skip the command's
          * bytes, so the connection and anything pipelined after it survive. */
@@ -1273,8 +1296,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
 
     if (!strcmp(cmd, "AUTH")) {
         if (client->in_subscribe) {
-            client_send_error(w, client, "can't AUTH while subscribed to channels");
-            client->hbuf_len = 0;
+            client_reject_error(w, client, "can't AUTH while subscribed to channels");
             return;
         }
         /* password may be the 3rd RESP arg, which resp_parse_header() does
@@ -1353,8 +1375,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
                 key = mem_key;
                 keylen = mem_keylen;
             } else {
-                client_send_error(w, client, "unknown MEMORY subcommand");
-                client->hbuf_len = 0;
+                client_reject_error(w, client, "unknown MEMORY subcommand");
                 return;
             }
         }
@@ -1443,7 +1464,9 @@ static void client_process_input(Worker *w, ClientConn *client) {
             handle_blocking_complete(w, client, cmd);
         }
     } else if (cls == CMD_CLASS_NO_SLOT) {
-        if (!strcmp(cmd, "SCAN"))
+        if (cmd_in_list(cmd, NOSLOT_BUFFERED_CMDS)) {
+            if (client_buffer_cmd(w, client) > 0) handle_noslot_cmd(w, client, cmd, client->pbuf_len);
+        } else if (!strcmp(cmd, "SCAN"))
             handle_scan_cmd(w, client, total_cmd_len);
         else
             handle_noslot_cmd(w, client, cmd, total_cmd_len);
@@ -1454,7 +1477,6 @@ static void client_process_input(Worker *w, ClientConn *client) {
     } else {
         LOG_WARN(LC_PROXY, "[worker %d] [%s] cmd=%s pool=%s client=%s: command class not yet supported", w->thread_id,
                  CMD_CLASS_NAME[cls], cmd, POOL_NAME[pt], client->addr);
-        client_send_error(w, client, "command class not yet supported");
-        client->hbuf_len = 0;
+        client_reject_error(w, client, "command class not yet supported");
     }
 }
