@@ -116,9 +116,21 @@ static void rdr_claim(RdrNode *dst, const char *slot) {
         if (&g_nodes[i] != dst) NODE_CMD(&g_nodes[i], r, 5, "CLUSTER", "SETSLOT", slot, "NODE", dst->id);
 }
 
+/* The highest config epoch n has heard of, -1 if it can't be read. */
+static long long rdr_current_epoch(RdrNode *n) {
+    static const char field[] = "cluster_current_epoch:";
+    char r[4096];
+    if (NODE_CMD(n, r, 2, "CLUSTER", "INFO") <= 0) return -1;
+    const char *p = strstr(r, field);
+    return p ? atoll(p + sizeof(field) - 1) : -1;
+}
+
 /* Waits until every primary agrees dst owns slot: dst answers a GET of a
- * key in it, everyone else redirects there. Claims the slot again every
- * second it takes (see rdr_claim()). */
+ * key in it, everyone else redirects there. They must also have heard of
+ * dst's config epoch: the next owner only takes a higher one if it knows
+ * this one, and would otherwise lose the slot, and its keys, back to dst
+ * (issue #91). Claims the slot again every second it takes (see
+ * rdr_claim()). */
 static void rdr_wait_owner(RdrNode *dst, const char *slot) {
     char r[512], want[160];
     snprintf(want, sizeof(want), "-MOVED %s %s:%d\r\n", slot, dst->host, dst->port);
@@ -130,11 +142,15 @@ static void rdr_wait_owner(RdrNode *dst, const char *slot) {
             else if (&g_nodes[i] == dst ? is_redirect(r) : strcmp(r, want) != 0)
                 agreed = 0;
         }
+        long long epoch = agreed ? rdr_current_epoch(dst) : -1;
+        if (epoch < 0) agreed = 0;
+        for (int i = 0; i < g_nnodes && agreed; i++)
+            if (rdr_current_epoch(&g_nodes[i]) < epoch) agreed = 0;
         if (agreed) return;
         usleep(50000);
         if (tries % 20 == 0) rdr_claim(dst, slot);
     }
-    printf("  [NOTE] primaries still disagree on who owns slot %s\n", slot);
+    printf("  [NOTE] primaries still disagree on who owns slot %s, or on its config epoch\n", slot);
 }
 
 static void rdr_finish_migration(RdrNode *src, RdrNode *dst, const char *slot) {
