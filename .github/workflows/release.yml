@@ -2,9 +2,9 @@ name: Release
 
 # Pushing a tag vX.Y.Z (or vX.Y.Z-rcN for a pre-release) builds the
 # container image for linux/amd64 and linux/arm64 and the RPM and DEB packages,
-# and tests them. If all pass, it publishes the image to ghcr.io/<owner>/<repo>
-# as a single multi-arch image, and creates the GitHub release with the packages
-# and generated release notes.
+# and tests them. If all pass, it tags the image in ghcr.io/<owner>/<repo> as a
+# single multi-arch image, and creates the GitHub release with the packages and
+# generated release notes.
 #
 #   vX.Y.Z     -> :X.Y.Z, :X.Y and :latest
 #   vX.Y.Z-rcN -> :X.Y.Z-rcN only (marked as a pre-release)
@@ -144,11 +144,13 @@ jobs:
           name: digests-${{ steps.prep.outputs.pair }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
+          # A re-run replaces what an earlier attempt uploaded.
+          overwrite: true
           # As long as the packages, for a re-run of failed jobs.
           retention-days: 7
 
-  # Waits for the packages: if one fails, neither the image nor the release of
-  # this version is published.
+  # Waits for the packages: if one fails, the image gets no tag and there is no
+  # release of this version.
   publish:
     name: Publish multi-arch image
     needs: [prepare, build, packages]
@@ -203,7 +205,12 @@ jobs:
             < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           while read -r annotation; do args+=(--annotation "$annotation"); done \
             < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          for digest in *; do args+=("${IMAGE}@sha256:${digest}"); done
+          digests=(*)
+          if [[ ${#digests[@]} -ne 2 ]]; then
+            echo "::error::Expected the digests of 2 architectures, got ${#digests[@]}."
+            exit 1
+          fi
+          for digest in "${digests[@]}"; do args+=("${IMAGE}@sha256:${digest}"); done
           docker buildx imagetools create "${args[@]}"
 
       - name: Inspect image

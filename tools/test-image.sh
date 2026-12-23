@@ -9,6 +9,8 @@ set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 <image>" >&2; exit 2; }
 image=$1
 backend_image=valkey/valkey:9.2.0
+# Not the default port: it shows that the proxy reads the mounted file.
+port=7788
 
 name=valkey-proxy-image-test-$$-$RANDOM
 label=valkey-proxy-image-test=$name
@@ -32,6 +34,8 @@ fail() {
     echo "FAILED  $*" >&2
     echo "--- log of the proxy" >&2
     docker logs --tail 40 "$proxy" >&2 || true
+    echo "--- log of the backend" >&2
+    docker logs --tail 20 "$backend" >&2 || true
     exit 1
 }
 # is <what> <actual> <expected>
@@ -54,7 +58,7 @@ backend_answers() { [ "$(cli PING)" = PONG ]; }
 cluster_is_up() { [[ $(cli CLUSTER INFO) == *cluster_state:ok* ]]; }
 proxy_answers() {
     [ "$(docker inspect -f '{{.State.Running}}' "$proxy")" = true ] || fail "the proxy has exited"
-    [ "$(cli -p 7777 PING)" = PONG ]
+    [ "$(cli -p "$port" PING)" = PONG ]
 }
 
 docker run -d --name "$backend" --label "$label" "$backend_image" \
@@ -63,11 +67,11 @@ wait_for 30 backend_answers || fail "the backend does not answer"
 is "cluster slots" "$(cli CLUSTER ADDSLOTSRANGE 0 16383)" OK
 wait_for 30 cluster_is_up || fail "the cluster is not up"
 
-cat >"$dir/proxy.conf" <<'EOF'
+cat >"$dir/proxy.conf" <<EOF
 server-ip 127.0.0.1
 server-port 6379
 bind 127.0.0.1
-port 7777
+port $port
 EOF
 chmod 755 "$dir"
 chmod 644 "$dir/proxy.conf"
@@ -76,9 +80,9 @@ docker run -d --name "$proxy" --label "$label" --network "container:$backend" \
     -v "$dir/proxy.conf:/proxy.conf:ro" "$image" >/dev/null || fail "the image does not start"
 wait_for 30 proxy_answers || fail "no PONG from the proxy within 30s"
 
-is "SET through the proxy" "$(cli -p 7777 SET image-test works)" OK
-is "GET through the proxy" "$(cli -p 7777 GET image-test)" works
+is "SET through the proxy" "$(cli -p "$port" SET image-test works)" OK
+is "GET through the proxy" "$(cli -p "$port" GET image-test)" works
 is "the key is in the cluster" "$(cli GET image-test)" works
 
-docker stop --time 10 "$proxy" >/dev/null
+docker stop -t 10 "$proxy" >/dev/null
 is "exit status after docker stop" "$(docker inspect -f '{{.State.ExitCode}}' "$proxy")" 0
