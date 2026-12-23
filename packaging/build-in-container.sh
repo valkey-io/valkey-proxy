@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Runs as root inside the build container; started by build.sh, which mounts on
-# /input the source tarball with the stamped spec (RPM) or debian/ directory
-# (DEB), this directory on /packaging and the output directory on /output.
+# Run by build.sh inside the build container.
 set -euo pipefail
 
-# Hand the packages back to the user who called build.sh, also on failure.
 trap 'chown -R "$HOST_UID:$HOST_GID" /output' EXIT
 
 install_rpm_build_deps() {
@@ -16,7 +13,6 @@ install_rpm_build_deps() {
     else
         packages+=(openssl-devel)
     fi
-    # Only what is missing, so that a prepared image needs no package mirror.
     for package in "${packages[@]}"; do
         rpm -q --whatprovides "$package" >/dev/null || missing+=("$package")
     done
@@ -52,7 +48,6 @@ build_deb() {
     tar -C "$work" -xzf "$work"/*.orig.tar.gz
     cp -r /input/debian "$work"/valkey-proxy-*/
     (cd "$work"/valkey-proxy-*/ && dpkg-buildpackage -us -uc)
-    # Binary and source packages, .buildinfo and .changes
     find "$work" -maxdepth 1 -type f -exec cp -t /output/ {} +
 }
 

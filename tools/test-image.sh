@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Runs a container image of the proxy the way the README does, with a mounted
-# proxy.conf, and checks that it serves a one-node cluster and stops cleanly.
+# Checks that a container image of the proxy serves a one-node cluster.
 #
 # Usage: tools/test-image.sh <image>
-# Needs bash and docker. Exits 0 only if every check passed.
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: $0 <image>" >&2; exit 2; }
 image=$1
 backend_image=valkey/valkey:9.2.0
-# Not the default port: it shows that the proxy reads the mounted file.
+# Not the default, to show that the proxy reads the mounted file.
 port=7788
 
 name=valkey-proxy-image-test-$$-$RANDOM
@@ -18,7 +16,6 @@ proxy=$name-proxy
 backend=$name-backend
 dir=$(mktemp -d)
 
-# Finds the containers by label, so that it removes only those of this run.
 cleanup() {
     local ids
     ids=$(docker ps -aq --filter "label=$label")
@@ -52,7 +49,7 @@ wait_for() {
         sleep 0.5
     done
 }
-# valkey-cli has no timeout of its own for a server that never replies.
+# valkey-cli has no timeout of its own.
 cli() { docker exec "$backend" timeout 5 valkey-cli "$@" 2>&1 || true; }
 backend_answers() { [ "$(cli PING)" = PONG ]; }
 cluster_is_up() { [[ $(cli CLUSTER INFO) == *cluster_state:ok* ]]; }
@@ -75,7 +72,6 @@ port $port
 EOF
 chmod 755 "$dir"
 chmod 644 "$dir/proxy.conf"
-# In the network of the backend, whose valkey-cli is the client.
 docker run -d --name "$proxy" --label "$label" --network "container:$backend" \
     -v "$dir/proxy.conf:/proxy.conf:ro" "$image" >/dev/null || fail "the image does not start"
 wait_for 30 proxy_answers || fail "no PONG from the proxy within 30s"

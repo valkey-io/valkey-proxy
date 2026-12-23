@@ -3,7 +3,7 @@ Description=Valkey Cluster proxy
 Documentation=man:valkey-proxy(1)
 After=network-online.target
 Wants=network-online.target
-# The proxy exits when the seed node is unreachable: keep retrying.
+# Keep retrying while the seed node is unreachable.
 StartLimitIntervalSec=0
 
 [Service]
@@ -17,10 +17,9 @@ LimitNOFILE=65536
 RuntimeDirectory=valkey-proxy
 LogsDirectory=valkey-proxy
 LogsDirectoryMode=0750
-# Writable: PROXY CONFIG SAVE replaces the config file.
 ProtectSystem=strict
+# For PROXY CONFIG SAVE
 ReadWritePaths=/etc/valkey-proxy
-# Hardening. An older systemd ignores, with a warning, what it does not know.
 CapabilityBoundingSet=
 PrivateTmp=true
 ProtectHome=true

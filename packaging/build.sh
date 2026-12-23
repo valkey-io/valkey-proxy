@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Builds the packages for one platform of platforms.json, in a container, from
-# the committed source (HEAD).
+# Builds the packages for one platform from the committed source (HEAD).
 #
 # Usage: packaging/build.sh <platform-id> [version]
 #   version   a tag version: 0.2.0 or 0.2.0-rc1
@@ -59,7 +58,6 @@ fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-# source_tarball <name>: HEAD, under valkey-proxy-<version>/
 source_tarball() {
     git -C "$repo" archive --format=tar.gz --prefix="valkey-proxy-$version/" \
         -o "$stage/$1" HEAD

@@ -39,7 +39,7 @@ jobs:
         id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
-          # The same versions as packaging/build.sh accepts.
+          # Keep in sync with packaging/build.sh.
           if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' <<< "$version"; then
             echo "::error::Tag '${GITHUB_REF_NAME}' is not a valid version. Use vX.Y.Z or vX.Y.Z-rcN."
             exit 1
@@ -144,13 +144,9 @@ jobs:
           name: digests-${{ steps.prep.outputs.pair }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          # A re-run replaces what an earlier attempt uploaded.
           overwrite: true
-          # As long as the packages, for a re-run of failed jobs.
           retention-days: 7
 
-  # Waits for the packages: if one fails, the image gets no tag and there is no
-  # release of this version.
   publish:
     name: Publish multi-arch image
     needs: [prepare, build, packages]
@@ -252,11 +248,8 @@ jobs:
       - name: Create release
         working-directory: ${{ runner.temp }}
         run: |
-          # A release that exists, e.g. one made by hand in the web interface,
-          # keeps its notes and state and only gets the files it lacks. All of
-          # them are uploaded then: rebuilt packages have other checksums.
-          # SHA256SUMS is deleted first and uploaded last: it marks a complete
-          # set, also after an upload that was interrupted.
+          # Rebuilt packages have other checksums, so replace all files if any
+          # is missing. SHA256SUMS goes last: it marks a complete set.
           if release="$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft,isPrerelease)"; then
             missing="$(comm -23 <(cd release && printf '%s\n' * | sort) \
               <(jq -r '.assets[] | select(.state == "uploaded").name' <<< "$release" | sort))"
@@ -299,8 +292,6 @@ jobs:
             flags+=(--prerelease)
           fi
           # The generated "What's Changed" notes are appended after notes.md.
-          # Given files, gh makes a draft, uploads them and only then publishes
-          # it; if an upload fails, it deletes the draft.
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \

@@ -1,15 +1,13 @@
-# Version and git_sha1 are placeholders: packaging/build.sh stamps them, so
-# that a rebuild of the source RPM keeps the commit id in the binary.
+# git_sha1 and Version are set by packaging/build.sh.
 %global git_sha1 00000000
 
-# Fedora, EL and Amazon Linux harden through their default flags; openSUSE
-# needs PIE and BIND_NOW spelled out.
+# Not in openSUSE's default flags
 %if 0%{?suse_version}
 %global pie_cflags -fPIE
 %global pie_ldflags -pie -Wl,-z,relro,-z,now
 %endif
 
-# The same settings for every make call: make rebuilds if they differ.
+# make rebuilds if these differ between calls.
 %global make_flags \\\
     POOL_CC="%{__cc}" \\\
     CPPFLAGS= \\\
@@ -18,7 +16,6 @@
     PREFIX=%{_prefix} \\\
     BINDIR=%{_bindir} \\\
     MANDIR=%{_mandir}
-# There is no .git in the tarball; tools/mkreleasehdr.sh runs on every make.
 %global git_env export PROXY_GIT_SHA1=%{git_sha1} PROXY_GIT_DIRTY=0
 
 Name:           valkey-proxy
@@ -130,11 +127,10 @@ exit 0
 %else
 %{_sysusersdir}/%{name}.conf
 %endif
-# Group-writable for PROXY CONFIG SAVE. Not sticky: with fs.protected_regular,
-# root couldn't edit the service-owned proxy.conf in place.
+# Group-writable for PROXY CONFIG SAVE. Not sticky: fs.protected_regular would
+# keep root from editing proxy.conf in place.
 %dir %attr(0770,root,%{name}) %{_sysconfdir}/%{name}
 %config(noreplace) %attr(0640,%{name},%{name}) %{_sysconfdir}/%{name}/proxy.conf
-# Made by systemd when the service starts, with the same owner and mode.
 %ghost %dir %attr(0750,%{name},%{name}) %{_localstatedir}/log/%{name}
 
 %changelog

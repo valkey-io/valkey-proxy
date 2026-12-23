@@ -1,8 +1,6 @@
 #!/bin/sh
 # Usage: gen-conf.sh <in> <out>
-# Turns the sample proxy.conf into the packaged one: loopback addresses and the
-# unix socket under /run/valkey-proxy. Fails if any of the three settings is no
-# longer where this script expects it.
+# Turns the sample proxy.conf into the packaged one.
 set -eu
 
 [ $# -eq 2 ] || { echo "usage: $0 <in> <out>" >&2; exit 2; }

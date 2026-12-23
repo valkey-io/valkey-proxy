@@ -1,9 +1,8 @@
 POOL_CC      = gcc
 POOL_CFLAGS  = -O2 -Wall -Wextra -Isrc -pthread
 POOL_LDFLAGS = -pthread
-# CPPFLAGS, CFLAGS and LDFLAGS (e.g. from a package build) are added after the
-# built-in flags; CFLAGS is also passed to the link, for LTO. EXTRA_CFLAGS comes
-# last and only affects compiling, e.g. make EXTRA_CFLAGS=-Werror (used by CI).
+# Extra compiler flags, e.g. make EXTRA_CFLAGS=-Werror (used by CI)
+# CPPFLAGS, CFLAGS and LDFLAGS are used too; CFLAGS also for the link, for LTO.
 
 # Sanitizer builds for memory-leak / memory-error testing:
 #   make SANITIZER=address    ASan + LeakSanitizer (leaks, use-after-free, overflows)
@@ -54,7 +53,7 @@ POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 # are never linked together.
 BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS) \
     CPPFLAGS=$(CPPFLAGS) CFLAGS=$(CFLAGS) LDFLAGS=$(LDFLAGS)
-# Flags may contain single quotes (-DX='"y"'): escape them for the shell.
+# Escape single quotes for the shell.
 BUILD_SETTINGS := $(subst ','\'',$(BUILD_SETTINGS))
 settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
     printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
@@ -83,7 +82,6 @@ $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 # ── install ──────────────────────────────────────────────────────────────
 # Usage: make install [DESTDIR=<staging dir>] [PREFIX=/usr/local]
 # Pass the same build flags (CFLAGS, NO_TLS, ...) as to make, or it rebuilds.
-# It also rebuilds release.c if git can't read the repository, e.g. as another user.
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man

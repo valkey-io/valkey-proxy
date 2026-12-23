@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# Collects the files of a GitHub release from the packages that packages.yml
-# built, and writes their SHA256SUMS.
+# Collects the files of a GitHub release and writes their SHA256SUMS.
 #
 # Usage: packaging/collect-release.sh <artifacts-dir> <output-dir>
-#   artifacts-dir   one directory packages-<platform-id>-<arch> per platform of
-#                   platforms.json and architecture (x86_64, aarch64)
-#   output-dir      created if missing; must be empty
-# Takes the main package of each, and one source RPM: that of el9 or, without el9
-# in platforms.json, of the first RPM platform there. Debug packages, the other
-# source packages and build records are left out.
+#   artifacts-dir   contains packages-<platform-id>-<arch>/
+#   output-dir      must be empty
 set -euo pipefail
 
 die() {
@@ -34,15 +29,14 @@ error() {
     errors=$((errors + 1))
 }
 
-# collect <artifact> <file name pattern>: copies the one file that matches.
+# collect <artifact> <file name pattern>
 collect() {
     local dir=$artifacts/$1 files name
     [ -d "$dir" ] || { error "missing artifact $1"; return; }
     # shellcheck disable=SC2206 # the pattern has to expand
     files=("$dir"/$2)
     [ ${#files[@]} -eq 1 ] || { error "$1: ${#files[@]} files match $2, expected 1"; return; }
-    # GitHub replaces "~" in the names of release files with ".": do it first,
-    # so that SHA256SUMS has the names that users download.
+    # GitHub does this to release files; SHA256SUMS needs the final names.
     name=${files[0]##*/}
     name=${name//\~/.}
     [ ! -e "$output/$name" ] || { error "$1: duplicate file name $name"; return; }
@@ -61,7 +55,6 @@ while read -r id format; do
         esac
     done
 done <<<"$list"
-# Both architectures build the same source RPM: take one.
 source_id=$(jq -r 'map(select(.format == "rpm").id) | if index("el9") then "el9" else first end' "$platforms")
 collect "packages-$source_id-x86_64" "valkey-proxy-[0-9]*.src.rpm"
 

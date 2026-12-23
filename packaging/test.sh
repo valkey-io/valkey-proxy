@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
-# Installs the package that build.sh made for a platform in a container that
-# runs systemd, and checks the service against a one-node cluster.
+# Tests the package of a platform in a container that runs systemd.
 #
 # Usage: packaging/test.sh <platform-id> [image]
-#   image   one container image; default: every test_images entry of the platform
-# Prints one line per check. Exits 0 only if every check passed on every image.
-#
-# Needs bash, docker and jq. The first run on an image installs systemd and the
-# test tools in it, and keeps the result as valkey-proxy-test:<id>-<image>-<hash
-# of the install script>. To pick up a newer base image or to free the space,
-# remove them:
-#   docker rmi $(docker images -q valkey-proxy-test)
+#   image   default: every test_images entry of the platform
+# Prepared images are kept as valkey-proxy-test:*, see README.md.
 set -euo pipefail
 
 usage() {
@@ -42,7 +35,6 @@ fi
 
 packages=$packaging/../build/packages/$platform_id
 shopt -s nullglob
-# Not the source, debuginfo and dbgsym packages
 case $format in
 rpm) found=("$packages"/valkey-proxy-[0-9]*[!c].rpm) ;;
 deb) found=("$packages"/valkey-proxy_*.deb) ;;
@@ -56,10 +48,8 @@ backend_image=valkey/valkey:9.2.0
 conf=/etc/valkey-proxy/proxy.conf
 socket=/run/valkey-proxy/valkey-proxy.sock
 limits=(--cpus 2 --memory 2g)
-# The containers of the image under test
 box=valkey-proxy-test-$$-$RANDOM$RANDOM
 backend=$box-backend
-# Marks what this run creates; cleanup goes by it, not by name.
 label=valkey-proxy-test.run
 
 cleanup() {
@@ -70,10 +60,7 @@ cleanup() {
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# --- Containers --------------------------------------------------------------
-
-# Runs in the container. Besides systemd and the tools of the checks it installs
-# what the package depends on, because the test container has no network.
+# Includes the dependencies of the package: the test container has no network.
 # shellcheck disable=SC2016 # expanded in the container
 prepare_script='
 set -e
@@ -81,20 +68,18 @@ if command -v zypper >/dev/null; then
     zypper --non-interactive install --no-recommends \
         systemd iproute2 socat util-linux libopenssl3 shadow
 elif command -v dnf >/dev/null; then
-    # Weak dependencies would only make the image bigger.
     dnf install -y --setopt=install_weak_deps=False \
         systemd iproute socat util-linux openssl-libs shadow-utils
 else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends systemd iproute2 socat adduser openssl
-    # In a container image this file keeps packages from (re)starting services.
+    # It keeps packages from restarting services.
     rm -f /usr/sbin/policy-rc.d
 fi'
 prepare_hash=$(sha256sum <<<"$prepare_script")
 prepare_hash=${prepare_hash:0:8}
 
-# Makes $test_image from $image, unless it is there.
 prepare_image() {
     if docker image inspect "$test_image" >/dev/null 2>&1; then return; fi
     docker run --name "$box" --label "$label=$box" "${limits[@]}" "$image" \
@@ -103,11 +88,8 @@ prepare_image() {
     cleanup
 }
 
-# systemd without --privileged: it needs CAP_SYS_ADMIN and a writable cgroup
-# tree, and AppArmor's default profile denies the mounts that the sandbox of the
-# unit is made of. /proc/sys and /sys stay read-only, so that nothing in the
-# container can change a setting of the host. The remount affects only the
-# container's own view of its own cgroup.
+# Not --privileged: /proc/sys and /sys stay read-only, so that the container
+# can't change settings of the host. AppArmor would deny the unit's sandbox.
 # shellcheck disable=SC2016
 start_box() {
     docker run -d --name "$box" --label "$label=$box" "${limits[@]}" --network none \
@@ -133,13 +115,10 @@ start_backend() {
 backend_answers() { [ "$(backend_cli PING 2>&1)" = PONG ]; }
 
 in_box() { docker exec "$box" "$@"; }
-# valkey-cli has no timeout of its own: without one, a server that accepts but
-# never answers would hang the test.
+# valkey-cli has no timeout of its own.
 backend_cli() { docker exec "$backend" timeout 5 valkey-cli "$@"; }
 proxy_cli() { backend_cli -p 7777 "$@"; }
 proxy_admin_cli() { proxy_cli --user ops --pass ops-password --no-auth-warning "$@"; }
-
-# --- Helpers of the checks ---------------------------------------------------
 
 fail() {
     echo "FAILED: $*"
@@ -178,8 +157,7 @@ install_package() {
     deb) in_box dpkg -i "$package" ;;
     esac
 }
-# Stands in for an upgrade: it runs the same scriptlets. (On EL 8 "rpm -U
-# --replacepkgs" does not: it skips %postun.)
+# Runs the scriptlets of an upgrade. On EL 8 "rpm -U --replacepkgs" skips %postun.
 reinstall_package() {
     case $format in
     rpm) in_box rpm --reinstall "$package" ;;
@@ -187,8 +165,7 @@ reinstall_package() {
     esac
 }
 
-# --- Checks ------------------------------------------------------------------
-# Each runs in a subshell with set -e; they build on each other.
+# The checks build on each other.
 
 check_install() {
     install_package
@@ -197,8 +174,7 @@ check_install() {
     is "is-active" "$(in_box systemctl is-active valkey-proxy)" inactive
     is "${conf%/*}" "$(owner_mode "${conf%/*}")" "root:valkey-proxy 770"
     is "$conf" "$(owner_mode "$conf")" "valkey-proxy:valkey-proxy 640"
-    # Appends nothing, but opens the file with O_CREAT as editors do. In a sticky
-    # directory fs.protected_regular denies that; the shell's >> would hide it.
+    # tee opens with O_CREAT, as editors do; the shell's >> would hide a failure.
     in_box tee -a "$conf" </dev/null || fail "root cannot edit $conf"
 }
 
@@ -214,7 +190,6 @@ check_serving() {
     is "SET" "$(proxy_cli SET k v)" OK
     is "GET" "$(proxy_cli GET k)" v
 
-    # The images may run other servers: look at the sockets of the service user.
     local listeners uid address rest
     listeners=$(in_box ss -Hltne)
     uid=$(in_box id -u valkey-proxy)
@@ -240,7 +215,7 @@ check_sandbox() {
     append_to_conf "proxy-config-admin-users ops"
     is "ACL" "$(backend_cli ACL SETUSER ops on '>ops-password' '~*' '&*' +@all)" OK
     restart_service
-    # The service user may write here, only the sandbox denies it.
+    # Only the sandbox denies this write.
     in_box install -d -o valkey-proxy /usr/local/writable
     in_box runuser -u valkey-proxy -- touch /usr/local/writable/probe
     contains "write outside of the sandbox" \
@@ -255,7 +230,6 @@ check_config_save() {
     restart_service
     is "log-level after a restart" "$(proxy_admin_cli PROXY CONFIG GET log-level)" \
         $'log-level\ndebug'
-    # Else debug lines would fill the journal excerpt of a later failure.
     is "CONFIG SET" "$(proxy_admin_cli PROXY CONFIG SET log-level info)" OK
     is "CONFIG SAVE" "$(proxy_admin_cli PROXY CONFIG SAVE)" OK
 }
@@ -270,7 +244,6 @@ check_unix_socket() {
 is_restarted() {
     local pid
     pid=$(property MainPID)
-    # Not empty, as after a failed docker exec, and not 0
     [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$1" ]
 }
 check_reinstall_running() {
@@ -278,7 +251,7 @@ check_reinstall_running() {
     pid=$(property MainPID)
     checksum=$(in_box sha256sum "$conf")
     reinstall_package
-    # With newer RPM macros the restart may come after the transaction.
+    # The restart may come after the RPM transaction.
     wait_for 30 is_restarted "$pid" || fail "not restarted"
     wait_until_serving 20
     is_restarted "$pid" || fail "the old process answers"
@@ -290,7 +263,7 @@ check_reinstall_running() {
 check_reinstall_stopped() {
     in_box systemctl stop valkey-proxy
     reinstall_package
-    sleep 5 # for a restart after the transaction
+    sleep 5 # as above
     is "is-active" "$(in_box systemctl is-active valkey-proxy)" inactive
     is "MainPID" "$(property MainPID)" 0
     is_disabled
@@ -309,20 +282,18 @@ check_remove() {
     in_box test ! -e "/proc/$pid" || fail "the proxy still runs"
     in_box test ! -e /usr/bin/valkey-proxy || fail "the binary is still there"
     in_box test ! -e "$unit" || fail "the unit is still there"
-    # Only the package's units: rsyslog or logind may fail in a container.
+    # Other units may fail in a container.
     is "failed units" "$(in_box systemctl list-units --failed --no-legend 'valkey-proxy*')" ""
     if [ "$format" = rpm ]; then
         is "unit" "$(property LoadState)" not-found
         return
     fi
     in_box dpkg -P valkey-proxy
-    # Not before the purge: Ubuntu 22.04's debhelper masks a removed unit.
+    # After the purge: Ubuntu 22.04's debhelper masks a removed unit.
     is "unit" "$(property LoadState)" not-found
     in_box test ! -e "${conf%/*}" || fail "purge leaves ${conf%/*}"
 }
 
-# The service user can replace proxy.conf with a symlink. dpkg follows it on
-# purge, as root, unless the package deletes it first.
 check_purge_symlink() {
     local target=/root/symlink-target steps step
     for steps in "-P" "-r -P"; do
@@ -335,8 +306,6 @@ check_purge_symlink() {
     done
 }
 
-# Nor may postinst change the target's owner and mode, which it sets on
-# proxy.conf if there is no override for it.
 check_install_symlink() {
     local target=/root/symlink-target
     install_package
@@ -348,8 +317,6 @@ check_install_symlink() {
     is "symlink target" "$(in_box cat "$target")" secret
 }
 
-# --- Run ---------------------------------------------------------------------
-
 diagnose() {
     in_box systemctl status --no-pager --full --lines 0 valkey-proxy
     in_box journalctl --no-pager -n 40 -u valkey-proxy
@@ -357,8 +324,7 @@ diagnose() {
 }
 
 # run_check <image> <name> <function>; sets failed.
-# Call it, and what calls it, outside of any condition (if, &&, ||): there bash
-# ignores set -e, also in the subshell of the check.
+# Don't call it in a condition (if, &&, ||): bash would ignore set -e in the check.
 run_check() {
     local rc
     set +e
@@ -392,7 +358,6 @@ checks=(
     "7 reinstall with a symlinked proxy.conf" check_install_symlink
 )
 
-# Stops at the first failed check: the later ones build on it.
 test_image() {
     local i failed=0
     test_image=valkey-proxy-test:$platform_id-${1//[\/:]/-}-$prepare_hash

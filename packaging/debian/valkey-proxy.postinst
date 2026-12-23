@@ -6,8 +6,7 @@ USER="valkey-proxy"
 CONFDIR="/etc/valkey-proxy"
 
 # add_override <owner> <group> <mode> <path>
-# An override that is already there, e.g. the admin's own, is left alone.
-# --update follows a symlink, which the service user could have planted.
+# --update would follow a symlink planted by the service user.
 add_override() {
 	if dpkg-statoverride --list "$4" >/dev/null 2>&1
 	then
@@ -23,12 +22,10 @@ add_override() {
 
 if [ "$1" = "configure" ]
 then
-	# Does nothing if the user is already there.
 	adduser --system --group --quiet --home / --no-create-home \
 		--gecos "Valkey Cluster proxy" "$USER"
-	# Group-writable for PROXY CONFIG SAVE. Not sticky: with
-	# fs.protected_regular, root couldn't edit the service-owned proxy.conf
-	# in place.
+	# Group-writable for PROXY CONFIG SAVE. Not sticky: fs.protected_regular
+	# would keep root from editing proxy.conf in place.
 	add_override root "$USER" 770 "$CONFDIR"
 	add_override "$USER" "$USER" 640 "$CONFDIR/proxy.conf"
 fi

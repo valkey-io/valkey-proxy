@@ -1,8 +1,6 @@
 name: Image
 
-# Builds the container image on a native x86_64 and ARM runner and tests it,
-# without publishing it. release.yml builds and publishes the image of a tag,
-# with the same test.
+# Builds and tests the container image, without publishing it.
 
 on:
   workflow_dispatch:
@@ -20,8 +18,6 @@ on:
   pull_request:
     paths: *paths
 
-# A new commit on a PR cancels the run still going for its previous commit.
-# Pushes to main get one group per commit, so they are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
