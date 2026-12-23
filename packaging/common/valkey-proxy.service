@@ -1,0 +1,40 @@
+[Unit]
+Description=Valkey Cluster proxy
+Documentation=man:valkey-proxy(1)
+After=network-online.target
+Wants=network-online.target
+# Keep retrying while the seed node is unreachable.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=valkey-proxy
+Group=valkey-proxy
+ExecStart=/usr/bin/valkey-proxy /etc/valkey-proxy/proxy.conf
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+RuntimeDirectory=valkey-proxy
+LogsDirectory=valkey-proxy
+LogsDirectoryMode=0750
+ProtectSystem=strict
+# For PROXY CONFIG SAVE
+ReadWritePaths=/etc/valkey-proxy
+CapabilityBoundingSet=
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictRealtime=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

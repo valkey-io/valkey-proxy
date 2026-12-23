@@ -1,0 +1,79 @@
+.TH VALKEY\-PROXY 1 "" "valkey\-proxy" "User Commands"
+.SH NAME
+valkey\-proxy \- proxy for Valkey Cluster
+.SH SYNOPSIS
+.B valkey\-proxy
+.RI [ config\-file ]
+.br
+.B valkey\-proxy
+.BR \-v " | " \-\-version
+.br
+.B valkey\-proxy
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B valkey\-proxy
+accepts client connections and routes each command to the Valkey Cluster
+shard that holds its key.
+It follows MOVED and ASK redirects itself and splits multi\-key commands
+across nodes.
+.PP
+All settings are read from
+.IR config\-file ,
+which defaults to
+.I ./proxy.conf
+in the current directory.
+At startup the proxy discovers the cluster topology from the node named by
+.B server\-ip
+and
+.BR server\-port ,
+and then listens on
+.B bind
+and
+.BR port ,
+and on a Unix socket when
+.B unix\-socket
+is set.
+It runs in the foreground and logs to standard error, or to a file when
+.B log\-path
+is set.
+It exits with status 1 if it cannot start.
+.SH OPTIONS
+.TP
+.BR \-v ", " \-\-version
+Print the version and build information, then exit.
+.TP
+.BR \-h ", " \-\-help
+Print a usage summary to standard error, then exit with status 1.
+.PP
+An option is recognized only as the first argument.
+.SH FILES
+.TP
+.I ./proxy.conf
+Configuration file read when none is given.
+.TP
+.I /etc/valkey\-proxy/proxy.conf
+Configuration file used by the distribution packages.
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+Stop the proxy: close the listeners, remove the Unix socket, if any, and exit
+with status 0.
+Requests in flight are not waited for.
+A
+.B SIGINT
+received while the proxy is already stopping makes it exit at once with
+status 1.
+.PP
+No signal reloads the configuration; restart the proxy after editing the file.
+Some settings can be changed at run time with the
+.B PROXY CONFIG SET
+command, by a user listed in
+.BR proxy\-config\-admin\-users .
+.SH SEE ALSO
+.BR valkey\-cli (1),
+.BR valkey\-server (1)
+.PP
+The comments in the sample
+.I proxy.conf
+describe every setting.
+Project home: https://github.com/valkey\-io/valkey\-proxy

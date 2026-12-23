@@ -1,0 +1,102 @@
+name: Packages
+
+# Builds and tests the RPM and DEB packages, see packaging/README.md.
+# Also called by release.yml.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Tag version, like 0.2.0 or 0.2.0-rc1. Default is a snapshot version.
+        type: string
+        required: false
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'Makefile'
+      - 'src/**'
+      - 'proxy.conf'
+      - 'docs/valkey-proxy.1'
+      - 'tools/mkreleasehdr.sh'
+      - '.github/workflows/packages.yml'
+
+# Not github.workflow: in a called workflow that is the caller's name.
+concurrency:
+  group: packages-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  platforms:
+    name: List platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ids: ${{ steps.list.outputs.ids }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: List platforms
+        id: list
+        run: |
+          ids="$(jq -c 'map(.id)' packaging/platforms.json)"
+          echo "ids=${ids}" | tee -a "$GITHUB_OUTPUT"
+
+  package:
+    name: ${{ matrix.platform }} (${{ matrix.arch }})
+    needs: [platforms]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.platforms.outputs.ids) }}
+        arch: [x86_64, aarch64]
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build packages
+        id: build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: packaging/build.sh "$PLATFORM" ${VERSION:+"$VERSION"}
+
+      - name: Test package
+        run: packaging/test.sh "$PLATFORM"
+
+      - name: Upload packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.platform }}-${{ matrix.arch }}
+          path: build/packages/${{ matrix.platform }}/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  collect:
+    name: Collect release files
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: packages-*
+
+      - name: Collect release files
+        run: packaging/collect-release.sh "${RUNNER_TEMP}/artifacts" "${RUNNER_TEMP}/release"

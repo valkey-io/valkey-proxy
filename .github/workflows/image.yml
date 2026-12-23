@@ -1,0 +1,45 @@
+name: Image
+
+# Builds and tests the container image, without publishing it.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'Makefile'
+      - 'proxy.conf'
+      - 'src/**'
+      - 'tools/mkreleasehdr.sh'
+      - 'tools/test-image.sh'
+      - '.github/workflows/image.yml'
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build --tag valkey-proxy:test .
+
+      - name: Test image
+        run: tools/test-image.sh valkey-proxy:test

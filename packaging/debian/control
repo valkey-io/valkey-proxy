@@ -1,0 +1,16 @@
+Source: valkey-proxy
+Section: database
+Priority: optional
+Maintainer: lucasyonge <lucasyonge@gmail.com>
+Build-Depends: debhelper-compat (= 13), libssl-dev
+Standards-Version: 4.6.0
+Rules-Requires-Root: no
+Homepage: https://github.com/valkey-io/valkey-proxy
+
+Package: valkey-proxy
+Architecture: any
+Depends: adduser, ${shlibs:Depends}, ${misc:Depends}
+Description: Proxy for Valkey Cluster
+ valkey-proxy accepts client connections and routes each command to the Valkey
+ Cluster shard that holds its key, so that clients without cluster support can
+ use the cluster.

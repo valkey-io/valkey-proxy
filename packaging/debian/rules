@@ -1,0 +1,33 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+DPKG_EXPORT_BUILDFLAGS = 1
+include /usr/share/dpkg/buildflags.mk
+include /usr/share/dpkg/buildtools.mk
+
+# Written by packaging/build.sh: the tarball has no .git.
+export PROXY_GIT_SHA1 := $(shell cat debian/git-sha1)
+export PROXY_GIT_DIRTY := 0
+
+# make rebuilds if these differ between calls.
+make_flags = POOL_CC="$(CC)" CPPFLAGS="$(CPPFLAGS)" CFLAGS="$(CFLAGS)" \
+	LDFLAGS="$(LDFLAGS)" PREFIX=/usr
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	dh_auto_build -- $(make_flags)
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) $(make_flags) test-config test-log test-platform-cond
+endif
+
+override_dh_auto_install:
+	dh_auto_install -- $(make_flags)
+	install -d debian/valkey-proxy/etc/valkey-proxy
+	sh debian/gen-conf.sh proxy.conf debian/valkey-proxy/etc/valkey-proxy/proxy.conf
+
+# --no-start alone would leave a running service stopped after an upgrade.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade

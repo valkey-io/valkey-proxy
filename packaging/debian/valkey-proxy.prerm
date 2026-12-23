@@ -1,0 +1,13 @@
+#!/bin/sh
+
+set -eu
+
+# With --no-start, dh_installsystemd adds no stop on removal.
+if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = remove ] && [ -d /run/systemd/system ]
+then
+	deb-systemd-invoke stop valkey-proxy.service >/dev/null || true
+fi
+
+#DEBHELPER#
+
+exit 0
