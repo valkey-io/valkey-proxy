@@ -239,9 +239,10 @@ void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why) {
     ClientConn *cl = conn->waiting_client;
     {
         const ClusterNode *nd = pool_node(w, conn->pool);
-        LOG_WARN(LC_PROXY, "[worker %d] client=%s: user %.*s's connection to %s:%d failed (%s), failing %d sub-request(s)",
-                 w->thread_id, cl ? cl->addr : "?", cl ? cl->acl_userlen : 1, cl ? cl->acl_user : "?", nd->ip,
-                 nd->port, why, conn->acl_q_len);
+        LOG_WARN(LC_PROXY,
+                 "[worker %d] client=%s: user %.*s's connection to %s:%d failed (%s), failing %d sub-request(s)",
+                 w->thread_id, cl ? cl->addr : "?", cl ? cl->acl_userlen : 1, cl ? cl->acl_user : "?", nd->ip, nd->port,
+                 why, conn->acl_q_len);
     }
     AclQEntry *q = conn->acl_q;
     int head = conn->acl_q_head, n = conn->acl_q_len, cap = conn->acl_q_cap;
@@ -529,7 +530,7 @@ void handle_acl_help_readable(Worker *w, PoolConn *conn) {
             conn->rbuf = tmp;
             conn->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             close_client(w, cl);
@@ -740,7 +741,7 @@ static void acl_fanout_readable(Worker *w, PoolConn *conn) {
             conn->rbuf = tmp;
             conn->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0 && errno == EAGAIN) break;
         if (n <= 0) {
             acl_fanout_conn_fail(w, conn, n == 0 ? "backend connection closed" : "backend connection error");
@@ -846,7 +847,7 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0 && errno == EAGAIN) return;
         if (n <= 0) {
             /* The probe's connection (e.g. closed by the backend while

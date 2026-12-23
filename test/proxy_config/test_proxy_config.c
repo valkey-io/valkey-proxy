@@ -319,7 +319,7 @@ void run_proxy_config_admin_tests(const char *host, int port, int *pass, int *fa
     CHECK(n > 0 && strstr(big, "\r\nserver-port\r\n") && strstr(big, "\r\nworker-thread-no\r\n") &&
               strstr(big, "\r\nmax-acl-connection\r\n") && strstr(big, "\r\nreported-modules\r\n"),
           "GET *: every setting, startup-only ones too", pass, fail);
-    CHECK(n > 0 && !strstr(big, "tls-key"), "GET *: never shows tls-key", pass, fail);
+    CHECK(n > 0 && !strstr(big, "tls-backend-key-file"), "GET *: never shows tls-backend-key-file", pass, fail);
     n = resp_send_raw_reply(fd, big, cap, 4, "PROXY", "CONFIG", "GET", "MAX-*-CONNECTION");
     /* The five pools' max-*-connection; max-connection has no second '-'. */
     CHECK(n > 0 && strncmp(big, "*10\r\n", 5) == 0 && strstr(big, "\r\nmax-normal-connection\r\n") &&

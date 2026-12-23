@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.os }}${{ matrix.no_tls && ', NO_TLS' || '' }})
+    name: build (${{ matrix.os }}${{ matrix.tls && ', TLS' || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -27,16 +27,15 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: ubuntu-latest
-            no_tls: true
+            tls: true
           - os: macos-latest
-            no_tls: true
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install dependencies
-        if: runner.os == 'Linux'
+        if: matrix.tls
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Build proxy
-        run: make -j4 EXTRA_CFLAGS=-Werror ${{ matrix.no_tls && 'NO_TLS=1' || '' }}
+        run: make -j4 EXTRA_CFLAGS=-Werror ${{ matrix.tls && 'BUILD_TLS=yes' || '' }}
       - name: Build test runner
         run: make -j4 test
       - name: Configuration tests (no cluster needed)
@@ -64,7 +63,7 @@ jobs:
       image: valkey/valkey-bundle:${{ matrix.valkey }}
     steps:
       - name: Install build dependencies
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make libssl-dev
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Build proxy and test runner
         run: make -j4 valkey-proxy run-test
@@ -113,6 +112,71 @@ jobs:
             build/ci/node-*/*.conf
           retention-days: 7
 
+  # The integration run again with TLS on both sides of the proxies
+  # (tools/ci/integration.sh TLS=1): the nodes also listen on a tls-port with
+  # tls-cluster yes and tls-auth-clients yes, and the proxies connect to it
+  # with a client certificate; run-test connects to the proxies over TLS
+  # (--tls-ca). run-test's own --cluster
+  # connections stay on the plain ports.
+  test-tls:
+    name: integration tests tls
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: valkey/valkey-bundle:9.2.0
+    env:
+      TLS: 1
+    steps:
+      - name: Install build dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make libssl-dev openssl
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Build proxy and test runner
+        run: make -j4 BUILD_TLS=yes valkey-proxy run-test
+      - name: Start Valkey cluster (3 primaries + 3 replicas, TLS)
+        id: cluster
+        run: tools/ci/integration.sh cluster
+      # One step per test group, each against freshly started proxies; each
+      # ends with its Passed / Failed counts. They all run once the cluster
+      # is up, whichever of them fails.
+      - name: "Step 1: default tests (base)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base
+      - name: "Step 2: --cluster tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test cluster
+      - name: "Step 3: --reported tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test reported
+      - name: "Step 4: replica tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test replica
+      - name: "Step 5: proxy-config tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test proxy-config
+      - name: "Step 6: default tests, backend-multiplexing off (base-nomux)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base-nomux
+      - name: Module tests (bloomfilter / json / search)
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test modules
+      - name: Test summary
+        if: always()
+        run: tools/ci/integration.sh summary
+      - name: Stop
+        if: always()
+        run: tools/ci/integration.sh stop
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: integration-logs-tls
+          path: |
+            build/ci/*.log
+            build/ci/*.conf
+            build/ci/node-*/valkey.log
+            build/ci/node-*/*.conf
+          retention-days: 7
+
   # Same integration run with the proxies built with AddressSanitizer +
   # LeakSanitizer (make SANITIZER=address): fails on any memory leak or
   # memory error the proxies hit while serving the suites. Leaks are
@@ -127,7 +191,7 @@ jobs:
       options: --cap-add=SYS_PTRACE
     steps:
       - name: Install build dependencies
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make libssl-dev
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Build proxy (SANITIZER=address) and test runner
         run: make -j4 SANITIZER=address valkey-proxy run-test
@@ -172,6 +236,72 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: sanitizer-logs
+          path: |
+            build/ci/*.log
+            build/ci/*.conf
+            build/ci/sanitizer/
+            build/ci/node-*/valkey.log
+          retention-days: 7
+
+  # test-sanitizer-address with TLS on both sides (see test-tls): covers
+  # the TLS paths (src/tls.c) for leaks and memory errors.
+  test-sanitizer-address-tls:
+    name: test-sanitizer-address-tls
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: valkey/valkey-bundle:9.2.0
+      # LeakSanitizer stops the process's threads with ptrace
+      options: --cap-add=SYS_PTRACE
+    env:
+      TLS: 1
+    steps:
+      - name: Install build dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev make libssl-dev openssl
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Build proxy (SANITIZER=address) and test runner
+        run: make -j4 BUILD_TLS=yes SANITIZER=address valkey-proxy run-test
+      - name: Start Valkey cluster (3 primaries + 3 replicas, TLS)
+        id: cluster
+        run: tools/ci/integration.sh cluster
+      # One step per test group, each against freshly started proxies; each
+      # ends with its Passed / Failed counts. They all run once the cluster
+      # is up, whichever of them fails.
+      - name: "Step 1: default tests (base)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base
+      - name: "Step 2: --cluster tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test cluster
+      - name: "Step 3: --reported tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test reported
+      - name: "Step 4: replica tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test replica
+      - name: "Step 5: proxy-config tests"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test proxy-config
+      - name: "Step 6: default tests, backend-multiplexing off (base-nomux)"
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test base-nomux
+      - name: Module tests (bloomfilter / json / search)
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh test modules
+      - name: Check for leaks and memory errors
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: tools/ci/integration.sh sanitizer
+      - name: Test summary
+        if: always()
+        run: tools/ci/integration.sh summary
+      - name: Stop
+        if: always()
+        run: tools/ci/integration.sh stop
+      - name: Upload logs and sanitizer reports
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: sanitizer-logs-tls
           path: |
             build/ci/*.log
             build/ci/*.conf

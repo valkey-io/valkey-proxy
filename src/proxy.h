@@ -338,6 +338,8 @@ struct ClientConn {
     /* 1 = the last read() of the socket hit EAGAIN, so nothing more is
      * waiting there until the next readable event. */
     int read_eagain;
+    /* 1 = TLS handshake still under way (see client_tls_handshake()). */
+    int tls_handshaking;
     int node_idx;
     /* -MOVED/-ASK redirects followed for the command in progress (see
      * redirect.c); asking_next = send ASKING ahead of it on the next
@@ -351,13 +353,18 @@ struct ClientConn {
     uint64_t wait_since_us; /* mono_us() when last parked in a wait_queue */
     char *wbuf;
     int wbuf_len, wbuf_off, wbuf_cap;
+    /* 1 = writing wbuf out was tried and stopped at a full socket. wbuf_off
+     * may still be 0: moved up by client_wbuf_append(), or over TLS, where
+     * the first record is then under way and must be retried as it is. */
+    int wbuf_started;
     /* Everything the subscription path sends (see pubsub.c): sub_conn
      * traffic, pushed messages included, and its local replies. Kept apart
      * from wbuf, which holds only the replies of other commands, so a RESP3
      * subscriber's message can arrive while such a command is in flight.
      * Written out before wbuf, except that a part-written wbuf is finished
      * first, and in batches ending at obuf_mark, so the two never interleave
-     * inside a frame. While obuf_len > 0 the fd is watched for writing. */
+     * inside a frame. While obuf_len > 0 the fd is watched for writing.
+     * Also takes what client_send_raw() couldn't write at once. */
     char *obuf;
     int obuf_len, obuf_off, obuf_mark, obuf_cap;
     char *pbuf;
@@ -442,15 +449,12 @@ struct ClientConn {
     /* Same, per replica (indexed like topo.replicas), for the commands that
      * also go to replicas: CONFIG and SCRIPT FLUSH / LOAD. */
     PoolConn *acl_replica_conns[MAX_REPLICAS];
-    int waiting_acl_help;           /* 1 = pending reply is an ACL HELP probe */
-    int waiting_admin_check;        /* ADMIN_CHECK_LIST / _KILL = pending reply
+    int waiting_acl_help;    /* 1 = pending reply is an ACL HELP probe */
+    int waiting_admin_check; /* ADMIN_CHECK_LIST / _KILL = pending reply
                                        is that command's admin check probe
                                        (see acl.c); 0 = none */
     /* ── RESP protocol version (see src/hello.c) ────────────────────────── */
     int resp; /* 2 or 3; set at accept() time, changed by HELLO */
-#ifdef USE_TLS
-    SSL *ssl;
-#endif
 };
 
 /* ── fan-out sub-request and context ───────────────────────────────── */
@@ -639,8 +643,14 @@ typedef struct {
     int proxy_port;
     int worker_thread_no, db;
     char unix_socket_path[256];
-    int tls_enabled;
-    char tls_cert[256], tls_key[256];
+    /* TLS (see src/tls.c), only settable in a BUILD_TLS=yes build. */
+    char tls_cert_file[256], tls_key_file[256];       /* shown to clients */
+    char tls_auth_clients[16];                        /* "yes" (default), "optional" or "no", as in Valkey */
+    char tls_ca_cert_file[256], tls_ca_cert_dir[256]; /* what clients' certificates are checked against */
+    int tls_backend_verify_peer;                      /* 1 (default) = check the node's certificate */
+    char tls_backend_ca_cert_file[256], tls_backend_ca_cert_dir[256];
+    char tls_backend_cert_file[256], tls_backend_key_file[256];
+    char tls_backend_server_name[254]; /* "" = check against the address dialed */
     int max_multikey_payload;
     int max_connection;
     /* Multiplexing (see src/mux.c): single-key and fan-out commands share
@@ -723,9 +733,6 @@ extern atomic_llong g_next_client_id;
 extern pthread_rwlock_t g_topology_lock;
 extern Worker g_workers[MAX_WORKERS];
 extern int g_tcp_fd, g_unix_fd;
-#ifdef USE_TLS
-extern SSL_CTX *g_ssl_ctx;
-#endif
 
 /* ── event mask helpers ─────────────────────────────────────────────── */
 void client_queue_buffered_input(Worker *w, ClientConn *client);
@@ -754,8 +761,29 @@ void set_nonblocking(int fd);
 int tcp_connect_timeout(const char *ip, int port, int timeout_ms);
 int create_tcp_listener(const char *ip, int port);
 int create_unix_listener(const char *path);
+
+/* ── client and backend I/O (see src/tls.c) ───────────────────────────
+ * Every client and backend fd is read, written and closed through these:
+ * TLS in a BUILD_TLS=yes build (but for Unix socket clients), plain
+ * read() / write() / close() otherwise. */
 #ifdef USE_TLS
-int init_tls(void);
+#define PROXY_TLS 1
+#else
+#define PROXY_TLS 0
+#endif
+ssize_t conn_read(int fd, void *buf, size_t len);
+ssize_t conn_write(int fd, const void *buf, size_t len);
+int conn_close(int fd);
+int conn_read_pending(int fd);
+int backend_idle_readable_ok(int fd);
+#ifdef USE_TLS
+int tls_init(void);
+int client_tls_start(int fd, const char *addr);
+int client_tls_accept(int fd, int *events, char *err, size_t cap);
+void client_tls_cert_info(char *serial, size_t cap, long long *expires);
+int backend_tls_handshake(int fd, const char *host, int port, int timeout_ms);
+void backend_tls_cert_info(char *client_serial, size_t client_cap, long long *client_expires, char *ca_serial,
+                           size_t ca_cap, long long *ca_expires);
 #endif
 
 /* Monotonic microseconds, for measuring how long clients wait on a pool. */
@@ -945,10 +973,13 @@ int cmd_resp3_pair_transform(const char *cmd);
 
 /* ── client helpers ─────────────────────────────────────────────────── */
 void client_send_error(Worker *w, ClientConn *client, const char *msg);
-void client_send_crossslot(ClientConn *client);
+void client_send_crossslot(Worker *w, ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed
  * replies if any are still owed). */
-void client_send_raw(ClientConn *client, const char *reply, int len);
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len);
+#ifdef USE_TLS
+void client_tls_handshake(Worker *w, ClientConn *client);
+#endif
 /* Appends data[0..len) to the client's subscription output (obuf, see
  * ClientConn) and arms it for writing. Returns -1 out of memory. */
 int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len);

@@ -7,10 +7,15 @@ A single-threaded, non-blocking proxy for Valkey/Redis Cluster written in C. It 
 Requires GCC and (optionally) OpenSSL for TLS support. Supported on Linux, macOS, and BSD.
 
 ```bash
-make            # build → produces ./valkey-proxy
-make NO_TLS=1   # build without TLS support
-make clean      # remove binary
+make                # build → produces ./valkey-proxy, plaintext on both sides
+make BUILD_TLS=yes  # TLS on both sides: client ↔ proxy and proxy ↔ nodes (needs OpenSSL, e.g. libssl-dev)
+make clean          # remove binary
 ```
+
+The build decides about TLS, not the config. A `BUILD_TLS=yes` proxy won't start without
+`tls-cert-file` / `tls-key-file` and drops plaintext clients; a plain build refuses to start if
+any `tls-*` option is set. Clients on `unix-socket` are never TLS. As on Valkey,
+clients must show a certificate signed by `tls-ca-cert-file` unless `tls-auth-clients` says otherwise.
 
 ### Memory-leak testing (sanitizer builds)
 
@@ -105,10 +110,16 @@ min-subscription-connection  0
 min-transaction-connection   0
 min-acl-connection           0
 
-# TLS (client ↔ proxy)
-tls-enabled  no
-# tls-cert  /etc/ssl/certs/proxy.crt
-# tls-key   /etc/ssl/private/proxy.key
+# TLS, only in a build made with BUILD_TLS=yes, which always uses it on both
+# sides. tls-cert-file, tls-key-file and, unless tls-auth-clients is no,
+# tls-ca-cert-file are then required; server-port is the nodes' tls-port.
+# tls-cert-file             /etc/valkey/certs/proxy.crt   # shown to clients
+# tls-key-file              /etc/valkey/certs/proxy.key
+# tls-auth-clients          yes                           # yes (default), optional or no
+# tls-ca-cert-file          /etc/valkey/certs/ca.crt      # checks the clients' certificates
+# tls-backend-ca-cert-file  /etc/valkey/certs/ca.crt
+# tls-backend-cert-file     /etc/valkey/certs/client.crt
+# tls-backend-key-file      /etc/valkey/certs/client.key
 
 # Unix domain socket (optional)
 # unix-socket  /tmp/valkey-proxy.sock
@@ -178,6 +189,8 @@ Example:
 | `-p=<port>` | proxy port (default `7777`) |
 | `--cluster=<host:port>` | **optional**, any *backend* cluster node (not the proxy) — enables the tests that need a real non-default ACL user, see below |
 | `--reported=<host:port>` | **optional**, a second proxy whose config sets `reported-version 8.0.2`, `reported-role replica` and `reported-modules search:10002,json`: checks that HELLO and INFO report the overrides (without it those tests SKIP) |
+| `--tls-ca=<file>` | connect to the proxies over TLS, checking their certificate against this CA; needed for a proxy built with `BUILD_TLS=yes`, and run-test must be built with it too (`make BUILD_TLS=yes test`). `--cluster` connections stay plaintext |
+| `--tls-cert=<file>` / `--tls-key=<file>` | client certificate to show the proxies, for `tls-auth-clients yes` (the default). The TLS tests expect that setting, and `optional` on the `--reported` proxy |
 | `--group=<group>[,<group>...]` | **optional**, run only these groups of the default suites (default: all), see [below](#test-groups---group-and-ci-steps) |
 | `--bloomfilter` / `--json` / `--search` | run that module suite |
 | `--string` / `--pubsub` | run only that suite |
@@ -205,6 +218,14 @@ counts:
 Step 6 (`base-nomux`) runs the `base` group again, on proxies started with
 `backend-multiplexing no`, so single-key and fan-out commands go over `POOL_NORMAL` connections
 instead of the shared ones. The module suites run after them, in a step of their own.
+
+The `integration tests tls` and `test-sanitizer-address-tls` jobs build with `BUILD_TLS=yes` and run the same steps with
+`TLS=1 tools/ci/integration.sh ...`: the nodes also listen on a `tls-port` (`TLS_BASE_PORT`,
+default `BASE_PORT + 100`) with `tls-cluster yes` and `tls-auth-clients yes`, using certificates
+the script makes with `openssl`; the proxies reach them with a client certificate, and run-test
+reaches the proxies over TLS (`--tls-ca`). run-test's own `--cluster` connections stay on the plain ports: a node reports the
+port of the connection's kind in `CLUSTER NODES` and `-MOVED` / `-ASK`, so the proxies only see
+the TLS ports.
 `tools/ci/integration.sh test <group>` (or `base-nomux`, `modules`) runs one step locally as CI does: it starts both proxies, runs the step, stops the
 proxies and prints `Step <group>: Passed: N, Failed: N, Skipped: N`; `tools/ci/integration.sh summary`
 prints the table of the steps run so far, which CI also adds to the job's summary page. Every step

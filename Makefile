@@ -25,8 +25,13 @@ POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
-# TLS support for client connections (disable with: make valkey-proxy NO_TLS=1)
-ifeq ($(NO_TLS),)
+# TLS, on both sides of the proxy: off by default (clients and backends in
+# plaintext), make BUILD_TLS=yes turns it on for both (needs the OpenSSL
+# headers and libraries). run-test built with it can test such a proxy.
+ifneq ($(filter-out yes no,$(BUILD_TLS)),)
+$(error BUILD_TLS must be yes or no)
+endif
+ifeq ($(BUILD_TLS),yes)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null || echo /usr)
 POOL_CFLAGS  += -DUSE_TLS -I$(OPENSSL_PREFIX)/include
 POOL_LDFLAGS += -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto
@@ -37,7 +42,7 @@ POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
               src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c src/redirect.c \
-              src/release.c src/platform_cond.c
+              src/release.c src/platform_cond.c src/tls.c
 BUILD_DIR   = build
 
 # build/release.h: git commit, dirty marker and build id (see src/release.c).
@@ -50,7 +55,7 @@ POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 # Rebuild everything when the build options change (e.g. switching between
 # a normal and a SANITIZER build), so objects built with different flags
 # are never linked together.
-BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
+BUILD_SETTINGS := SANITIZER=$(SANITIZER) BUILD_TLS=$(BUILD_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
 settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
     printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
     printf '%s\n' '$(BUILD_SETTINGS)' > $(BUILD_DIR)/.make-settings)
@@ -78,10 +83,14 @@ $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 # ── integration tests ────────────────────────────────────────────────────
 TEST_CC     = gcc
 TEST_CFLAGS = -O0 -g -Wall -Wextra -Itest -pthread
+ifeq ($(BUILD_TLS),yes)
+TEST_TLS_CFLAGS  = -DUSE_TLS -I$(OPENSSL_PREFIX)/include
+TEST_TLS_LDFLAGS = -L$(OPENSSL_PREFIX)/lib -lssl -lcrypto
+endif
 
-TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitmap/test_bitmap.c \
+TEST_SRCS = test/run-test.c test/tls_client.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitmap/test_bitmap.c \
             test/blocking/test_blocking.c \
-            test/general/test_general.c test/general/test_reported.c test/general/test_split_cmd.c test/hash/test_hash.c \
+            test/general/test_general.c test/general/test_reported.c test/general/test_split_cmd.c test/general/test_client_io.c test/hash/test_hash.c \
             test/geospatial/test_geospatial.c \
             test/hyperloglog/test_hyperloglog.c \
             test/list/test_list.c \
@@ -102,14 +111,14 @@ TEST_SRCS = test/run-test.c test/acl/test_acl.c test/acl/acl_fixture.c test/bitm
 
 TEST_OBJS = $(TEST_SRCS:%.c=$(BUILD_DIR)/%.o)
 
-run-test: $(TEST_OBJS)
+run-test: $(TEST_OBJS) $(BUILD_DIR)/.make-settings
 	@echo "    LINK $@"
-	$(Q)$(TEST_CC) $(TEST_CFLAGS) -o $@ $(TEST_OBJS)
+	$(Q)$(TEST_CC) $(TEST_CFLAGS) -o $@ $(TEST_OBJS) $(TEST_TLS_LDFLAGS)
 
-$(TEST_OBJS): $(BUILD_DIR)/%.o: %.c
+$(TEST_OBJS): $(BUILD_DIR)/%.o: %.c $(BUILD_DIR)/.make-settings
 	@mkdir -p $(dir $@)
 	@echo "    CC   $<"
-	$(Q)$(TEST_CC) $(TEST_CFLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(TEST_CC) $(TEST_CFLAGS) $(TEST_TLS_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(TEST_OBJS:.o=.d)
 

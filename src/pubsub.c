@@ -299,7 +299,7 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) break;
             close_client(w, cl);
@@ -433,7 +433,7 @@ void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd) {
     int slot = key_slot(kp[0], kl[0]);
     for (int i = 1; i < nkeys; i++) {
         if (key_slot(kp[i], kl[i]) != slot) {
-            client_send_crossslot(client);
+            client_send_crossslot(w, client);
             client->pbuf_len = 0;
             client->hbuf_len = 0;
             client->using_pbuf = 0;

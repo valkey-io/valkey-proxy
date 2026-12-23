@@ -31,8 +31,21 @@
 #   all       cluster + test (+ sanitizer when ./valkey-proxy is a sanitizer
 #             build) + summary, always followed by stop
 #
+# TLS=1: run-test reaches the proxies, and they the nodes, over TLS (what a
+# BUILD_TLS=yes proxy always does; TLS=0 needs one built without). Every node
+# then also listens on tls-port TLS_BASE_PORT+i, with tls-cluster yes and
+# tls-auth-clients yes, and the proxies are pointed at it with a client
+# certificate; "cluster" makes a CA, a node certificate (IP SAN HOST) and a
+# client certificate in CI_DIR/tls with openssl. The plain ports stay for
+# valkey-cli and run-test's own --cluster connections: a node answers
+# CLUSTER NODES / SLOTS and -MOVED / -ASK with the port of the connection's
+# kind, so the proxies only ever learn the TLS ports, and every step runs
+# unchanged.
+#
 # Needs: valkey-server and valkey-cli on PATH (or VALKEY_SERVER/VALKEY_CLI),
-# ./valkey-proxy and ./run-test already built (make && make test).
+# ./valkey-proxy and ./run-test already built (make && make test); with
+# TLS=1 also openssl, a valkey-server built with TLS, and valkey-proxy and
+# run-test built with make BUILD_TLS=yes.
 # Logs and node data go to CI_DIR (default build/ci), sanitizer reports to
 # CI_DIR/sanitizer.
 set -euo pipefail
@@ -46,6 +59,9 @@ HOST="${HOST:-127.0.0.1}"
 BASE_PORT="${BASE_PORT:-7001}"
 NODES="${NODES:-6}"
 REPLICAS="${REPLICAS:-1}"
+TLS="${TLS:-0}"
+TLS_BASE_PORT="${TLS_BASE_PORT:-$((BASE_PORT + 100))}"
+TLS_DIR="$CI_DIR/tls"
 PROXY_PORT="${PROXY_PORT:-7777}"
 REPORTED_PORT="${REPORTED_PORT:-7778}"
 # Module suites to run; set to "" to skip them (e.g. a server without modules)
@@ -80,16 +96,58 @@ module_conf() {
     return 0
 }
 
+# A CA, a certificate for the nodes (also used on their cluster bus and
+# replication links, so it is good for both server and client auth) and one
+# for the proxies to show the nodes, and one for them to show their clients,
+# in TLS_DIR.
+gen_certs() {
+    local d=$TLS_DIR who
+    rm -rf "$d" && mkdir -p "$d"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/O=valkey-proxy CI/CN=CI CA" \
+        -keyout "$d/ca.key" -out "$d/ca.crt" 2>/dev/null
+    printf 'subjectAltName=IP:%s,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n' "$HOST" >"$d/node.ext"
+    printf 'extendedKeyUsage=clientAuth\n' >"$d/client.ext"
+    printf 'subjectAltName=IP:%s,DNS:localhost\nextendedKeyUsage=serverAuth\n' "$HOST" >"$d/proxy.ext"
+    for who in node client proxy; do
+        openssl req -newkey rsa:2048 -nodes -subj "/O=valkey-proxy CI/CN=$who" \
+            -keyout "$d/$who.key" -out "$d/$who.csr" 2>/dev/null
+        openssl x509 -req -in "$d/$who.csr" -CA "$d/ca.crt" -CAkey "$d/ca.key" -CAcreateserial -days 2 \
+            -extfile "$d/$who.ext" -out "$d/$who.crt" 2>/dev/null
+    done
+    log "TLS certificates in $d"
+}
+
+# A node's TLS settings, for TLS=1.
+node_tls_conf() { # tls-port
+    cat <<EOF
+tls-port $1
+tls-cert-file $TLS_DIR/node.crt
+tls-key-file $TLS_DIR/node.key
+tls-ca-cert-file $TLS_DIR/ca.crt
+tls-auth-clients yes
+tls-cluster yes
+tls-replication yes
+EOF
+}
+
+# valkey-cli over TLS to a node's tls-port, with the proxies' certificate.
+tls_ping() { # host port
+    "$VALKEY_CLI" --tls --cacert "$TLS_DIR/ca.crt" --cert "$TLS_DIR/client.crt" --key "$TLS_DIR/client.key" \
+        -h "$1" -p "$2" ping 2>/dev/null | grep -q PONG
+}
+
 start_cluster() {
     mkdir -p "$CI_DIR"
     rm -rf "$SAN_DIR" "$SUMMARY" # left by an earlier run
-    local mods addrs="" i port dir
+    local mods addrs="" i port dir tls_conf=""
+    if [ "$TLS" = 1 ]; then gen_certs; fi
     mods="$(module_conf)"
     if [ -n "$mods" ]; then log "modules:" && echo "$mods"; else log "no modules found in $MODULE_DIR"; fi
     for i in $(seq 0 $((NODES - 1))); do
         port=$((BASE_PORT + i))
         dir="$CI_DIR/node-$port"
         rm -rf "$dir" && mkdir -p "$dir"
+        if [ "$TLS" = 1 ]; then tls_conf="$(node_tls_conf $((TLS_BASE_PORT + i)))"; fi
         cat >"$dir/valkey.conf" <<EOF
 port $port
 bind $HOST
@@ -104,6 +162,7 @@ enable-module-command yes
 daemonize yes
 pidfile $dir/valkey.pid
 logfile $dir/valkey.log
+$tls_conf
 $mods
 EOF
         "$VALKEY_SERVER" "$dir/valkey.conf"
@@ -111,6 +170,11 @@ EOF
     done
     for i in $(seq 0 $((NODES - 1))); do
         wait_for_ping "$HOST" $((BASE_PORT + i)) valkey-server
+        if [ "$TLS" = 1 ] && ! tls_ping "$HOST" $((TLS_BASE_PORT + i)); then
+            echo "error: valkey-server on $HOST:$((TLS_BASE_PORT + i)) doesn't answer over TLS" \
+                "(built without TLS? see $CI_DIR/node-$((BASE_PORT + i))/valkey.log)" >&2
+            return 1
+        fi
     done
     log "creating cluster:$addrs (replicas $REPLICAS)"
     # shellcheck disable=SC2086
@@ -129,14 +193,45 @@ EOF
     return 1
 }
 
+# The proxies' TLS settings, for TLS=1.
+proxy_tls_conf() {
+    cat <<EOF
+tls-cert-file  $TLS_DIR/proxy.crt
+tls-key-file   $TLS_DIR/proxy.key
+tls-ca-cert-file  $TLS_DIR/ca.crt
+tls-backend-ca-cert-file  $TLS_DIR/ca.crt
+tls-backend-cert-file     $TLS_DIR/client.crt
+tls-backend-key-file      $TLS_DIR/client.key
+EOF
+}
+
+wait_for_proxy() { # port
+    for _ in $(seq 1 100); do
+        if [ "$TLS" = 1 ]; then
+            "$VALKEY_CLI" --tls --cacert "$TLS_DIR/ca.crt" --cert "$TLS_DIR/client.crt" \
+                --key "$TLS_DIR/client.key" -h "$HOST" -p "$1" ping 2>/dev/null | grep -q PONG && return 0
+        else
+            "$VALKEY_CLI" -h "$HOST" -p "$1" ping 2>/dev/null | grep -q PONG && return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
 start_proxy() { # port extra-config
-    local port=$1 conf="$CI_DIR/proxy-$1.conf"
+    local port=$1 conf="$CI_DIR/proxy-$1.conf" seed_port=$BASE_PORT tls_conf=""
+    # TLS=1: seeded with a tls-port, so CLUSTER NODES gives the TLS ports.
+    if [ "$TLS" = 1 ]; then
+        seed_port=$TLS_BASE_PORT
+        tls_conf="$(proxy_tls_conf)"
+    fi
     cat >"$conf" <<EOF
 server-ip    $HOST
-server-port  $BASE_PORT
+server-port  $seed_port
 bind         $HOST
 port         $port
 cluster-refresh-interval-ms  500
+$tls_conf
 $2
 EOF
     # Sanitizer reports go to their own file: the proxy's stderr is its log.
@@ -148,7 +243,12 @@ EOF
         TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}log_path=$SAN_DIR/proxy-$port" \
         "$ROOT/valkey-proxy" "$conf" >"$CI_DIR/proxy-$port.log" 2>&1 &
     echo $! >"$CI_DIR/proxy-$port.pid"
-    wait_for_ping "$HOST" "$port" "valkey-proxy (log: $CI_DIR/proxy-$port.log)"
+    if ! wait_for_proxy "$port"; then
+        echo "error: valkey-proxy on $HOST:$port did not come up (built $([ "$TLS" = 1 ] && echo with || echo without)" \
+            "BUILD_TLS=yes? see $CI_DIR/proxy-$port.log)" >&2
+        tail -5 "$CI_DIR/proxy-$port.log" >&2
+        return 1
+    fi
     log "valkey-proxy listening on $HOST:$port"
 }
 
@@ -162,6 +262,7 @@ ${1:-}"
     start_proxy "$REPORTED_PORT" "reported-version  8.0.2
 reported-role     replica
 reported-modules  search:10002,json
+$([ "$TLS" = 1 ] && echo "tls-auth-clients  optional")
 ${1:-}"
 }
 
@@ -202,6 +303,7 @@ run_step() {
         log "step $step: MODULE_SUITES is empty, nothing to run"
         return 0
     fi
+    if [ "$TLS" = 1 ]; then args="--tls-ca=$TLS_DIR/ca.crt --tls-cert=$TLS_DIR/client.crt --tls-key=$TLS_DIR/client.key $args"; fi
     logf="$CI_DIR/run-test-$step.log"
     before="$(ls "$SAN_DIR" 2>/dev/null | sort || true)"
     start_proxies "$(step_config "$step")"
@@ -269,7 +371,7 @@ print_summary() {
     echo "$table"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {
-            echo "### Integration tests"
+            echo "### Integration tests$([ "$TLS" = 1 ] && echo " (TLS)")"
             echo
             echo "$table"
         } >>"$GITHUB_STEP_SUMMARY"

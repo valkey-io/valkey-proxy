@@ -30,7 +30,7 @@ int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len)
     return 0;
 }
 
-void client_send_raw(ClientConn *client, const char *reply, int len) {
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len) {
     /* Replies to earlier multiplexed commands still owed: get in line. */
     if (client_mux_busy(client)) {
         mux_queue_error(client, reply, len);
@@ -43,26 +43,28 @@ void client_send_raw(ClientConn *client, const char *reply, int len) {
         (void)client_obuf_put(client, reply, len);
         return;
     }
-    ssize_t wr = write(client->fd, reply, (size_t)len);
-    (void)wr;
+    ssize_t n = conn_write(client->fd, reply, (size_t)len);
+    if (n < 0 && errno != EAGAIN) return; /* the next read or write sees it too */
+    /* The socket is full: the rest goes out from obuf once it isn't. */
+    if (n < 0) n = 0;
+    if (n < len) (void)client_obuf_append(w, client, reply + n, len - (int)n);
 }
 
 void client_send_error(Worker *w, ClientConn *client, const char *msg) {
-    (void)w;
     log_if_oom(client, msg);
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    client_send_raw(client, buf, n);
+    client_send_raw(w, client, buf, n);
 }
 
-void client_send_crossslot(ClientConn *client) {
+void client_send_crossslot(Worker *w, ClientConn *client) {
     const char *err = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
-    client_send_raw(client, err, (int)strlen(err));
+    client_send_raw(w, client, err, (int)strlen(err));
 }
 
 void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len) {
-    client_send_raw(client, reply, len);
+    client_send_raw(w, client, reply, len);
     /* Only a command read through hbuf can still have unread bytes: one in
      * pbuf (using_pbuf) was buffered whole. */
     long long rest = client->using_pbuf ? 0 : (long long)client->total_cmd_len - client->hbuf_len;
@@ -109,7 +111,7 @@ int client_buffer_cmd(Worker *w, ClientConn *client) {
 }
 
 /* ── pipelined input ────────────────────────────────────────────────── */
-/* read() for client input: serves bytes pushed back by client_unread()
+/* conn_read() for client input: serves bytes pushed back by client_unread()
  * first, and only touches the socket once qbuf has been drained. */
 static ssize_t client_read(ClientConn *client, char *buf, size_t len) {
     if (client->qbuf_len > 0) {
@@ -120,8 +122,28 @@ static ssize_t client_read(ClientConn *client, char *buf, size_t len) {
         if (client->qbuf_off == client->qbuf_len) client->qbuf_off = client->qbuf_len = 0;
         return n;
     }
-    ssize_t n = read(client->fd, buf, len);
+    ssize_t n = conn_read(client->fd, buf, len);
     client->read_eagain = n < 0 && errno == EAGAIN;
+    /* TLS: the rest of the record just read has left the socket, so no event
+     * would ever report it if the client stops reading here. Keep it in qbuf
+     * (empty at this point), which is picked up again like any pipelined
+     * input. */
+    int rest = n > 0 ? conn_read_pending(client->fd) : 0;
+    if (rest > 0) {
+        if (client->qbuf_cap < rest) {
+            char *tmp = realloc(client->qbuf, (size_t)rest);
+            if (!tmp) {
+                errno = ENOMEM;
+                return -1;
+            }
+            client->qbuf = tmp;
+            client->qbuf_cap = rest;
+        }
+        ssize_t r = conn_read(client->fd, client->qbuf, (size_t)rest);
+        if (r < 0) return -1;
+        client->qbuf_off = 0;
+        client->qbuf_len = (int)r;
+    }
     return n;
 }
 
@@ -259,13 +281,7 @@ void close_client(Worker *w, ClientConn *client) {
     free(client->obuf);
     free(client->pbuf);
     free(client->qbuf);
-#ifdef USE_TLS
-    if (client->ssl) {
-        SSL_free(client->ssl);
-        client->ssl = NULL;
-    }
-#endif
-    close(fd);
+    conn_close(fd);
     free(client);
 }
 
@@ -498,7 +514,7 @@ void handle_backend_writable(Worker *w, PoolConn *conn) {
         fd_unwatch(w, conn->fd, EL_WRITABLE);
         return;
     }
-    ssize_t n = write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
+    ssize_t n = conn_write(conn->fd, conn->wbuf + conn->wbuf_off, (size_t)(conn->wbuf_len - conn->wbuf_off));
     if (n < 0) {
         if (errno == EAGAIN) return;
         if (conn->acl_q_len > 0) {
@@ -600,12 +616,14 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
         return;
     }
     ClientConn *cl = conn->waiting_client;
-    /* Idle CONN_AVAILABLE connection (nobody's waiting on a reply) just got
-     * EOF/error from the backend -- destroy it instead of merely unwatching:
-     * leaving it in p->conns[] still marked CONN_AVAILABLE would make the
-     * next pool_acquire_nb() hand out a connection that's already dead. */
+    /* Idle CONN_AVAILABLE connection (nobody's waiting on a reply) turned
+     * readable. Over TLS that may be just a session ticket (see
+     * backend_idle_readable_ok()); otherwise it got EOF/error from the
+     * backend -- destroy it instead of merely unwatching: leaving it in
+     * p->conns[] still marked CONN_AVAILABLE would make the next
+     * pool_acquire_nb() hand out a connection that's already dead. */
     if (!cl) {
-        pool_destroy_conn(w, conn);
+        if (!backend_idle_readable_ok(conn->fd)) pool_destroy_conn(w, conn);
         return;
     }
     if (cl->waiting_acl_help) {
@@ -635,7 +653,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
             conn->rbuf_cap = nc;
         }
 
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             client_recover_after_backend_error(w, cl, conn, "backend connection error");
@@ -697,7 +715,7 @@ static int client_obuf_flush(Worker *w, ClientConn *client) {
             /* Pushed messages aren't the reply of a command logged as
              * going elsewhere. */
             if (client->cmdlog.sub_path) cmdlog_on_write(client, p, left);
-            ssize_t n = write(client->fd, p, (size_t)left);
+            ssize_t n = conn_write(client->fd, p, (size_t)left);
             if (n < 0) {
                 if (errno == EAGAIN) return 0;
                 close_client(w, client);
@@ -720,7 +738,7 @@ void handle_client_writable(Worker *w, ClientConn *client) {
     int fd = client->fd;
     /* Subscription output goes first: it holds nothing owed for a later
      * command than wbuf's (see pubsub_hold_before_cmd()). */
-    if (client->obuf_len > 0 && client->wbuf_off == 0 && client_obuf_flush(w, client) <= 0) return;
+    if (client->obuf_len > 0 && !client->wbuf_started && client_obuf_flush(w, client) <= 0) return;
     /* Every one-command-at-a-time reply is written in CS_WRITING_RESP;
      * anything else is multiplexed replies, written while input continues. */
     if (client->state != CS_WRITING_RESP) {
@@ -739,12 +757,13 @@ void handle_client_writable(Worker *w, ClientConn *client) {
 
 static void client_write_wbuf(Worker *w, ClientConn *client) {
     cmdlog_on_write(client, client->wbuf + client->wbuf_off, client->wbuf_len - client->wbuf_off);
-    ssize_t n = write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
-    if (n < 0) {
-        if (errno == EAGAIN) return;
+    ssize_t n = conn_write(client->fd, client->wbuf + client->wbuf_off, (size_t)(client->wbuf_len - client->wbuf_off));
+    if (n < 0 && errno != EAGAIN) {
         close_client(w, client);
         return;
     }
+    client->wbuf_started = 1;
+    if (n < 0) return;
     client->wbuf_off += (int)n;
     if (client->wbuf_off >= client->wbuf_len) {
         /* QUIT's +OK, written out after everything owed before it. */
@@ -754,6 +773,7 @@ static void client_write_wbuf(Worker *w, ClientConn *client) {
         }
         client->wbuf_len = 0;
         client->wbuf_off = 0;
+        client->wbuf_started = 0;
         if (client->obuf_len == 0) fd_unwatch(w, client->fd, EL_WRITABLE);
         fd_watch(w, client->fd, EL_READABLE);
         client->state = CS_READING_HDR;
@@ -936,6 +956,32 @@ static int client_trim_hbuf(Worker *w, ClientConn *client, int total_cmd_len) {
 /* ── client readable: parse and dispatch ────────────────────────────── */
 static void client_process_input(Worker *w, ClientConn *client);
 
+#ifdef USE_TLS
+/* An event on a client whose handshake isn't done yet. Nothing else touches
+ * its socket until it is. */
+void client_tls_handshake(Worker *w, ClientConn *client) {
+    char err[256];
+    int events = 0;
+    int rc = client_tls_accept(client->fd, &events, err, sizeof(err));
+    if (rc < 0) {
+        LOG_WARN(LC_PROXY, "[worker %d] TLS handshake with client %s fd=%d id=%llu failed: %s", w->thread_id,
+                 client->addr, client->fd, (unsigned long long)client->id, err);
+        close_client(w, client);
+        return;
+    }
+    if (events & EL_WRITABLE)
+        fd_watch(w, client->fd, EL_WRITABLE);
+    else if (w->fd_mask[client->fd] & EL_WRITABLE)
+        fd_unwatch(w, client->fd, EL_WRITABLE);
+    if (rc == 0) return;
+    client->tls_handshaking = 0;
+    LOG_DEBUG(LC_PROXY, "[worker %d] TLS handshake with client %s fd=%d done", w->thread_id, client->addr, client->fd);
+    /* Its first command may have come along with the end of the handshake:
+     * the edge for it has already been used up. */
+    handle_client_readable(w, client);
+}
+#endif
+
 void handle_client_readable(Worker *w, ClientConn *client) {
     int fd = client->fd;
     /* Commands that complete synchronously (local replies, errors) leave the
@@ -1018,7 +1064,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         while (client->cmd_remaining > 0) {
             int want = (int)(client->cmd_remaining < 65536 ? client->cmd_remaining : 65536);
             if (conn->wbuf_cap < conn->wbuf_len + want) {
-                int nc = conn->wbuf_len + want + 4096;
+                int nc = conn->wbuf_len + conn->wbuf_len / 2 + want + 4096;
                 char *tmp = realloc(conn->wbuf, (size_t)nc);
                 if (!tmp) {
                     close_client(w, client);

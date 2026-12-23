@@ -67,6 +67,15 @@ static void require_non_negative(const char *path, const char *name, int val) {
     exit(1);
 }
 
+/* A file path or name option: refused rather than cut short. */
+static void set_path(const char *path, int lineno, const char *key, const char *val, char *out, size_t cap) {
+    if (strlen(val) >= cap) {
+        LOG_CRITICAL(LC_CONFIG, "%s:%d: %s is longer than %zu characters", path, lineno, key, cap - 1);
+        exit(1);
+    }
+    snprintf(out, cap, "%s", val);
+}
+
 void parse_conf(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -75,7 +84,8 @@ void parse_conf(const char *path) {
     }
     g_config.worker_thread_no = 1;
     g_config.db = 0;
-    g_config.tls_enabled = 0;
+    snprintf(g_config.tls_auth_clients, sizeof(g_config.tls_auth_clients), "yes");
+    g_config.tls_backend_verify_peer = 1;
     g_config.max_multikey_payload = DEFAULT_MAX_MULTIKEY_PAYLOAD;
     g_config.max_connection = DEFAULT_MAX_CONNECTIONS;
     g_config.cluster_refresh_interval_ms = DEFAULT_CLUSTER_REFRESH_INTERVAL_MS; /* 0 = periodic refresh disabled */
@@ -99,6 +109,13 @@ void parse_conf(const char *path) {
             LOG_CRITICAL(LC_CONFIG, "%s:%d: config option \"%s\" has no value", path, lineno, key);
             exit(1);
         }
+#ifndef USE_TLS
+        /* Refused rather than ignored: whoever sets one expects TLS. */
+        if (!strncmp(key, "tls-", 4)) {
+            LOG_CRITICAL(LC_CONFIG, "%s:%d: %s needs a build with TLS (make BUILD_TLS=yes)", path, lineno, key);
+            exit(1);
+        }
+#endif
         if (!strcmp(key, "server-ip")) {
             if (strlen(val) >= sizeof(g_config.server_ip)) {
                 LOG_CRITICAL(LC_CONFIG, "%s:%d: server-ip exceeds the maximum hostname length of %zu characters", path,
@@ -120,12 +137,39 @@ void parse_conf(const char *path) {
             g_config.db = atoi(val);
         else if (!strcmp(key, "unix-socket"))
             snprintf(g_config.unix_socket_path, 256, "%.255s", val);
-        else if (!strcmp(key, "tls-enabled"))
-            g_config.tls_enabled = (!strcmp(val, "yes"));
-        else if (!strcmp(key, "tls-cert"))
-            snprintf(g_config.tls_cert, 256, "%.255s", val);
-        else if (!strcmp(key, "tls-key"))
-            snprintf(g_config.tls_key, 256, "%.255s", val);
+        else if (!strcmp(key, "tls-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_cert_file, sizeof(g_config.tls_cert_file));
+        else if (!strcmp(key, "tls-key-file"))
+            set_path(path, lineno, key, val, g_config.tls_key_file, sizeof(g_config.tls_key_file));
+        else if (!strcmp(key, "tls-ca-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_ca_cert_file, sizeof(g_config.tls_ca_cert_file));
+        else if (!strcmp(key, "tls-ca-cert-dir"))
+            set_path(path, lineno, key, val, g_config.tls_ca_cert_dir, sizeof(g_config.tls_ca_cert_dir));
+        else if (!strcmp(key, "tls-auth-clients")) {
+            if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0 && strcmp(val, "optional") != 0) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: tls-auth-clients must be yes, no or optional", path, lineno);
+                exit(1);
+            }
+            set_path(path, lineno, key, val, g_config.tls_auth_clients, sizeof(g_config.tls_auth_clients));
+        } else if (!strcmp(key, "tls-backend-verify-peer")) {
+            if (strcmp(val, "yes") != 0 && strcmp(val, "no") != 0) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: %s must be yes or no", path, lineno, key);
+                exit(1);
+            }
+            g_config.tls_backend_verify_peer = !strcmp(val, "yes");
+        } else if (!strcmp(key, "tls-backend-ca-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_ca_cert_file,
+                     sizeof(g_config.tls_backend_ca_cert_file));
+        else if (!strcmp(key, "tls-backend-ca-cert-dir"))
+            set_path(path, lineno, key, val, g_config.tls_backend_ca_cert_dir,
+                     sizeof(g_config.tls_backend_ca_cert_dir));
+        else if (!strcmp(key, "tls-backend-cert-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_cert_file, sizeof(g_config.tls_backend_cert_file));
+        else if (!strcmp(key, "tls-backend-key-file"))
+            set_path(path, lineno, key, val, g_config.tls_backend_key_file, sizeof(g_config.tls_backend_key_file));
+        else if (!strcmp(key, "tls-backend-server-name"))
+            set_path(path, lineno, key, val, g_config.tls_backend_server_name,
+                     sizeof(g_config.tls_backend_server_name));
         else if (!strcmp(key, "max-multikey-payload"))
             g_config.max_multikey_payload = atoi(val);
         else if (!strcmp(key, "max-connection"))
@@ -253,7 +297,7 @@ void set_nonblocking(int fd) {
  * possibly still-booting promoted replica) and the periodic topology
  * refresh (its own thread, but retried every cycle) both want to fail fast
  * instead of tying up a thread for seconds on end. */
-static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
+static int tcp_connect_ipv4(const char *ip, const char *host, int port, int timeout_ms) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         LOG_ERROR(LC_POOL, "socket: %s", strerror(errno));
@@ -306,6 +350,17 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
      * small writes; under Nagle each would wait for the previous one's ACK. */
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#ifdef USE_TLS
+    /* Still non-blocking here, so the handshake gets its own timeout_ms,
+     * like the TCP connect. host, not ip: a configured hostname is what
+     * the certificate names. */
+    if (backend_tls_handshake(fd, host, port, timeout_ms) < 0) {
+        close(fd);
+        return -1;
+    }
+#else
+    (void)host;
+#endif
     fcntl(fd, F_SETFL, flags);
     return fd;
 }
@@ -316,7 +371,7 @@ static int tcp_connect_ipv4(const char *ip, int port, int timeout_ms) {
  * getaddrinfo() uses the system resolver's own timeout. */
 int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     struct in_addr numeric;
-    if (inet_pton(AF_INET, host, &numeric) == 1) return tcp_connect_ipv4(host, port, timeout_ms);
+    if (inet_pton(AF_INET, host, &numeric) == 1) return tcp_connect_ipv4(host, host, port, timeout_ms);
 
     struct addrinfo hints = {0}, *addresses = NULL;
     hints.ai_family = AF_INET;
@@ -332,7 +387,7 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
         char ip[INET_ADDRSTRLEN];
         struct sockaddr_in *addr = (struct sockaddr_in *)a->ai_addr;
         if (!inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip))) continue;
-        fd = tcp_connect_ipv4(ip, port, timeout_ms);
+        fd = tcp_connect_ipv4(ip, host, port, timeout_ms);
         if (fd >= 0) break;
     }
     freeaddrinfo(addresses);
@@ -393,35 +448,3 @@ int create_unix_listener(const char *path) {
     }
     return fd;
 }
-
-/* ── TLS ────────────────────────────────────────────────────────────── */
-#ifdef USE_TLS
-int init_tls(void) {
-    if (!g_config.tls_cert[0] || !g_config.tls_key[0]) {
-        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key not set");
-        return -1;
-    }
-    SSL_library_init();
-    OpenSSL_add_all_algorithms();
-    SSL_load_error_strings();
-    g_ssl_ctx = SSL_CTX_new(TLS_server_method());
-    if (!g_ssl_ctx) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (SSL_CTX_use_certificate_file(g_ssl_ctx, g_config.tls_cert, SSL_FILETYPE_PEM) <= 0) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, g_config.tls_key, SSL_FILETYPE_PEM) <= 0) {
-        ERR_print_errors_fp(stderr);
-        return -1;
-    }
-    if (!SSL_CTX_check_private_key(g_ssl_ctx)) {
-        LOG_CRITICAL(LC_CONFIG, "TLS: cert/key mismatch");
-        return -1;
-    }
-    LOG_INFO(LC_CONFIG, "TLS enabled, cert=%s", g_config.tls_cert);
-    return 0;
-}
-#endif
