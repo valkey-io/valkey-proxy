@@ -83,6 +83,40 @@ static void check_validation(void) {
     assert(parse_status(buf) == 1);
 }
 
+/* The address a listener for ip is bound to, or INADDR_NONE if it was refused. */
+static in_addr_t listener_addr(const char *ip) {
+    int fd = create_tcp_listener(ip, 0);
+    if (fd < 0) return INADDR_NONE;
+    struct sockaddr_in addr = {0};
+    socklen_t len = sizeof(addr);
+    assert(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+    close(fd);
+    return addr.sin_addr.s_addr;
+}
+
+static void check_bind(void) {
+    assert(listener_addr("127.0.0.1") == htonl(INADDR_LOOPBACK));
+    assert(listener_addr("localhost") == htonl(INADDR_LOOPBACK));
+    /* every interface, only when asked for */
+    assert(listener_addr("") == htonl(INADDR_ANY));
+    assert(listener_addr("*") == htonl(INADDR_ANY));
+    assert(listener_addr("0.0.0.0") == htonl(INADDR_ANY));
+    /* refused rather than bound to every interface */
+    assert(listener_addr("::1") == INADDR_NONE);
+    assert(listener_addr("0") == INADDR_NONE);
+
+    /* a hostname as long as server-ip's is not cut */
+    char longest[254], buf[512];
+    memset(longest, 'a', sizeof(longest) - 1);
+    longest[63] = longest[127] = longest[191] = '.';
+    longest[253] = '\0';
+    const char *base = "server-ip 127.0.0.1\nserver-port 6379\nport 7777\n";
+    snprintf(buf, sizeof(buf), "%sbind %s\n", base, longest);
+    assert(parse_status(buf) == 0);
+    snprintf(buf, sizeof(buf), "%sbind %sa\n", base, longest);
+    assert(parse_status(buf) == 1);
+}
+
 int main(void) {
     check_config("127.0.0.1");
     check_config("valkey-cluster-0-0-0.valkey-cluster.session-storage-development.svc.cluster.local");
@@ -98,6 +132,7 @@ int main(void) {
     check_config(too_long);
 
     check_validation();
+    check_bind();
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0);
