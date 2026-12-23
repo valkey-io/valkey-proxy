@@ -111,7 +111,9 @@ start_backend() {
         --cluster-announce-ip 127.0.0.1 --save '' >/dev/null
     wait_for 20 backend_answers || fail "the backend does not answer"
     is "slots" "$(backend_cli CLUSTER ADDSLOTSRANGE 0 16383)" OK
+    wait_for 30 cluster_is_up || fail "the cluster is not up"
 }
+cluster_is_up() { [[ $(backend_cli CLUSTER INFO 2>&1) == *cluster_state:ok* ]]; }
 backend_answers() { [ "$(backend_cli PING 2>&1)" = PONG ]; }
 
 in_box() { docker exec "$box" "$@"; }
