@@ -141,9 +141,10 @@ wait_for() {
 }
 property() { in_box systemctl show -p "$1" --value valkey-proxy; }
 owner_mode() { in_box stat -c '%U:%G %a' "$1"; }
-proxy_answers() { [ "$(proxy_cli PING 2>&1)" = PONG ]; }
+# Not PING: the proxy answers that before it knows the slots.
+proxy_answers() { [ "$(proxy_cli EXISTS no-such-key 2>&1)" = 0 ]; }
 wait_until_serving() {
-    wait_for "$1" proxy_answers || fail "no PONG from the proxy within $1s"
+    wait_for "$1" proxy_answers || fail "the proxy does not serve within $1s"
     is "service" "$(in_box systemctl is-active valkey-proxy)" active
 }
 is_disabled() { is "is-enabled" "$(in_box systemctl is-enabled valkey-proxy)" disabled; }
