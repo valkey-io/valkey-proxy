@@ -45,6 +45,8 @@ jobs:
         run: make test-log
       - name: Platform condition tests (no cluster needed)
         run: make test-platform-cond
+      - name: Fan-out sum aggregation tests (no cluster needed)
+        run: make test-fanout-sum EXTRA_CFLAGS=-Werror ${{ matrix.no_tls && 'NO_TLS=1' || '' }}
 
   test:
     name: integration tests (valkey ${{ matrix.valkey }})

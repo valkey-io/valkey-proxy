@@ -134,6 +134,12 @@ test-platform-cond:
 	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_platform_cond test/test_platform_cond.c src/platform_cond.c
 	$(BUILD_DIR)/test/test_platform_cond
 
+# Fan-out sum aggregation unit tests (src/fanout.c); no cluster required.
+test-fanout-sum: $(filter-out $(BUILD_DIR)/src/valkey-proxy.o,$(POOL_OBJS)) $(BUILD_DIR)/.make-settings
+	@mkdir -p $(BUILD_DIR)/test
+	$(POOL_CC) $(POOL_CFLAGS) -o $(BUILD_DIR)/test/test_fanout_sum test/test_fanout_sum.c $(filter-out $(BUILD_DIR)/src/valkey-proxy.o,$(POOL_OBJS)) $(POOL_LDFLAGS)
+	$(BUILD_DIR)/test/test_fanout_sum
+
 # Memory-leak check against a running cluster: builds a sanitizer proxy,
 # runs run-test through it, stops it and prints the leak result.
 #   make sanitizer-test CONF=proxy.conf [ARGS="-h=... -p=... --acl"] [SANITIZER=leak]
@@ -155,5 +161,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log test-platform-cond sanitizer-test format format-check
+.PHONY: clean test test-config test-log test-platform-cond test-fanout-sum sanitizer-test format format-check
 
