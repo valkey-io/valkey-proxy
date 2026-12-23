@@ -36,7 +36,7 @@
 static void acl_reply_ok(Worker *w, ClientConn *client) {
     static const char OK[] = "+OK\r\n";
     if (client->wbuf_cap < (int)sizeof(OK) - 1) {
-        char *tmp = realloc(client->wbuf, sizeof(OK));
+        char *tmp = zrealloc(client->wbuf, sizeof(OK));
         if (!tmp) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -111,9 +111,9 @@ static int acl_conn_open(Worker *w, ClientConn *client, ConnPool *p, PoolConn **
         return -2;
     }
     if (conn->wbuf_cap < authlen) {
-        char *tmp = realloc(conn->wbuf, (size_t)authlen);
+        char *tmp = zrealloc(conn->wbuf, (size_t)authlen);
         if (!tmp) {
-            free(authcmd);
+            zfree(authcmd);
             pool_destroy_conn(w, conn);
             return -2;
         }
@@ -123,7 +123,7 @@ static int acl_conn_open(Worker *w, ClientConn *client, ConnPool *p, PoolConn **
     memcpy(conn->wbuf, authcmd, (size_t)authlen);
     conn->wbuf_len = authlen;
     conn->wbuf_off = 0;
-    free(authcmd);
+    zfree(authcmd);
 
     conn->waiting_client = client;
     conn->acl_authenticating = 1;
@@ -140,7 +140,7 @@ static int buf_append2(char **buf, int *len, int *cap, const char *a, int alen, 
     int need = *len + alen + blen;
     if (*cap < need) {
         int nc = need + 4096;
-        char *tmp = realloc(*buf, (size_t)nc);
+        char *tmp = zrealloc(*buf, (size_t)nc);
         if (!tmp) return -1;
         *buf = tmp;
         *cap = nc;
@@ -209,10 +209,10 @@ int acl_send_sub(Worker *w, FanoutSub *sub, const char *buf, int len, int asking
 
     if (conn->acl_q_len == conn->acl_q_cap) {
         int nc = conn->acl_q_cap ? conn->acl_q_cap * 2 : 8;
-        AclQEntry *q = malloc((size_t)nc * sizeof(*q));
+        AclQEntry *q = zmalloc((size_t)nc * sizeof(*q));
         if (!q) return -1;
         for (int i = 0; i < conn->acl_q_len; i++) q[i] = conn->acl_q[(conn->acl_q_head + i) % conn->acl_q_cap];
-        free(conn->acl_q);
+        zfree(conn->acl_q);
         conn->acl_q = q;
         conn->acl_q_head = 0;
         conn->acl_q_cap = nc;
@@ -258,7 +258,7 @@ void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why) {
         if (!cl || w->client_map[cfd] != cl) break;
         fanout_sub_complete(w, q[(head + i) % cap].sub, NULL, 0, 0);
     }
-    free(q);
+    zfree(q);
 }
 
 /* Top-level AUTH command: client->pbuf/pbuf_len holds the fully-buffered
@@ -345,9 +345,9 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
         return;
     }
     if (conn->wbuf_cap < authlen) {
-        char *tmp = realloc(conn->wbuf, (size_t)authlen);
+        char *tmp = zrealloc(conn->wbuf, (size_t)authlen);
         if (!tmp) {
-            free(authcmd);
+            zfree(authcmd);
             pool_destroy_conn(w, conn);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -359,7 +359,7 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
     memcpy(conn->wbuf, authcmd, (size_t)authlen);
     conn->wbuf_len = authlen;
     conn->wbuf_off = 0;
-    free(authcmd);
+    zfree(authcmd);
 
     conn->waiting_client = client;
     conn->acl_authenticating = 1;
@@ -521,7 +521,7 @@ void handle_acl_help_readable(Worker *w, PoolConn *conn) {
                 close_client(w, cl);
                 return;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 client_send_error(w, cl, "out of memory");
                 close_client(w, cl);
@@ -555,7 +555,7 @@ void handle_acl_help_readable(Worker *w, PoolConn *conn) {
 
     if (is_error) {
         if (cl->wbuf_cap < rlen) {
-            char *tmp = realloc(cl->wbuf, (size_t)rlen);
+            char *tmp = zrealloc(cl->wbuf, (size_t)rlen);
             if (!tmp) {
                 client_send_error(w, cl, "out of memory");
                 close_client(w, cl);
@@ -647,7 +647,7 @@ int acl_admin_check(Worker *w, ClientConn *client, int kind) {
     int len = (int)strlen(probe);
     if (client->pbuf_cap < len) {
         /* Left to later multi-key commands too: don't make it tiny. */
-        char *tmp = realloc(client->pbuf, 4096);
+        char *tmp = zrealloc(client->pbuf, 4096);
         if (!tmp) {
             client_reject_error(w, client, "out of memory");
             return 0;
@@ -733,7 +733,7 @@ static void acl_fanout_readable(Worker *w, PoolConn *conn) {
     for (;;) {
         if (conn->rbuf_cap - conn->rbuf_len < 4096) {
             int nc = conn->rbuf_cap ? conn->rbuf_cap * 2 : 4096;
-            char *tmp = nc > MAX_RESP_SIZE ? NULL : realloc(conn->rbuf, (size_t)nc);
+            char *tmp = nc > MAX_RESP_SIZE ? NULL : zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 acl_fanout_conn_fail(w, conn, nc > MAX_RESP_SIZE ? "response too large" : "out of memory");
                 return;
@@ -781,7 +781,7 @@ static void acl_fanout_readable(Worker *w, PoolConn *conn) {
         }
         if (!bad && conn->acl_q_len == 0) bad = "unexpected reply";
         if (bad) {
-            free(buf);
+            zfree(buf);
             acl_fanout_conn_fail(w, conn, bad);
             return;
         }
@@ -797,7 +797,7 @@ static void acl_fanout_readable(Worker *w, PoolConn *conn) {
         conn->acl_q_len--;
         acl_sub_deliver(w, sub, r, rlen, conn->resp3);
         if (w->client_map[cfd] != cl || !*slot || !(*slot)->acl_reading) {
-            free(buf);
+            zfree(buf);
             return;
         }
         conn = *slot;
@@ -837,7 +837,7 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
                 close_client(w, cl);
                 return;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 client_send_error(w, cl, "out of memory");
                 close_client(w, cl);
@@ -903,7 +903,7 @@ void handle_acl_conn_readable(Worker *w, PoolConn *conn) {
              * gets a synthesized error instead of a raw AUTH rejection. */
             if (is_login_probe) {
                 if (cl->wbuf_cap < rlen) {
-                    char *tmp = realloc(cl->wbuf, (size_t)rlen);
+                    char *tmp = zrealloc(cl->wbuf, (size_t)rlen);
                     if (!tmp) {
                         client_send_error(w, cl, "out of memory");
                         close_client(w, cl);

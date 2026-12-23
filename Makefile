@@ -25,6 +25,40 @@ POOL_CFLAGS := $(filter-out -O2,$(POOL_CFLAGS)) -O1 $(SAN_FLAGS)
 POOL_LDFLAGS += $(SAN_FLAGS)
 endif
 
+# Allocator backend for the proxy's own allocations (src/zmalloc.c).
+# Third-party libraries (OpenSSL, Lua, ...) keep using libc malloc.
+#   make MALLOC_LIB=libc       (default)
+#   make MALLOC_LIB=jemalloc   link -ljemalloc
+#   make MALLOC_LIB=tcmalloc   link -ltcmalloc
+# ASan/LSan intercept libc malloc and cannot inspect jemalloc/tcmalloc arenas,
+# so address/leak builds force the libc backend for accurate leak detection,
+# whatever MALLOC_LIB is set to. UBSan/TSan don't replace malloc and work with
+# any backend.
+MALLOC_LIB ?= libc
+ifeq ($(filter $(MALLOC_LIB),libc jemalloc tcmalloc),)
+$(error MALLOC_LIB must be one of: libc jemalloc tcmalloc)
+endif
+ifneq ($(filter $(SANITIZER),address leak),)
+MALLOC_EFFECTIVE = libc
+else
+MALLOC_EFFECTIVE = $(MALLOC_LIB)
+endif
+ifeq ($(MALLOC_EFFECTIVE),jemalloc)
+MALLOC_CFLAGS  = -DZMALLOC_LIB_JEMALLOC
+MALLOC_LDFLAGS = -ljemalloc
+else ifeq ($(MALLOC_EFFECTIVE),tcmalloc)
+MALLOC_CFLAGS  = -DZMALLOC_LIB_TCMALLOC
+MALLOC_LDFLAGS = -ltcmalloc
+else
+MALLOC_CFLAGS  =
+MALLOC_LDFLAGS =
+endif
+ifneq ($(filter $(SANITIZER),address leak),)
+MALLOC_CFLAGS += -DZMALLOC_FORCE_LIBC -DZMALLOC_NO_ACCOUNTING
+endif
+POOL_CFLAGS  += $(MALLOC_CFLAGS)
+POOL_LDFLAGS += $(MALLOC_LDFLAGS)
+
 # TLS support for client connections (disable with: make valkey-proxy NO_TLS=1)
 ifeq ($(NO_TLS),)
 OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null || echo /usr)
@@ -37,7 +71,7 @@ POOL_SRCS   = src/valkey-proxy.c src/config.c src/cluster.c src/resp.c \
               src/pool.c src/cmd.c src/fanout.c src/pubsub.c src/acl.c src/acl_cat.c src/client.c \
               src/hello.c src/event_loop.c src/metrics.c src/info.c src/mux.c \
               src/client_list.c src/txn.c src/proxy_config.c src/log.c src/cmdlog.c src/redirect.c \
-              src/release.c src/platform_cond.c
+              src/release.c src/platform_cond.c src/zmalloc.c
 BUILD_DIR   = build
 
 # build/release.h: git commit, dirty marker and build id (see src/release.c).
@@ -50,7 +84,7 @@ POOL_OBJS   = $(POOL_SRCS:%.c=$(BUILD_DIR)/%.o)
 # Rebuild everything when the build options change (e.g. switching between
 # a normal and a SANITIZER build), so objects built with different flags
 # are never linked together.
-BUILD_SETTINGS := SANITIZER=$(SANITIZER) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
+BUILD_SETTINGS := SANITIZER=$(SANITIZER) MALLOC_LIB=$(MALLOC_LIB) NO_TLS=$(NO_TLS) EXTRA_CFLAGS=$(EXTRA_CFLAGS)
 settings_stamp := $(shell mkdir -p $(BUILD_DIR); \
     printf '%s\n' '$(BUILD_SETTINGS)' | cmp -s - $(BUILD_DIR)/.make-settings || \
     printf '%s\n' '$(BUILD_SETTINGS)' > $(BUILD_DIR)/.make-settings)
@@ -119,28 +153,34 @@ test: run-test
 # Standalone configuration/network tests; no running Valkey cluster required.
 test-config:
 	@mkdir -p $(BUILD_DIR)/test
-	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c src/log.c
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc $(MALLOC_CFLAGS) -o $(BUILD_DIR)/test/test_config test/test_config.c src/config.c src/log.c src/zmalloc.c $(MALLOC_LDFLAGS)
 	$(BUILD_DIR)/test/test_config
 
 # Unit tests of the logging module (src/log.c), no cluster needed
 test-log:
 	@mkdir -p $(BUILD_DIR)/test
-	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_log test/test_log.c src/log.c
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc $(MALLOC_CFLAGS) -o $(BUILD_DIR)/test/test_log test/test_log.c src/log.c src/zmalloc.c $(MALLOC_LDFLAGS)
 	$(BUILD_DIR)/test/test_log
 
 # Monotonic condition wait on each supported host OS; no cluster required.
 test-platform-cond:
 	@mkdir -p $(BUILD_DIR)/test
-	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_platform_cond test/test_platform_cond.c src/platform_cond.c
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc $(MALLOC_CFLAGS) -o $(BUILD_DIR)/test/test_platform_cond test/test_platform_cond.c src/platform_cond.c src/zmalloc.c $(MALLOC_LDFLAGS)
 	$(BUILD_DIR)/test/test_platform_cond
+
+# Unit tests of src/zmalloc.c for the active MALLOC_LIB; no cluster required.
+test-zmalloc:
+	@mkdir -p $(BUILD_DIR)/test
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc $(MALLOC_CFLAGS) -o $(BUILD_DIR)/test/test_zmalloc test/test_zmalloc.c src/zmalloc.c $(MALLOC_LDFLAGS)
+	$(BUILD_DIR)/test/test_zmalloc
 
 # Memory-leak check against a running cluster: builds a sanitizer proxy,
 # runs run-test through it, stops it and prints the leak result.
 #   make sanitizer-test CONF=proxy.conf [ARGS="-h=... -p=... --acl"] [SANITIZER=leak]
 sanitizer-test:
 	@test -n "$(CONF)" || { echo "usage: make sanitizer-test CONF=<proxy.conf> [ARGS=\"<run-test args>\"]"; exit 2; }
-	$(Q)$(MAKE) --no-print-directory SANITIZER=$(or $(SANITIZER),address) $(POOL_TARGET) run-test
-	$(Q)bash tools/sanitizer-test.sh "$(CONF)" $(ARGS)
+	$(Q)$(MAKE) --no-print-directory SANITIZER=$(or $(SANITIZER),address) MALLOC_LIB=$(MALLOC_LIB) $(POOL_TARGET) run-test
+	$(Q)MALLOC_LIB="$(MALLOC_LIB)" MALLOC_EFFECTIVE="$(if $(filter $(or $(SANITIZER),address),address leak),libc,$(MALLOC_LIB))" bash tools/sanitizer-test.sh "$(CONF)" $(ARGS)
 
 clean:
 	rm -f $(POOL_TARGET) run-test
@@ -155,5 +195,5 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(FORMAT_SRCS)
 
-.PHONY: clean test test-config test-log test-platform-cond sanitizer-test format format-check
+.PHONY: clean test test-config test-log test-platform-cond test-zmalloc sanitizer-test format format-check
 

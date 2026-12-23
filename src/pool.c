@@ -110,7 +110,7 @@ int pool_new_fd(Worker *w, ConnPool *p) {
 static void pool_fill_to(Worker *w, ConnPool *p, int want) {
     if (want <= 0) return;
     if (!p->conns) {
-        p->conns = calloc((size_t)p->max, sizeof(PoolConn));
+        p->conns = zcalloc((size_t)p->max, sizeof(PoolConn));
         if (!p->conns) return;
         p->cap = p->max;
     }
@@ -236,7 +236,7 @@ PoolConn *pool_acquire_nb(Worker *w, ConnPool *p) {
     }
     if (p->count < p->max) {
         if (!p->conns) {
-            p->conns = calloc((size_t)p->max, sizeof(PoolConn));
+            p->conns = zcalloc((size_t)p->max, sizeof(PoolConn));
             if (!p->conns) return NULL;
             p->cap = p->max;
         }
@@ -275,7 +275,7 @@ PoolConn *pool_acquire_nb(Worker *w, ConnPool *p) {
 void pool_enqueue_waiter(ConnPool *p, ClientConn *client) {
     if (p->wait_len == p->wait_cap) {
         int nc = p->wait_cap ? p->wait_cap * 2 : 8;
-        ClientConn **tmp = realloc(p->wait_queue, (size_t)nc * sizeof(ClientConn *));
+        ClientConn **tmp = zrealloc(p->wait_queue, (size_t)nc * sizeof(ClientConn *));
         if (!tmp) {
             LOG_ERROR(LC_POOL, "[pool:%s] out of memory growing the wait queue to %d, client-fd=%d not queued",
                       POOL_NAME[p->type], nc, client->fd);
@@ -310,7 +310,7 @@ void pool_remove_waiter(ConnPool *p, ClientConn *client) {
 int pool_enqueue_sub(ConnPool *p, FanoutSub *sub) {
     if (p->sub_wait_len == p->sub_wait_cap) {
         int nc = p->sub_wait_cap ? p->sub_wait_cap * 2 : 16;
-        FanoutSub **tmp = realloc(p->sub_wait, (size_t)nc * sizeof(FanoutSub *));
+        FanoutSub **tmp = zrealloc(p->sub_wait, (size_t)nc * sizeof(FanoutSub *));
         if (!tmp) return -1;
         p->sub_wait = tmp;
         p->sub_wait_cap = nc;
@@ -409,19 +409,19 @@ static int pool_reconnect_conn_or_destroy(Worker *w, PoolConn *c) {
         if (old_fd < g_config.max_connection) w->backend_map[old_fd] = NULL;
         close(old_fd);
     }
-    free(c->wbuf);
+    zfree(c->wbuf);
     c->wbuf = NULL;
     c->wbuf_len = c->wbuf_off = c->wbuf_cap = 0;
-    free(c->rbuf);
+    zfree(c->rbuf);
     c->rbuf = NULL;
     c->rbuf_len = c->rbuf_cap = 0;
-    free(c->resp3_deferred_cmd);
+    zfree(c->resp3_deferred_cmd);
     c->resp3_deferred_cmd = NULL;
     c->resp3_deferred_len = c->resp3_deferred_cap = 0;
-    free(c->acl_q);
+    zfree(c->acl_q);
     c->acl_q = NULL;
     c->acl_q_head = c->acl_q_len = c->acl_q_cap = 0;
-    free(c->acl_defer);
+    zfree(c->acl_defer);
     c->acl_defer = NULL;
     c->acl_defer_len = c->acl_defer_cap = 0;
 
@@ -516,17 +516,17 @@ void pool_destroy_conn(Worker *w, PoolConn *c) {
         close(c->fd);
     }
 
-    free(c->wbuf);
+    zfree(c->wbuf);
     c->wbuf = NULL;
-    free(c->rbuf);
+    zfree(c->rbuf);
     c->rbuf = NULL;
-    free(c->resp3_deferred_cmd);
+    zfree(c->resp3_deferred_cmd);
     c->resp3_deferred_cmd = NULL;
     /* The subs still queued here are their owner's to fail, or already
      * gone with it (see acl_fanout_conn_fail() and close_client()). */
-    free(c->acl_q);
+    zfree(c->acl_q);
     c->acl_q = NULL;
-    free(c->acl_defer);
+    zfree(c->acl_defer);
     c->acl_defer = NULL;
 
     if (c->state == CONN_IN_USE) p->in_use--;
@@ -585,7 +585,7 @@ static DbGroup *db_group_create(Worker *w, int db) {
     pthread_mutex_lock(&w->db_lock);
     if (w->db_group_count == w->db_group_cap) {
         int nc = w->db_group_cap ? w->db_group_cap * 2 : 4;
-        DbGroup *tmp = realloc(w->db_groups, (size_t)nc * sizeof(DbGroup));
+        DbGroup *tmp = zrealloc(w->db_groups, (size_t)nc * sizeof(DbGroup));
         if (!tmp) {
             pthread_mutex_unlock(&w->db_lock);
             LOG_ERROR(LC_POOL, "[worker %d] db%d: out of memory growing the db group table", w->thread_id, db);
@@ -598,7 +598,7 @@ static DbGroup *db_group_create(Worker *w, int db) {
     /* Fixed at MAX_NODES regardless of the node count seen at creation time,
      * so a shard discovered by a later worker_sync_topology() has a slot
      * ready to use instead of running off the end of this array. */
-    NodePools *node_pools = calloc(MAX_NODES, sizeof(NodePools));
+    NodePools *node_pools = zcalloc(MAX_NODES, sizeof(NodePools));
     if (!node_pools) {
         LOG_ERROR(LC_POOL, "[worker %d] db%d: out of memory allocating its node pools", w->thread_id, db);
         return NULL;
@@ -814,7 +814,7 @@ static void relocate_conn_ptr(PoolConn **pp, uintptr_t old_lo, uintptr_t old_hi,
  * Returns 0 on success, -1 (pool untouched) on allocation failure. */
 static int pool_grow(Worker *w, ConnPool *p, int ncap) {
     PoolConn *old = p->conns;
-    PoolConn *nw = calloc((size_t)ncap, sizeof(PoolConn));
+    PoolConn *nw = zcalloc((size_t)ncap, sizeof(PoolConn));
     if (!nw) return -1;
     memcpy(nw, old, (size_t)p->cap * sizeof(PoolConn));
     uintptr_t lo = (uintptr_t)old, hi = (uintptr_t)(old + p->cap);
@@ -840,7 +840,7 @@ static int pool_grow(Worker *w, ConnPool *p, int ncap) {
     }
     p->conns = nw;
     p->cap = ncap;
-    free(old);
+    zfree(old);
     return 0;
 }
 
