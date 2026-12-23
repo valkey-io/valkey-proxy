@@ -59,7 +59,7 @@ Add an entry to `platforms.json`:
 | `id` | name used by the scripts and in CI |
 | `format` | `rpm` or `deb` |
 | `image` | image to build in |
-| `dist` | RPM: release suffix such as `.lp156`, if the image doesn't define one |
+| `dist` | RPM: release suffix such as `.lp160`, if the image doesn't define one |
 | `codename` | DEB: release name such as `noble`, part of the package version |
 | `test_images` | images to test on |
 

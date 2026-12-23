@@ -48,11 +48,6 @@ valkey-proxy accepts client connections and routes each command to the Valkey
 Cluster shard that holds its key, so that clients without cluster support can
 use the cluster.
 
-# openSUSE builds debuginfo only when asked; this must follow the preamble.
-%if 0%{?suse_version}
-%debug_package
-%endif
-
 %prep
 %setup -q
 

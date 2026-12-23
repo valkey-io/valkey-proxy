@@ -151,16 +151,17 @@ restart_service() {
 }
 append_to_conf() { in_box sh -c "echo '$1' | tee -a $conf >/dev/null"; }
 
+# Fedora 45 rejects unsigned packages in rpm, though not in dnf.
 install_package() {
     case $format in
-    rpm) in_box rpm -U "$package" ;;
+    rpm) in_box rpm -U --nosignature "$package" ;;
     deb) in_box dpkg -i "$package" ;;
     esac
 }
 # Runs the scriptlets of an upgrade. On EL 8 "rpm -U --replacepkgs" skips %postun.
 reinstall_package() {
     case $format in
-    rpm) in_box rpm --reinstall "$package" ;;
+    rpm) in_box rpm --reinstall --nosignature "$package" ;;
     deb) in_box dpkg -i "$package" ;;
     esac
 }

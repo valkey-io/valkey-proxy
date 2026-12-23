@@ -12,8 +12,8 @@ made after packaging was added. There is no apt or yum repository, and the packa
 |---|---|
 | RHEL, Oracle Linux, Rocky Linux, AlmaLinux 8 / 9 / 10 | `el8` / `el9` / `el10` |
 | Amazon Linux 2023 | `amzn2023` |
-| Fedora 43 / 44 | `fc43` / `fc44` |
-| openSUSE Leap 15.6 | `lp156` |
+| Fedora 44 / 45 | `fc44` / `fc45` |
+| openSUSE Leap 16.0 / 16.1 | `lp160` |
 | Debian 12 / 13 | `bookworm` / `trixie` |
 | Ubuntu 22.04 / 24.04 | `jammy` / `noble` |
 
@@ -28,7 +28,7 @@ Install it (the file names are examples):
 
 ```bash
 sudo dnf install ./valkey-proxy-0.2.0-1.el9.x86_64.rpm                             # RHEL family, Fedora, Amazon Linux
-sudo zypper install --allow-unsigned-rpm ./valkey-proxy-0.2.0-1.lp156.x86_64.rpm   # openSUSE
+sudo zypper install --allow-unsigned-rpm ./valkey-proxy-0.2.0-1.lp160.x86_64.rpm   # openSUSE
 sudo apt install ./valkey-proxy_0.2.0-1.noble_amd64.deb                            # Debian, Ubuntu
 ```
 
