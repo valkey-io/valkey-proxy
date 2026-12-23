@@ -1,10 +1,10 @@
 name: Release
 
 # Pushing a tag vX.Y.Z (or vX.Y.Z-rcN for a pre-release) builds the
-# container image for linux/amd64 and linux/arm64, publishes it to
-# ghcr.io/<owner>/<repo> as a single multi-arch image, builds the RPM and DEB
-# packages, and creates the GitHub release with the packages and generated
-# release notes.
+# container image for linux/amd64 and linux/arm64 and the RPM and DEB packages,
+# and tests them. If all pass, it publishes the image to ghcr.io/<owner>/<repo>
+# as a single multi-arch image, and creates the GitHub release with the packages
+# and generated release notes.
 #
 #   vX.Y.Z     -> :X.Y.Z, :X.Y and :latest
 #   vX.Y.Z-rcN -> :X.Y.Z-rcN only (marked as a pre-release)
@@ -126,14 +126,10 @@ jobs:
           provenance: false
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
-      - name: Smoke test image
+      - name: Test image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          # Fail if the binary is missing or any shared library doesn't resolve.
-          docker run --rm --platform "$PLATFORM" "${IMAGE}@${DIGEST}" \
-            sh -c 'ldd /usr/local/bin/valkey-proxy && ! ldd /usr/local/bin/valkey-proxy | grep -q "not found"'
+        run: tools/test-image.sh "${IMAGE}@${DIGEST}"
 
       - name: Export digest
         env:
@@ -148,11 +144,14 @@ jobs:
           name: digests-${{ steps.prep.outputs.pair }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          # As long as the packages, for a re-run of failed jobs.
+          retention-days: 7
 
+  # Waits for the packages: if one fails, neither the image nor the release of
+  # this version is published.
   publish:
     name: Publish multi-arch image
-    needs: [prepare, build]
+    needs: [prepare, build, packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

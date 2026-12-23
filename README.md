@@ -200,6 +200,14 @@ Multi-arch images (`linux/amd64`, `linux/arm64`) are published to
 docker run --rm -v "$PWD/proxy.conf:/proxy.conf:ro" -p 7777:7777 ghcr.io/valkey-io/valkey-proxy:latest
 ```
 
+The [Image workflow](.github/workflows/image.yml) builds and tests the image for pull requests and pushes to
+`main` that touch it, without publishing it. To test an image locally:
+
+```bash
+docker build -t valkey-proxy:test .
+tools/test-image.sh valkey-proxy:test
+```
+
 ## Releasing
 
 Before the first release, add a repository tag ruleset for `v*` that restricts tag creation, updates, and
@@ -221,9 +229,9 @@ independently of this workflow.
 
 The [Release workflow](.github/workflows/release.yml) fails if the tag doesn't match `PROXY_VERSION`; it
 doesn't check the other two.
-Otherwise it builds the image natively on amd64 and arm64 runners and pushes it as `:X.Y.Z`, `:X.Y` and
-`:latest`, and builds and tests the [RPM and DEB packages](packaging/README.md). It then creates the GitHub
-release with the packages and generated notes. A pre-release tag must end in `-rcN`: `v0.2.0-rc1`
+Otherwise it builds and tests the image and the [RPM and DEB packages](packaging/README.md) natively on
+amd64 and arm64 runners. Only if all of them pass, it tags the image as `:X.Y.Z`, `:X.Y` and `:latest`, and
+creates the GitHub release with the packages and generated notes. A pre-release tag must end in `-rcN`: `v0.2.0-rc1`
 needs `PROXY_VERSION` set to `0.2.0`, is pushed only as `:0.2.0-rc1`, and is marked as a pre-release.
 Release notes are grouped by PR label (`enhancement`, `bug`) as configured in
 [.github/release.yml](.github/release.yml).
