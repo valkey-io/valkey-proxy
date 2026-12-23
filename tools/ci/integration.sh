@@ -290,7 +290,13 @@ running() {
 }
 
 is_sanitizer_build() {
-    ldd "$ROOT/valkey-proxy" 2>/dev/null | grep -qE 'lib(a|l|ub|t)san'
+    local libs
+    if command -v ldd >/dev/null 2>&1; then
+        libs="$(ldd "$ROOT/valkey-proxy" 2>/dev/null)"
+    else
+        libs="$(otool -L "$ROOT/valkey-proxy" 2>/dev/null)"
+    fi
+    grep -qE 'lib(a|l|ub|t)san|libclang_rt\.(a|l|ub|t)san' <<<"$libs"
 }
 
 # Stops the proxies with SIGTERM and waits for them: LeakSanitizer only

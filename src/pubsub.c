@@ -118,7 +118,7 @@ static int sub_conn_append(Worker *w, PoolConn *conn, const char *data, int len)
 
     if (conn->wbuf_cap < conn->wbuf_len + len) {
         int nc = conn->wbuf_len + len + 4096;
-        char *tmp = realloc(conn->wbuf, (size_t)nc);
+        char *tmp = zrealloc(conn->wbuf, (size_t)nc);
         if (!tmp) return -1;
         conn->wbuf = tmp;
         conn->wbuf_cap = nc;
@@ -253,7 +253,7 @@ static int sub_ping_reply_to_resp2(const char *reply, int len, char **out, int *
     } else {
         return 0;
     }
-    char *buf = malloc((size_t)(hl + arglen));
+    char *buf = zmalloc((size_t)(hl + arglen));
     if (!buf) return -1;
     memcpy(buf, HEAD, (size_t)hl);
     memcpy(buf + hl, arg, (size_t)arglen);
@@ -290,7 +290,7 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
                 close_client(w, cl);
                 return;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 close_client(w, cl);
                 return;
@@ -340,7 +340,7 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
             conn->acl_defer = NULL;
             conn->acl_defer_len = conn->acl_defer_cap = 0;
             int rc = held_len > 0 ? sub_conn_send(w, conn, held, held_len) : 0;
-            free(held);
+            zfree(held);
             if (rc < 0) {
                 close_client(w, cl);
                 return;
@@ -391,7 +391,7 @@ void handle_sub_conn_readable(Worker *w, PoolConn *conn) {
         /* Into obuf, not wbuf: a RESP3 subscriber may have another command
          * in flight, whose reply wbuf is kept for (see ClientConn). */
         int rc = client_obuf_append(w, cl, out, out_len);
-        free(converted);
+        zfree(converted);
         if (rc < 0) {
             close_client(w, cl);
             return;
@@ -508,7 +508,7 @@ static PoolConn *sub_conn_get(Worker *w, ClientConn *client, int ni) {
         int authlen;
         char *auth = acl_build_auth(client, &authlen);
         int rc = auth ? sub_conn_append(w, conn, auth, authlen) : -1;
-        free(auth);
+        zfree(auth);
         if (rc < 0) {
             sub_conn_drop(w, client, ni);
             return NULL;

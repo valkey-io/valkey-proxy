@@ -133,7 +133,7 @@ static int gb_ensure(GrowBuf *g, int need) {
     if (g->cap - g->len >= need) return 0;
     int nc = g->cap ? g->cap * 2 : 256;
     while (nc - g->len < need) nc *= 2;
-    char *tmp = realloc(g->buf, (size_t)nc);
+    char *tmp = zrealloc(g->buf, (size_t)nc);
     if (!tmp) return -1;
     g->buf = tmp;
     g->cap = nc;
@@ -266,7 +266,7 @@ int resp3_downgrade(const char *buf, int len, int nil_array_depth, char **out, i
     GrowBuf g = {0};
     int consumed = resp3_downgrade_elem(buf, len, nil_array_depth, 0, &g);
     if (consumed <= 0 || consumed != len) {
-        free(g.buf);
+        zfree(g.buf);
         return -1;
     }
     *out = g.buf;
@@ -329,7 +329,7 @@ int resp3_flatten_pairs(const char *buf, int len, char **out, int *out_len) {
      * back, dropping the "*2\r\n" sub-headers this time. */
     GrowBuf g = {0};
     if (gb_append_fmt(&g, "*%d\r\n", n * 2) < 0) {
-        free(g.buf);
+        zfree(g.buf);
         return -1;
     }
     off = hdr;
@@ -339,7 +339,7 @@ int resp3_flatten_pairs(const char *buf, int len, char **out, int *out_len) {
         int e1 = resp_response_len(buf + hdr2, len - hdr2);
         int e2 = resp_response_len(buf + hdr2 + e1, len - hdr2 - e1);
         if (gb_append(&g, buf + hdr2, e1 + e2) < 0) {
-            free(g.buf);
+            zfree(g.buf);
             return -1;
         }
         off = hdr2 + e1 + e2;
@@ -369,29 +369,29 @@ int resp3_nest_pairs(const char *buf, int len, char **out, int *out_len) {
 
     GrowBuf g = {0};
     if (gb_append_fmt(&g, "*%d\r\n", n / 2) < 0) {
-        free(g.buf);
+        zfree(g.buf);
         return -1;
     }
     int off = hdr;
     for (int i = 0; i < n / 2; i++) {
         int e1 = resp_response_len(buf + off, len - off);
         if (e1 <= 0) {
-            free(g.buf);
+            zfree(g.buf);
             return -1;
         }
         int e2 = resp_response_len(buf + off + e1, len - off - e1);
         if (e2 <= 0) {
-            free(g.buf);
+            zfree(g.buf);
             return -1;
         }
         if (gb_append_fmt(&g, "*2\r\n") < 0 || gb_append(&g, buf + off, e1 + e2) < 0) {
-            free(g.buf);
+            zfree(g.buf);
             return -1;
         }
         off += e1 + e2;
     }
     if (off != len) {
-        free(g.buf);
+        zfree(g.buf);
         return -1;
     }
     *out = g.buf;
@@ -662,7 +662,7 @@ char *build_resp_cmd(const char *cmd, int cmdlen, const char **args, const int *
     total += snprintf(tmp, sizeof(tmp), "*%d\r\n$%d\r\n", nargs + 1, cmdlen) + cmdlen + 2;
     for (int i = 0; i < nargs; i++) total += snprintf(tmp, sizeof(tmp), "$%d\r\n", arglens[i]) + arglens[i] + 2;
 
-    char *buf = malloc((size_t)total + 1);
+    char *buf = zmalloc((size_t)total + 1);
     if (!buf) return NULL;
     int off = snprintf(buf, (size_t)total + 1, "*%d\r\n$%d\r\n", nargs + 1, cmdlen);
     memcpy(buf + off, cmd, (size_t)cmdlen);

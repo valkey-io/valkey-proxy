@@ -221,7 +221,7 @@ static void proxy_config_get(Worker *w, ClientConn *client) {
         if (gb_bulk(&g, p->name, (int)strlen(p->name)) < 0 || gb_bulk(&g, val, (int)strlen(val)) < 0) rc = -1;
     }
     if (rc < 0) {
-        free(g.buf);
+        zfree(g.buf);
         client_reject_error(w, client, "out of memory");
         return;
     }
@@ -428,7 +428,7 @@ static int render_config(const char *src_path, const int *vals, GrowBuf *g) {
         if (rc == 0 && line[len - 1] != '\n') rc = gb_append(g, "\n", 1);
     }
     int read_err = ferror(f);
-    free(line);
+    zfree(line);
     fclose(f);
     if (read_err) {
         errno = EIO;
@@ -518,7 +518,7 @@ static void proxy_config_save(Worker *w, ClientConn *client) {
     else if ((rc = write_file_atomic(dst, g.buf ? g.buf : "", g.len)) < 0)
         snprintf(msg, sizeof(msg), "can't write %s: %s", dst, strerror(errno));
     pthread_mutex_unlock(&config_lock);
-    free(g.buf);
+    zfree(g.buf);
 
     if (rc < 0) {
         LOG_ERROR(LC_CONFIG, "PROXY CONFIG SAVE failed (client id=%llu): %s", (unsigned long long)client->id, msg);

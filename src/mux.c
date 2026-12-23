@@ -68,7 +68,7 @@ static int mux_conn_connect(Worker *w, PoolConn *c) {
 void mux_pool_init(Worker *w, ConnPool *p) {
     p->max = pool_max_load(POOL_SHARED);
     if (p->max <= 0) return; /* multiplexing off */
-    p->conns = calloc((size_t)p->max, sizeof(PoolConn));
+    p->conns = zcalloc((size_t)p->max, sizeof(PoolConn));
     if (!p->conns) {
         p->max = 0;
         return;
@@ -111,7 +111,7 @@ static int mux_wbuf_append(PoolConn *c, const char *buf, int len) {
     if (c->wbuf_cap - c->wbuf_len < len) {
         int nc = c->wbuf_cap ? c->wbuf_cap : 4096;
         while (nc - c->wbuf_len < len) nc *= 2;
-        char *tmp = realloc(c->wbuf, (size_t)nc);
+        char *tmp = zrealloc(c->wbuf, (size_t)nc);
         if (!tmp) return -1;
         c->wbuf = tmp;
         c->wbuf_cap = nc;
@@ -124,10 +124,10 @@ static int mux_wbuf_append(PoolConn *c, const char *buf, int len) {
 static int mux_mq_push(PoolConn *c, MuxEntry e) {
     if (c->mq_len == c->mq_cap) {
         int nc = c->mq_cap ? c->mq_cap * 2 : 16;
-        MuxEntry *q = malloc((size_t)nc * sizeof(MuxEntry));
+        MuxEntry *q = zmalloc((size_t)nc * sizeof(MuxEntry));
         if (!q) return -1;
         for (int i = 0; i < c->mq_len; i++) q[i] = c->mq[(c->mq_head + i) % c->mq_cap];
-        free(c->mq);
+        zfree(c->mq);
         c->mq = q;
         c->mq_cap = nc;
         c->mq_head = 0;
@@ -237,7 +237,7 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
     p->in_use -= len;
     mux_stats_publish(p);
     for (int i = 0; i < len; i++) mux_entry_fail(w, &q[(head + i) % cap], msg);
-    free(q);
+    zfree(q);
 }
 
 void mux_pool_reset(Worker *w, ConnPool *p, int reconnect, const char *msg) {
@@ -340,7 +340,7 @@ static int mux_entry_deliver(Worker *w, PoolConn *c, MuxEntry *e, const char *bu
             return 0;
         }
         mux_req_complete(w, req, out, out_len);
-        free(out);
+        zfree(out);
         return 0;
     }
     mux_req_complete(w, req, buf, len);
@@ -357,7 +357,7 @@ void mux_conn_readable(Worker *w, PoolConn *c) {
                 mux_conn_fail(w, c, "response too large");
                 return;
             }
-            char *tmp = realloc(c->rbuf, (size_t)nc);
+            char *tmp = zrealloc(c->rbuf, (size_t)nc);
             if (!tmp) {
                 mux_conn_fail(w, c, "out of memory");
                 return;
@@ -443,7 +443,7 @@ int mux_client_output_full(const ClientConn *client) {
 }
 
 Req *mux_req_new(ClientConn *client) {
-    Req *req = calloc(1, sizeof(Req));
+    Req *req = zcalloc(1, sizeof(Req));
     if (!req) return NULL;
     req->client = client;
     req->client_resp = client->resp;
@@ -468,7 +468,7 @@ void mux_queue_error(ClientConn *client, const char *line, int len) {
     Req *req = mux_req_new(client);
     if (!req) return;
     cmdlog_finish(&req->cmdlog, client, line, len);
-    req->reply = malloc((size_t)len);
+    req->reply = zmalloc((size_t)len);
     if (req->reply) {
         memcpy(req->reply, line, (size_t)len);
         req->reply_len = len;
@@ -487,7 +487,7 @@ static int client_wbuf_append(ClientConn *cl, const char *buf, int len) {
         if (cl->wbuf_cap - cl->wbuf_len < len) {
             int nc = cl->wbuf_cap ? cl->wbuf_cap : 4096;
             while (nc - cl->wbuf_len < len) nc *= 2;
-            char *tmp = realloc(cl->wbuf, (size_t)nc);
+            char *tmp = zrealloc(cl->wbuf, (size_t)nc);
             if (!tmp) return -1;
             cl->wbuf = tmp;
             cl->wbuf_cap = nc;
@@ -499,9 +499,9 @@ static int client_wbuf_append(ClientConn *cl, const char *buf, int len) {
 }
 
 static void mux_req_free(Req *req) {
-    free(req->cmd);
-    free(req->reply);
-    free(req);
+    zfree(req->cmd);
+    zfree(req->reply);
+    zfree(req);
 }
 
 /* After the queue or the output backlog shrank: lift a barrier or throttle
@@ -563,7 +563,7 @@ void mux_req_complete(Worker *w, Req *req, const char *buf, int len) {
         mux_client_advance(w, cl);
         return;
     }
-    req->reply = malloc((size_t)len);
+    req->reply = zmalloc((size_t)len);
     if (req->reply) {
         memcpy(req->reply, buf, (size_t)len);
         req->reply_len = len;
@@ -593,7 +593,7 @@ int mux_send_cmd(Worker *w, ClientConn *client, int node_idx, int slot, const ch
     }
     /* Kept to resend after a -MOVED/-ASK (see mux_redirect()). Without it
      * such a reply becomes TRYAGAIN. */
-    req->cmd = malloc((size_t)len);
+    req->cmd = zmalloc((size_t)len);
     if (req->cmd) {
         memcpy(req->cmd, buf, (size_t)len);
         req->cmd_len = len;

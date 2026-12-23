@@ -272,7 +272,7 @@ static void accept_loop(void) {
  * worker. */
 static void client_attach(Worker *w, int fd) {
     if (fd < 0 || fd >= g_config.max_connection) return; /* main never sends these */
-    ClientConn *client = calloc(1, sizeof(ClientConn));
+    ClientConn *client = zcalloc(1, sizeof(ClientConn));
     if (!client) {
         close(fd);
         atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
@@ -313,7 +313,7 @@ static void client_attach(Worker *w, int fd) {
             ERR_print_errors_fp(stderr);
             SSL_free(client->ssl);
             close(fd);
-            free(client);
+            zfree(client);
             atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
             return;
         }
@@ -369,10 +369,10 @@ static void *worker_thread(void *arg) {
     w->db_groups = NULL;
     w->db_group_count = 0;
     w->db_group_cap = 0;
-    w->client_map = calloc((size_t)g_config.max_connection, sizeof(*w->client_map));
-    w->backend_map = calloc((size_t)g_config.max_connection, sizeof(*w->backend_map));
-    w->fd_mask = calloc((size_t)g_config.max_connection, sizeof(*w->fd_mask));
-    w->input_ready = calloc((size_t)g_config.max_connection, sizeof(*w->input_ready));
+    w->client_map = zcalloc((size_t)g_config.max_connection, sizeof(*w->client_map));
+    w->backend_map = zcalloc((size_t)g_config.max_connection, sizeof(*w->backend_map));
+    w->fd_mask = zcalloc((size_t)g_config.max_connection, sizeof(*w->fd_mask));
+    w->input_ready = zcalloc((size_t)g_config.max_connection, sizeof(*w->input_ready));
     w->input_ready_len = 0;
     if (!w->client_map || !w->backend_map || !w->fd_mask || !w->input_ready) {
         LOG_CRITICAL(LC_MAIN, "[worker %d] out of memory allocating connection tables (max-connection=%d)",
