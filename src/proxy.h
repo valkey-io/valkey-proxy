@@ -635,7 +635,7 @@ typedef struct {
 typedef struct {
     char server_ip[254]; /* IPv4 address or DNS hostname (up to 253 characters). */
     int server_port;
-    char bind_ip[64];
+    char bind_ip[254]; /* same; "*" or empty for every interface. */
     int proxy_port;
     int worker_thread_no, db;
     char unix_socket_path[256];

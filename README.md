@@ -66,7 +66,7 @@ make
 ```
 
 ## Configuration
-Create a `proxy.conf` file before starting the proxy. All four parameters are required:
+Create a `proxy.conf` file before starting the proxy. All but `bind` are required:
 
 ```
 # One node in the Valkey cluster (used to discover the full topology)
@@ -82,6 +82,9 @@ for example `valkey-0.valkey-headless.session-storage.svc.cluster.local`.
 Hostnames are resolved to IPv4 addresses on every new connection, including
 periodic topology refresh, so a changed seed address is picked up without a
 proxy restart. Each returned address is tried until a connection succeeds.
+
+`bind` accepts one IPv4 address, or a hostname, whose first IPv4 address is used. `*`, or no `bind`, listens
+on every interface. With any other value, such as an IPv6 address, the proxy doesn't start.
 
 The proxy refuses to start if `server-port` or `port` is missing or outside
 1-65535, or if the file contains an option it doesn't know. Option names use
