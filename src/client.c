@@ -30,39 +30,43 @@ int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len)
     return 0;
 }
 
-void client_send_raw(ClientConn *client, const char *reply, int len) {
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len) {
     /* Replies to earlier multiplexed commands still owed: get in line. */
     if (client_mux_busy(client)) {
         mux_queue_error(client, reply, len);
         return;
     }
     cmdlog_on_write(client, reply, len);
-    /* Subscription output still unsent: go behind it, never inside one of
-     * its frames. obuf is already watched for writing. */
-    if (client->obuf_len > 0) {
-        (void)client_obuf_put(client, reply, len);
-        return;
+    /* Straight to the socket only while nothing of the subscription output
+     * is unsent: the reply goes behind that, never inside one of its frames. */
+    if (client->obuf_len == 0) {
+        ssize_t wr = write(client->fd, reply, (size_t)len);
+        if (wr == len) return;
+        if (wr > 0) {
+            reply += wr;
+            len -= (int)wr;
+        }
     }
-    ssize_t wr = write(client->fd, reply, (size_t)len);
-    (void)wr;
+    if (client_obuf_append(w, client, reply, len) < 0)
+        LOG_ERROR(LC_PROXY, "client=%s id=%llu: out of memory, reply dropped", client->addr,
+                  (unsigned long long)client->id);
 }
 
 void client_send_error(Worker *w, ClientConn *client, const char *msg) {
-    (void)w;
     log_if_oom(client, msg);
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    client_send_raw(client, buf, n);
+    client_send_raw(w, client, buf, n);
 }
 
-void client_send_crossslot(ClientConn *client) {
+void client_send_crossslot(Worker *w, ClientConn *client) {
     const char *err = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
-    client_send_raw(client, err, (int)strlen(err));
+    client_send_raw(w, client, err, (int)strlen(err));
 }
 
 void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len) {
-    client_send_raw(client, reply, len);
+    client_send_raw(w, client, reply, len);
     /* Only a command read through hbuf can still have unread bytes: one in
      * pbuf (using_pbuf) was buffered whole. */
     long long rest = client->using_pbuf ? 0 : (long long)client->total_cmd_len - client->hbuf_len;

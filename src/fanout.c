@@ -2828,7 +2828,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
         const char *ch;
         int chl;
         if (!resp_get_nth_arg(buf, len, 2, &ch, &chl)) {
-            client_send_raw(client, "*0\r\n", 4);
+            client_send_raw(w, client, "*0\r\n", 4);
             pubsub_inspect_done(w, client);
             return;
         }
@@ -4682,7 +4682,7 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd) {
         int slot = key_slot(kp[0], kl[0]);
         for (int i = 1; i < nkeys; i++) {
             if (key_slot(kp[i], kl[i]) != slot) {
-                client_send_crossslot(client);
+                client_send_crossslot(w, client);
                 client->pbuf_len = 0;
                 client->hbuf_len = 0;
                 client->using_pbuf = 0;
