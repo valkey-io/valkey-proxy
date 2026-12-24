@@ -945,10 +945,10 @@ int cmd_resp3_pair_transform(const char *cmd);
 
 /* ── client helpers ─────────────────────────────────────────────────── */
 void client_send_error(Worker *w, ClientConn *client, const char *msg);
-void client_send_crossslot(ClientConn *client);
+void client_send_crossslot(Worker *w, ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed
  * replies if any are still owed). */
-void client_send_raw(ClientConn *client, const char *reply, int len);
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len);
 /* Appends data[0..len) to the client's subscription output (obuf, see
  * ClientConn) and arms it for writing. Returns -1 out of memory. */
 int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len);
