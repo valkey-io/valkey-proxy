@@ -312,11 +312,14 @@ static int append_proxy(Worker *w, GrowBuf *g, int queried, int ok) {
                            "proxy_shards:%d\r\n"
                            "proxy_unmapped_slots:%d\r\n"
                            "proxy_cluster_refresh_interval_ms:%d\r\n"
+                           "proxy_used_memory:%zu\r\n"
+                           "proxy_allocator:%s\r\n"
                            "info_shards_queried:%d\r\n"
                            "info_shards_ok:%d\r\n"
                            "info_shards_failed:%d\r\n",
                            g_config.worker_thread_no, w->topo.version, shards, unmapped,
-                           g_config.cluster_refresh_interval_ms, queried, ok, queried - ok);
+                           g_config.cluster_refresh_interval_ms, zmalloc_used_memory(), zmalloc_allocator_name(),
+                           queried, ok, queried - ok);
     /* Per-worker client counts, to see how evenly accept() spread them. */
     for (int i = 0; i < g_config.worker_thread_no && rc == 0; i++)
         rc = gb_append_fmt(g, "worker%d:connected_clients=%d,peak_connected_clients=%d\r\n", i,
@@ -472,7 +475,7 @@ static int ks_cmp(const void *a, const void *b) {
 }
 
 static int append_keyspace(GrowBuf *g, FanoutCtx *ctx) {
-    KsTotals *t = calloc(1, sizeof(KsTotals));
+    KsTotals *t = zcalloc(1, sizeof(KsTotals));
     if (!t) return -1;
     for (int i = 0; i < ctx->nsubs; i++) {
         int tlen = 0;
@@ -492,7 +495,7 @@ static int append_keyspace(GrowBuf *g, FanoutCtx *ctx) {
         }
         if (rc == 0) rc = gb_append(g, "\r\n", 2);
     }
-    free(t);
+    zfree(t);
     return rc;
 }
 
@@ -505,7 +508,7 @@ char *wrap_text_reply(int resp3, const char *text, int len, int *out_len) {
     if (rc == 0) rc = gb_append(&g, text, len);
     if (rc == 0) rc = gb_append(&g, "\r\n", 2);
     if (rc < 0) {
-        free(g.buf);
+        zfree(g.buf);
         return NULL;
     }
     *out_len = g.len;
@@ -544,7 +547,7 @@ static char *build_info(Worker *w, ClientConn *client, uint32_t mask, FanoutCtx 
         }
     }
     char *reply = rc == 0 ? wrap_text_reply(client->resp == 3, g.len ? g.buf : "", g.len, out_len) : NULL;
-    free(g.buf);
+    zfree(g.buf);
     return reply;
 }
 
@@ -588,9 +591,9 @@ void handle_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
     int built_len;
     char *built = build_resp_cmd("INFO", 4, bargs, blens, nb, &built_len);
-    FanoutCtx *ctx = built ? calloc(1, sizeof(FanoutCtx)) : NULL;
+    FanoutCtx *ctx = built ? zcalloc(1, sizeof(FanoutCtx)) : NULL;
     if (!ctx) {
-        free(built);
+        zfree(built);
         client_send_error(w, client, "out of memory");
         client->hbuf_len = 0;
         return;
@@ -603,7 +606,7 @@ void handle_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
     int targets[MAX_NODES];
     int ntargets = topo_all_primaries(w, targets);
     fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
-    free(built);
+    zfree(built);
 }
 
 char *info_aggregate(Worker *w, FanoutCtx *ctx, int *out_len) {
@@ -672,9 +675,9 @@ void handle_proxy_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
     int built_len;
     char *built = build_resp_cmd("INFO", 4, sections, section_lens, nsections, &built_len);
-    FanoutCtx *ctx = built ? calloc(1, sizeof(FanoutCtx)) : NULL;
+    FanoutCtx *ctx = built ? zcalloc(1, sizeof(FanoutCtx)) : NULL;
     if (!ctx) {
-        free(built);
+        zfree(built);
         client_send_error(w, client, "out of memory");
         client->hbuf_len = 0;
         return;
@@ -683,7 +686,7 @@ void handle_proxy_info_cmd(Worker *w, ClientConn *client, int cmdlen) {
     snprintf(ctx->cmd, sizeof(ctx->cmd), "PROXY_INFO");
     client->fanout_ctx = ctx;
     fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
-    free(built);
+    zfree(built);
 }
 
 /* An array of label/reply pairs (a map for a RESP3 client): the label is
@@ -710,7 +713,7 @@ char *proxy_info_aggregate(Worker *w, FanoutCtx *ctx, int *out_len) {
             rc = gb_append_fmt(&g, "-ERR shard unavailable\r\n");
     }
     if (rc < 0) {
-        free(g.buf);
+        zfree(g.buf);
         return NULL;
     }
     *out_len = g.len;

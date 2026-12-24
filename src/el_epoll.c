@@ -7,17 +7,17 @@ typedef struct {
 } EpollState;
 
 static int el_api_create(EventLoop *el) {
-    EpollState *s = malloc(sizeof(*s));
+    EpollState *s = zmalloc(sizeof(*s));
     if (!s) return -1;
-    s->evbuf = malloc(sizeof(struct epoll_event) * el->max_events);
+    s->evbuf = zmalloc(sizeof(struct epoll_event) * el->max_events);
     if (!s->evbuf) {
-        free(s);
+        zfree(s);
         return -1;
     }
     s->epfd = epoll_create1(0);
     if (s->epfd < 0) {
-        free(s->evbuf);
-        free(s);
+        zfree(s->evbuf);
+        zfree(s);
         return -1;
     }
     el->state = s;
@@ -27,8 +27,8 @@ static int el_api_create(EventLoop *el) {
 static void el_api_free(EventLoop *el) {
     EpollState *s = el->state;
     close(s->epfd);
-    free(s->evbuf);
-    free(s);
+    zfree(s->evbuf);
+    zfree(s);
 }
 
 static int el_api_add(EventLoop *el, int fd, int mask) {

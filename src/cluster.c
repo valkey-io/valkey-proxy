@@ -18,7 +18,7 @@ static void set_recv_timeout(int fd, int ms) {
 static char *recv_bulk(int fd, size_t *out_len) {
     size_t cap = 65536, len = 0;
     *out_len = 0;
-    char *buf = malloc(cap);
+    char *buf = zmalloc(cap);
     if (!buf) {
         LOG_ERROR(LC_CLUSTER, "recv_bulk: out of memory");
         return NULL;
@@ -26,10 +26,10 @@ static char *recv_bulk(int fd, size_t *out_len) {
     for (;;) {
         if (len + 1 >= cap) {
             cap *= 2;
-            char *tmp = realloc(buf, cap);
+            char *tmp = zrealloc(buf, cap);
             if (!tmp) {
                 LOG_ERROR(LC_CLUSTER, "recv_bulk: out of memory growing to %zu bytes", cap);
-                free(buf);
+                zfree(buf);
                 return NULL;
             }
             buf = tmp;
@@ -166,7 +166,7 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
                 nmods = intersect_modules(mods, nmods, node_mods, n);
             }
         }
-        free(resp);
+        zfree(resp);
     }
     if (asked && !answered)
         LOG_WARN(LC_CLUSTER, "version probe: none of %d shard(s) answered INFO, keeping the previous versions", asked);
@@ -352,7 +352,7 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
     close(fd);
     /* An error reply, a timeout or a cut-off reply: try the next source. */
     if (!bulk_complete(resp, len)) {
-        free(resp);
+        zfree(resp);
         return -1;
     }
     char *body = resp;
@@ -368,7 +368,7 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
      * reconcile_and_publish() already prints whenever something actually
      * changes, which is the signal worth surfacing here. */
     parse_cluster_nodes_into(body, out_nodes, out_count, out_slot, out_reps, out_rcount, /*verbose=*/0);
-    free(resp);
+    zfree(resp);
     return 0;
 }
 
@@ -397,7 +397,7 @@ void fetch_cluster_nodes(void) {
         int elen = 0;
         while ((size_t)elen < len && resp[elen] != '\r' && resp[elen] != '\n') elen++;
         LOG_CRITICAL(LC_CLUSTER, "CLUSTER NODES failed: %.*s", elen, resp);
-        free(resp);
+        zfree(resp);
         exit(1);
     }
     if (!bulk_complete(resp, len)) {
@@ -405,7 +405,7 @@ void fetch_cluster_nodes(void) {
          * partial node list would leave the missing nodes' slots unmapped. */
         LOG_CRITICAL(LC_CLUSTER, "no complete CLUSTER NODES reply from %s:%d within %dms (got %zu bytes)",
                      g_config.server_ip, g_config.server_port, g_config.startup_fetch_timeout_ms, len);
-        free(resp);
+        zfree(resp);
         exit(1);
     }
     char *body = resp;
@@ -423,7 +423,7 @@ void fetch_cluster_nodes(void) {
     parse_cluster_nodes_into(body, g_nodes, &g_node_count, g_slot_map, g_replicas, &g_replica_count, /*verbose=*/1);
     memset(g_replica_gen, 0, sizeof(g_replica_gen));
     for (int i = 0; i < g_replica_count; i++) g_replica_alive[i] = 1;
-    free(resp);
+    zfree(resp);
     memset(g_node_gen, 0, sizeof(g_node_gen));
     memset(g_node_has_slots, 0, sizeof(g_node_has_slots));
     for (int s = 0; s < CLUSTER_SLOTS; s++)

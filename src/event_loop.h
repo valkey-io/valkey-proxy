@@ -1,6 +1,8 @@
 #ifndef EVENT_LOOP_H
 #define EVENT_LOOP_H
 
+#include "zmalloc.h"
+
 #define EL_READABLE 1
 #define EL_WRITABLE 2
 

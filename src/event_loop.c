@@ -15,13 +15,13 @@
 #endif
 
 EventLoop *el_create(int max_events) {
-    EventLoop *el = calloc(1, sizeof(*el));
+    EventLoop *el = zcalloc(1, sizeof(*el));
     if (!el) return NULL;
     el->max_events = max_events;
-    el->fired = calloc((size_t)max_events, sizeof(ElFired));
+    el->fired = zcalloc((size_t)max_events, sizeof(ElFired));
     if (!el->fired || el_api_create(el) < 0) {
-        free(el->fired);
-        free(el);
+        zfree(el->fired);
+        zfree(el);
         return NULL;
     }
     return el;
@@ -29,8 +29,8 @@ EventLoop *el_create(int max_events) {
 
 void el_destroy(EventLoop *el) {
     el_api_free(el);
-    free(el->fired);
-    free(el);
+    zfree(el->fired);
+    zfree(el);
 }
 
 int el_add(EventLoop *el, int fd, int mask) {

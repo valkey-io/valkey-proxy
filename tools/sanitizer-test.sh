@@ -27,9 +27,30 @@ fi
 CONF="$1"
 shift
 
-if ! ldd "$PROXY" 2>/dev/null | grep -qE 'lib(a|l|ub|t)san'; then
+# Detect the sanitizer runtime on Linux (ldd) and macOS (otool -L).
+san_libs() {
+    if command -v ldd >/dev/null 2>&1; then
+        ldd "$PROXY" 2>/dev/null
+    else
+        otool -L "$PROXY" 2>/dev/null
+    fi
+}
+SAN_LIBS="$(san_libs)"
+if ! grep -qE 'lib(a|l|ub|t)san|libclang_rt\.(a|l|ub|t)san' <<<"$SAN_LIBS"; then
     echo "error: $PROXY is not a sanitizer build; run: make SANITIZER=address" >&2
     exit 2
+fi
+
+# Show which allocator backend this run exercises. ASan/LSan intercept libc
+# malloc and cannot inspect jemalloc/tcmalloc arenas, so address/leak builds
+# force the libc backend; UBSan/TSan don't replace malloc and run against the
+# requested backend as-is.
+runtime="$(grep -oE 'lib(a|l|ub|t)san[^[:space:]]*|libclang_rt\.(a|l|ub|t)san[^[:space:]]*' <<<"$SAN_LIBS" | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+echo "==> sanitizer runtime: ${runtime:-unknown}"
+if [ -n "${MALLOC_LIB:-}" ] && [ "${MALLOC_LIB}" != "${MALLOC_EFFECTIVE:-$MALLOC_LIB}" ]; then
+    echo "==> MALLOC_LIB=$MALLOC_LIB requested; ASan/LSan force the libc backend for accurate leak detection"
+else
+    echo "==> malloc backend: ${MALLOC_EFFECTIVE:-${MALLOC_LIB:-libc}}"
 fi
 
 # Address the proxy listens on, from the config (first bind address).
@@ -55,7 +76,12 @@ PID=$!
 
 up=0
 for _ in $(seq 1 100); do
-    kill -0 "$PID" 2>/dev/null || break
+    if ! kill -0 "$PID" 2>/dev/null; then
+        echo "error: valkey-proxy exited during startup (port $HOST:$PORT in use?); its output:" >&2
+        tail -20 "$TMP/proxy.out" >&2
+        cat "$REPORT".* 2>/dev/null >&2
+        exit 1
+    fi
     if (exec 3<>"/dev/tcp/$HOST/$PORT") 2>/dev/null; then up=1 && break; fi
     sleep 0.1
 done

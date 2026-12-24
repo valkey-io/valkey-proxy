@@ -70,10 +70,10 @@ static void req_unref(ClientListReq *req) {
     pthread_mutex_unlock(&req->lock);
     if (left) return;
     pthread_mutex_destroy(&req->lock);
-    free(req->f.ids);
-    free(req->f.not_ids);
-    free(req->out.buf);
-    free(req);
+    zfree(req->f.ids);
+    zfree(req->f.not_ids);
+    zfree(req->out.buf);
+    zfree(req);
 }
 
 /* ── filter ─────────────────────────────────────────────────────────── */
@@ -123,7 +123,7 @@ static int parse_ids(ClientConn *client, int i, long long **ids, int *nids, char
             snprintf(err, errcap, "client-id should be greater than 0");
             return -1;
         }
-        long long *tmp = realloc(*ids, sizeof(*tmp) * (size_t)(*nids + 1));
+        long long *tmp = zrealloc(*ids, sizeof(*tmp) * (size_t)(*nids + 1));
         if (!tmp) {
             snprintf(err, errcap, "out of memory");
             return -1;
@@ -364,7 +364,7 @@ static int inbox_push(Worker *w, ClientListReq *req) {
         rc = 1;
     } else if (w->list_inbox_len == w->list_inbox_cap) {
         int nc = w->list_inbox_cap ? w->list_inbox_cap * 2 : 8;
-        ClientListReq **tmp = realloc(w->list_inbox, sizeof(*tmp) * (size_t)nc);
+        ClientListReq **tmp = zrealloc(w->list_inbox, sizeof(*tmp) * (size_t)nc);
         if (!tmp)
             rc = -1;
         else {
@@ -412,7 +412,7 @@ static char *kill_reply(ClientListReq *req, int *len) {
         *len = snprintf(buf, sizeof(buf), ":%lld\r\n", req->killed);
     else
         *len = snprintf(buf, sizeof(buf), "%s", req->killed ? "+OK\r\n" : "-ERR No such client\r\n");
-    char *r = malloc((size_t)*len + 1);
+    char *r = zmalloc((size_t)*len + 1);
     if (r) memcpy(r, buf, (size_t)*len + 1);
     return r;
 }
@@ -454,7 +454,7 @@ static void add_share(Worker *w, ClientListReq *req, GrowBuf *g, int failed, lon
     req->killed += killed;
     int last = --req->pending == 0;
     pthread_mutex_unlock(&req->lock);
-    free(g->buf);
+    zfree(g->buf);
     if (!last) return;
     if (w == req->owner) {
         reply(w, req);
@@ -478,7 +478,7 @@ void client_list_service(Worker *w) {
         add_share(w, batch[i], &g, failed, killed);
         req_unref(batch[i]); /* the inbox's reference */
     }
-    free(batch);
+    zfree(batch);
     for (ClientListReq *req = done_take(w), *next; req; req = next) {
         next = req->done_next;
         reply(w, req);
@@ -511,7 +511,7 @@ static int count_args(ClientConn *client) {
  * hands the request to every other worker and does this worker's share. */
 static void start_req(Worker *w, ClientConn *client, int kill) {
     char err[256];
-    ClientListReq *req = calloc(1, sizeof(*req));
+    ClientListReq *req = zcalloc(1, sizeof(*req));
     if (!req) {
         client_send_error(w, client, "out of memory");
         client->hbuf_len = 0;
@@ -542,9 +542,9 @@ static void start_req(Worker *w, ClientConn *client, int kill) {
     if (rc < 0) {
         client_send_error(w, client, err);
         client->hbuf_len = 0;
-        free(req->f.ids);
-        free(req->f.not_ids);
-        free(req);
+        zfree(req->f.ids);
+        zfree(req->f.not_ids);
+        zfree(req);
         return;
     }
     pthread_mutex_init(&req->lock, NULL);

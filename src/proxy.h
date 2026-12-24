@@ -19,6 +19,7 @@
 #include "event_loop.h"
 #include "log.h"
 #include "version.h"
+#include "zmalloc.h"
 
 #ifdef USE_TLS
 #include <openssl/ssl.h>

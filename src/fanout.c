@@ -15,17 +15,17 @@
 void fanout_ctx_free(FanoutCtx *ctx) {
     if (!ctx) return;
     for (int i = 0; i < ctx->nsubs; i++) {
-        free(ctx->subs[i].rbuf);
-        free(ctx->subs[i].cmd);
+        zfree(ctx->subs[i].rbuf);
+        zfree(ctx->subs[i].cmd);
     }
-    free(ctx->subs);
-    free(ctx->mget_sub);
-    free(ctx->mget_pos);
-    free(ctx);
+    zfree(ctx->subs);
+    zfree(ctx->mget_sub);
+    zfree(ctx->mget_pos);
+    zfree(ctx);
 }
 
 static int fanout_init_subs(Worker *w, ClientConn *client, FanoutCtx *ctx, int nsubs) {
-    ctx->subs = calloc((size_t)nsubs, sizeof(*ctx->subs));
+    ctx->subs = zcalloc((size_t)nsubs, sizeof(*ctx->subs));
     if (nsubs && !ctx->subs) {
         fanout_ctx_free(ctx);
         client->fanout_ctx = NULL;
@@ -79,7 +79,7 @@ static int fanout_sub_redirect(Worker *w, FanoutSub *sub, PoolConn *conn) {
     if (!sub->cmd || sub->no_redirect || target < 0 || sub->redirects >= MAX_REDIRECTS) {
         redirect_log(w, kind, slot, target, sub->redirects, 1);
         if (sub->rbuf_cap < REDIRECT_TRYAGAIN_LEN) {
-            char *tmp = realloc(sub->rbuf, (size_t)REDIRECT_TRYAGAIN_LEN);
+            char *tmp = zrealloc(sub->rbuf, (size_t)REDIRECT_TRYAGAIN_LEN);
             if (!tmp) {
                 sub->error = 1;
                 return 0;
@@ -121,7 +121,7 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
     for (;;) {
         if (sub->rbuf_cap - sub->rbuf_len < 4096) {
             int nc = sub->rbuf_cap ? sub->rbuf_cap * 2 : 4096;
-            char *tmp = realloc(sub->rbuf, (size_t)nc);
+            char *tmp = zrealloc(sub->rbuf, (size_t)nc);
             if (!tmp) {
                 sub->error = 1;
                 break;
@@ -183,7 +183,7 @@ void handle_fanout_sub_readable(Worker *w, PoolConn *conn) {
         if (resp3_downgrade(sub->rbuf, sub->rbuf_len, -1, &out, &out_len) < 0) {
             sub->error = 1;
         } else {
-            free(sub->rbuf);
+            zfree(sub->rbuf);
             sub->rbuf = out;
             sub->rbuf_len = out_len;
             sub->rbuf_cap = out_len;
@@ -222,7 +222,7 @@ void fanout_sub_complete(Worker *w, FanoutSub *sub, const char *buf, int len, in
             sub->error = 1;
         else
             sub->rbuf_cap = sub->rbuf_len;
-    } else if ((sub->rbuf = malloc((size_t)len)) != NULL) {
+    } else if ((sub->rbuf = zmalloc((size_t)len)) != NULL) {
         memcpy(sub->rbuf, buf, (size_t)len);
         sub->rbuf_len = sub->rbuf_cap = len;
     } else {
@@ -298,7 +298,7 @@ static int resp_parse_int(const char *buf, int len, long long *val_out) {
 }
 
 static char *fanout_dup_bytes(const char *buf, int len, int *out_len) {
-    char *r = malloc((size_t)len);
+    char *r = zmalloc((size_t)len);
     if (!r) {
         *out_len = 0;
         return NULL;
@@ -357,7 +357,7 @@ static char *fanout_agg_ok(FanoutCtx *ctx, int *out_len) {
         FanoutSub *s = &ctx->subs[i];
         if (s->error || !s->rbuf || s->rbuf[0] != '+') {
             if (s->rbuf && s->rbuf_len > 0) {
-                char *r = malloc((size_t)s->rbuf_len);
+                char *r = zmalloc((size_t)s->rbuf_len);
                 if (!r) return NULL;
                 memcpy(r, s->rbuf, (size_t)s->rbuf_len);
                 *out_len = s->rbuf_len;
@@ -386,7 +386,7 @@ static char *fanout_agg_any_ok(FanoutCtx *ctx, int *out_len) {
         if (s->rbuf && s->rbuf_len > 0) last_err = s;
     }
     if (last_err) {
-        char *r = malloc((size_t)last_err->rbuf_len);
+        char *r = zmalloc((size_t)last_err->rbuf_len);
         if (!r) return NULL;
         memcpy(r, last_err->rbuf, (size_t)last_err->rbuf_len);
         *out_len = last_err->rbuf_len;
@@ -409,7 +409,7 @@ static char *fanout_agg_all_ok_bulk(FanoutCtx *ctx, int *out_len) {
         FanoutSub *s = &ctx->subs[i];
         if (s->error || !s->rbuf || s->rbuf[0] == '-') {
             if (s->rbuf && s->rbuf_len > 0) {
-                char *r = malloc((size_t)s->rbuf_len);
+                char *r = zmalloc((size_t)s->rbuf_len);
                 if (!r) return NULL;
                 memcpy(r, s->rbuf, (size_t)s->rbuf_len);
                 *out_len = s->rbuf_len;
@@ -422,7 +422,7 @@ static char *fanout_agg_all_ok_bulk(FanoutCtx *ctx, int *out_len) {
         }
     }
     FanoutSub *s0 = &ctx->subs[0];
-    char *r = malloc((size_t)s0->rbuf_len);
+    char *r = zmalloc((size_t)s0->rbuf_len);
     if (!r) return NULL;
     memcpy(r, s0->rbuf, (size_t)s0->rbuf_len);
     *out_len = s0->rbuf_len;
@@ -442,7 +442,7 @@ static char *fanout_agg_array(FanoutCtx *ctx, int *out_len) {
     for (int i = 0; i < ctx->nsubs; i++) {
         FanoutSub *s = &ctx->subs[i];
         if (s->error || !s->rbuf || s->rbuf_len < 1 || s->rbuf[0] != '-') continue;
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -461,7 +461,7 @@ static char *fanout_agg_array(FanoutCtx *ctx, int *out_len) {
     }
     char hdr[32];
     int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", total_elems);
-    char *out = malloc((size_t)(hdr_len + total_data + 1));
+    char *out = zmalloc((size_t)(hdr_len + total_data + 1));
     if (!out) return NULL;
     int off = 0;
     memcpy(out, hdr, (size_t)hdr_len);
@@ -530,7 +530,7 @@ static char *fanout_agg_slowlog_get(FanoutCtx *ctx, int *out_len) {
         if (s->error || !s->rbuf || s->rbuf_len < 1) continue;
         if (s->rbuf[0] == '-') {
             /* e.g. invalid count -- relay the backend's error verbatim */
-            char *r = malloc((size_t)s->rbuf_len);
+            char *r = zmalloc((size_t)s->rbuf_len);
             if (!r) return NULL;
             memcpy(r, s->rbuf, (size_t)s->rbuf_len);
             *out_len = s->rbuf_len;
@@ -539,7 +539,7 @@ static char *fanout_agg_slowlog_get(FanoutCtx *ctx, int *out_len) {
         if (s->rbuf[0] == '*' && atoi(s->rbuf + 1) > 0) total += atoi(s->rbuf + 1);
     }
 
-    SlowlogEntry *ents = malloc(sizeof(SlowlogEntry) * (size_t)(total > 0 ? total : 1));
+    SlowlogEntry *ents = zmalloc(sizeof(SlowlogEntry) * (size_t)(total > 0 ? total : 1));
     if (!ents) return NULL;
     int n = 0;
     for (int i = 0; i < ctx->nsubs; i++) {
@@ -570,9 +570,9 @@ static char *fanout_agg_slowlog_get(FanoutCtx *ctx, int *out_len) {
     int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", keep);
     int data = 0;
     for (int i = 0; i < keep; i++) data += ents[i].len;
-    char *out = malloc((size_t)(hdr_len + data + 1));
+    char *out = zmalloc((size_t)(hdr_len + data + 1));
     if (!out) {
-        free(ents);
+        zfree(ents);
         return NULL;
     }
     int o = 0;
@@ -582,7 +582,7 @@ static char *fanout_agg_slowlog_get(FanoutCtx *ctx, int *out_len) {
         memcpy(out + o, ents[i].p, (size_t)ents[i].len);
         o += ents[i].len;
     }
-    free(ents);
+    zfree(ents);
     *out_len = o;
     return out;
 }
@@ -646,7 +646,7 @@ static char *fanout_agg_hotkeys_get(FanoutCtx *ctx, int *out_len) {
         if (s->rbuf[0] == '-') {
             /* e.g. wrong arity, NOPERM or a backend without HOTKEYS --
              * relay the backend's error verbatim */
-            char *r = malloc((size_t)s->rbuf_len);
+            char *r = zmalloc((size_t)s->rbuf_len);
             if (!r) return NULL;
             memcpy(r, s->rbuf, (size_t)s->rbuf_len);
             *out_len = s->rbuf_len;
@@ -655,7 +655,7 @@ static char *fanout_agg_hotkeys_get(FanoutCtx *ctx, int *out_len) {
         if (s->rbuf[0] == '*' && atoi(s->rbuf + 1) > 0) total += atoi(s->rbuf + 1);
     }
 
-    HotkeyEntry *ents = malloc(sizeof(HotkeyEntry) * (size_t)(total > 0 ? total : 1));
+    HotkeyEntry *ents = zmalloc(sizeof(HotkeyEntry) * (size_t)(total > 0 ? total : 1));
     if (!ents) return NULL;
     int n = 0, data = 0;
     for (int i = 0; i < ctx->nsubs; i++) {
@@ -685,9 +685,9 @@ static char *fanout_agg_hotkeys_get(FanoutCtx *ctx, int *out_len) {
     }
     qsort(ents, (size_t)n, sizeof(HotkeyEntry), hotkey_entry_cmp);
 
-    char *out = malloc((size_t)(32 + data));
+    char *out = zmalloc((size_t)(32 + data));
     if (!out) {
-        free(ents);
+        zfree(ents);
         return NULL;
     }
     int o = snprintf(out, 32, "*%d\r\n", n);
@@ -697,7 +697,7 @@ static char *fanout_agg_hotkeys_get(FanoutCtx *ctx, int *out_len) {
         memcpy(out + o, ents[i].p, (size_t)ents[i].len);
         o += ents[i].len;
     }
-    free(ents);
+    zfree(ents);
     *out_len = o;
     return out;
 }
@@ -732,7 +732,7 @@ static int config_get_pairs(const char *buf, int len, ConfigPair **out) {
     const char *nl = memchr(buf, '\n', (size_t)len);
     if (cnt < 0 || cnt % 2 || !nl) return -1;
     int npairs = cnt / 2;
-    ConfigPair *pairs = malloc(sizeof(ConfigPair) * (size_t)(npairs ? npairs : 1));
+    ConfigPair *pairs = zmalloc(sizeof(ConfigPair) * (size_t)(npairs ? npairs : 1));
     if (!pairs) return -1;
     int off = (int)(nl - buf) + 1;
     for (int i = 0; i < npairs; i++) {
@@ -748,7 +748,7 @@ static int config_get_pairs(const char *buf, int len, ConfigPair **out) {
     *out = pairs;
     return npairs;
 bad:
-    free(pairs);
+    zfree(pairs);
     return -1;
 }
 
@@ -761,7 +761,7 @@ static char *node_failed(Worker *w, const FanoutSub *s, const char *what, int *o
     int len = snprintf(buf, sizeof(buf), "-ERR %s failed on %s %s:%d\r\n", what,
                        s->replica ? "replica" : "primary", n->ip, n->port);
     if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
-    char *r = malloc((size_t)len);
+    char *r = zmalloc((size_t)len);
     if (!r) return NULL;
     memcpy(r, buf, (size_t)len);
     *out_len = len;
@@ -776,7 +776,7 @@ static char *fanout_agg_all_nodes_ok(Worker *w, FanoutCtx *ctx, const char *what
         FanoutSub *s = &ctx->subs[i];
         if (s->error || !s->rbuf || s->rbuf_len < 1) return node_failed(w, s, what, out_len);
         if (s->rbuf[0] != '+') {
-            char *r = malloc((size_t)s->rbuf_len);
+            char *r = zmalloc((size_t)s->rbuf_len);
             if (!r) return NULL;
             memcpy(r, s->rbuf, (size_t)s->rbuf_len);
             *out_len = s->rbuf_len;
@@ -807,7 +807,7 @@ static char *fanout_agg_script_load(Worker *w, FanoutCtx *ctx, int *out_len) {
             pick = &ctx->subs[i];
             break;
         }
-    char *r = malloc((size_t)pick->rbuf_len);
+    char *r = zmalloc((size_t)pick->rbuf_len);
     if (!r) return NULL;
     memcpy(r, pick->rbuf, (size_t)pick->rbuf_len);
     *out_len = pick->rbuf_len;
@@ -830,7 +830,7 @@ static char *fanout_agg_config_get(Worker *w, FanoutCtx *ctx, int *out_len) {
             if (s->rbuf_len != first->rbuf_len || memcmp(s->rbuf, first->rbuf, (size_t)s->rbuf_len)) err = not_same;
         }
         if (!err) {
-            char *r = malloc((size_t)first->rbuf_len);
+            char *r = zmalloc((size_t)first->rbuf_len);
             if (!r) return NULL;
             memcpy(r, first->rbuf, (size_t)first->rbuf_len);
             *out_len = first->rbuf_len;
@@ -852,9 +852,9 @@ static char *fanout_agg_config_get(Worker *w, FanoutCtx *ctx, int *out_len) {
                 memcmp(pairs[j].name, base[j].name, (size_t)base[j].name_len) ||
                 memcmp(pairs[j].val, base[j].val, (size_t)base[j].val_len))
                 err = not_same;
-        free(pairs);
+        zfree(pairs);
     }
-    free(base);
+    zfree(base);
     if (err) {
         char *r = strdup(err);
         if (r) *out_len = (int)strlen(err);
@@ -867,7 +867,7 @@ static char *fanout_agg_config_get(Worker *w, FanoutCtx *ctx, int *out_len) {
     char hdr[32];
     int hl = ctx->client->resp == 3 ? snprintf(hdr, sizeof(hdr), "%%%d\r\n", nbase)
                                     : snprintf(hdr, sizeof(hdr), "*%d\r\n", nbase * 2);
-    char *r = malloc((size_t)(hl + first->rbuf_len - body));
+    char *r = zmalloc((size_t)(hl + first->rbuf_len - body));
     if (!r) return NULL;
     memcpy(r, hdr, (size_t)hl);
     memcpy(r + hl, first->rbuf + body, (size_t)(first->rbuf_len - body));
@@ -894,7 +894,7 @@ static char *fanout_agg_mget(FanoutCtx *ctx, int *out_len) {
         else
             total_size += el;
     }
-    char *out = malloc((size_t)total_size + 1);
+    char *out = zmalloc((size_t)total_size + 1);
     if (!out) return NULL;
     int off = 0;
     memcpy(out, hdr, (size_t)hdr_len);
@@ -983,7 +983,7 @@ static char *fanout_agg_scan(FanoutCtx *ctx, int *out_len) {
     for (int si = 0; si < ctx->nsubs; si++) {
         FanoutSub *s = &ctx->subs[si];
         if (s->error || !s->rbuf || s->rbuf_len < 1 || s->rbuf[0] != '-') continue;
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -1043,7 +1043,7 @@ static char *fanout_agg_scan(FanoutCtx *ctx, int *out_len) {
     char resp_hdr[64];
     int resp_hdr_len = snprintf(resp_hdr, sizeof(resp_hdr), "*2\r\n$%d\r\n", cursor_len);
     int total_size = resp_hdr_len + cursor_len + 2 + keys_hdr_len + total_data;
-    char *out = malloc((size_t)total_size + 1);
+    char *out = zmalloc((size_t)total_size + 1);
     if (!out) return NULL;
     int off = 0;
     memcpy(out + off, resp_hdr, (size_t)resp_hdr_len);
@@ -1081,11 +1081,11 @@ static int lcs_compute_len(const char *s1, int l1, const char *s2, int l2) {
         l1 = l2;
         l2 = x;
     }
-    int *prev = (int *)calloc((size_t)(l2 + 1), sizeof(int));
-    int *curr = (int *)calloc((size_t)(l2 + 1), sizeof(int));
+    int *prev = (int *)zcalloc((size_t)(l2 + 1), sizeof(int));
+    int *curr = (int *)zcalloc((size_t)(l2 + 1), sizeof(int));
     if (!prev || !curr) {
-        free(prev);
-        free(curr);
+        zfree(prev);
+        zfree(curr);
         return 0;
     }
     for (int i = 1; i <= l1; i++) {
@@ -1101,8 +1101,8 @@ static int lcs_compute_len(const char *s1, int l1, const char *s2, int l2) {
         curr = tmp;
     }
     int result = prev[l2];
-    free(prev);
-    free(curr);
+    zfree(prev);
+    zfree(curr);
     return result;
 }
 
@@ -1112,7 +1112,7 @@ static char *lcs_compute_string(const char *s1, int l1, const char *s2, int l2, 
         return strdup("");
     }
     int cols = l2 + 1;
-    int *dp = (int *)calloc((size_t)(l1 + 1) * (size_t)cols, sizeof(int));
+    int *dp = (int *)zcalloc((size_t)(l1 + 1) * (size_t)cols, sizeof(int));
     if (!dp) return NULL;
     for (int i = 1; i <= l1; i++)
         for (int j = 1; j <= l2; j++) {
@@ -1123,9 +1123,9 @@ static char *lcs_compute_string(const char *s1, int l1, const char *s2, int l2, 
                     dp[(i - 1) * cols + j] > dp[i * cols + (j - 1)] ? dp[(i - 1) * cols + j] : dp[i * cols + (j - 1)];
         }
     int len = dp[l1 * cols + l2];
-    char *result = (char *)malloc((size_t)len + 1);
+    char *result = (char *)zmalloc((size_t)len + 1);
     if (!result) {
-        free(dp);
+        zfree(dp);
         return NULL;
     }
     result[len] = '\0';
@@ -1141,7 +1141,7 @@ static char *lcs_compute_string(const char *s1, int l1, const char *s2, int l2, 
             j--;
     }
     *out_len = len;
-    free(dp);
+    zfree(dp);
     return result;
 }
 
@@ -1168,7 +1168,7 @@ static char *fanout_agg_lcs(FanoutCtx *ctx, int *out_len) {
         int len = lcs_compute_len(v1, v1len, v2, v2len);
         char tmp[32];
         int n = snprintf(tmp, sizeof(tmp), ":%d\r\n", len);
-        resp = (char *)malloc((size_t)n);
+        resp = (char *)zmalloc((size_t)n);
         if (resp) {
             memcpy(resp, tmp, (size_t)n);
             *out_len = n;
@@ -1179,7 +1179,7 @@ static char *fanout_agg_lcs(FanoutCtx *ctx, int *out_len) {
         if (!lcs) return NULL;
         char hdr[32];
         int hdr_len = snprintf(hdr, sizeof(hdr), "$%d\r\n", lcs_len);
-        resp = (char *)malloc((size_t)(hdr_len + lcs_len + 2));
+        resp = (char *)zmalloc((size_t)(hdr_len + lcs_len + 2));
         if (resp) {
             memcpy(resp, hdr, (size_t)hdr_len);
             memcpy(resp + hdr_len, lcs, (size_t)lcs_len);
@@ -1187,7 +1187,7 @@ static char *fanout_agg_lcs(FanoutCtx *ctx, int *out_len) {
             resp[hdr_len + lcs_len + 1] = '\n';
             *out_len = hdr_len + lcs_len + 2;
         }
-        free(lcs);
+        zfree(lcs);
     }
     return resp;
 }
@@ -1253,7 +1253,7 @@ static char *fanout_agg_function_stats(Worker *w, FanoutCtx *ctx, int *out_len) 
         int engines_hdr_len = (int)strlen(engines_hdr);
 
         int total = hdr_len + rs_len + engines_hdr_len + en_len;
-        char *entry = malloc((size_t)total);
+        char *entry = zmalloc((size_t)total);
         if (!entry) continue;
         int off = 0;
         memcpy(entry + off, hdr, (size_t)hdr_len);
@@ -1284,9 +1284,9 @@ static char *fanout_agg_function_stats(Worker *w, FanoutCtx *ctx, int *out_len) 
     int total = outer_hdr_len;
     for (int i = 0; i < nentries; i++) total += entry_lens[i];
 
-    char *out = malloc((size_t)total);
+    char *out = zmalloc((size_t)total);
     if (!out) {
-        for (int i = 0; i < nentries; i++) free(entries[i]);
+        for (int i = 0; i < nentries; i++) zfree(entries[i]);
         return NULL;
     }
     int off = 0;
@@ -1295,7 +1295,7 @@ static char *fanout_agg_function_stats(Worker *w, FanoutCtx *ctx, int *out_len) 
     for (int i = 0; i < nentries; i++) {
         memcpy(out + off, entries[i], (size_t)entry_lens[i]);
         off += entry_lens[i];
-        free(entries[i]);
+        zfree(entries[i]);
     }
     *out_len = off;
     return out;
@@ -1328,7 +1328,7 @@ static char *resp_array_replace(const char *src, int len, int n, int idx, const 
     int el;
     const char *e = resp_array_nth(src, len, idx, &el);
     if (!e) return NULL;
-    char *out = malloc((size_t)(len - el + rep_len));
+    char *out = zmalloc((size_t)(len - el + rep_len));
     if (!out) return NULL;
     (void)n;
     int head = (int)(e - src), tail = len - head - el;
@@ -1349,7 +1349,7 @@ static char *subcmds_filter(const char *arr, int len, int pairs, int *out_len) {
     int n = arr[0] == '*' ? atoi(arr + 1) : -1;
     int step = pairs ? 2 : 1;
     if (n <= 0 || n % step) return NULL;
-    char *out = malloc((size_t)len + 32);
+    char *out = zmalloc((size_t)len + 32);
     if (!out) return NULL;
     int off = 32, kept = 0;
     for (int i = 0; i < n; i += step) {
@@ -1357,7 +1357,7 @@ static char *subcmds_filter(const char *arr, int len, int pairs, int *out_len) {
         const char *e = resp_array_nth(arr, len, i, &el);
         const char *e2 = pairs ? resp_array_nth(arr, len, i + 1, &el2) : NULL;
         if (!e || (pairs && !e2)) {
-            free(out);
+            zfree(out);
             return NULL;
         }
         const char *name = pairs ? e : resp_array_nth(e, el, 0, &nl);
@@ -1374,7 +1374,7 @@ static char *subcmds_filter(const char *arr, int len, int pairs, int *out_len) {
         kept += step;
     }
     if (kept == n) {
-        free(out);
+        zfree(out);
         return NULL;
     }
     char hdr[32];
@@ -1397,7 +1397,7 @@ static char *command_info_entry_filter(const char *e, int el, int *out_len) {
     char *f = subcmds_filter(subs, sl, 0, &fl);
     if (!f) return NULL;
     char *out = resp_array_replace(e, el, n, 9, f, fl, out_len);
-    free(f);
+    zfree(f);
     return out;
 }
 
@@ -1418,7 +1418,7 @@ static char *command_docs_entry_filter(const char *d, int dl, int *out_len) {
         char *f = subcmds_filter(v, vl, 1, &fl);
         if (!f) return NULL;
         char *out = resp_array_replace(d, dl, n, i + 1, f, fl, out_len);
-        free(f);
+        zfree(f);
         return out;
     }
     return NULL;
@@ -1429,7 +1429,7 @@ static char *command_info_build_array(const char **elems, const int *elem_lens, 
     int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", n);
     int total = hdr_len;
     for (int i = 0; i < n; i++) total += elem_lens[i];
-    char *out = malloc((size_t)total);
+    char *out = zmalloc((size_t)total);
     if (!out) return NULL;
     int off = 0;
     memcpy(out, hdr, (size_t)hdr_len);
@@ -1455,7 +1455,7 @@ static char *fanout_agg_command_info_all(FanoutCtx *ctx, int *out_len) {
         return r;
     }
     if (s->rbuf[0] != '*') {
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -1492,7 +1492,7 @@ static char *fanout_agg_command_info_all(FanoutCtx *ctx, int *out_len) {
         }
     }
     char *r = command_info_build_array(elems, elem_lens, kept, out_len);
-    for (int i = 0; i < nowned; i++) free(owned[i]);
+    for (int i = 0; i < nowned; i++) zfree(owned[i]);
     return r;
 }
 
@@ -1508,7 +1508,7 @@ static char *fanout_agg_command_info_named(FanoutCtx *ctx, int *out_len) {
         return r;
     }
     if (s->rbuf[0] != '*') {
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -1559,7 +1559,7 @@ static char *fanout_agg_command_info_named(FanoutCtx *ctx, int *out_len) {
         }
     }
     char *r = command_info_build_array(elems, elem_lens, n, out_len);
-    for (int i = 0; i < nowned; i++) free(owned[i]);
+    for (int i = 0; i < nowned; i++) zfree(owned[i]);
     return r;
 }
 
@@ -1699,7 +1699,7 @@ static char *fanout_agg_command_docs(FanoutCtx *ctx, int *out_len) {
         return r;
     }
     if (s->rbuf[0] != '*') {
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -1740,16 +1740,16 @@ static char *fanout_agg_command_docs(FanoutCtx *ctx, int *out_len) {
     }
     if (ctx->client->resp != 3) {
         char *r = command_info_build_array(elems, elem_lens, kept, out_len);
-        for (int i = 0; i < nowned; i++) free(owned[i]);
+        for (int i = 0; i < nowned; i++) zfree(owned[i]);
         return r;
     }
 
     /* The re-encoded reply is never longer than the RESP2 one. */
     int total = 32;
     for (int i = 0; i < kept; i++) total += elem_lens[i];
-    char *out = malloc((size_t)total);
+    char *out = zmalloc((size_t)total);
     if (!out) {
-        for (int i = 0; i < nowned; i++) free(owned[i]);
+        for (int i = 0; i < nowned; i++) zfree(owned[i]);
         return NULL;
     }
     int off = snprintf(out, 32, "%%%d\r\n", kept / 2);
@@ -1758,7 +1758,7 @@ static char *fanout_agg_command_docs(FanoutCtx *ctx, int *out_len) {
         off += elem_lens[i];
         off += command_docs_to_resp3(elems[i + 1], elem_lens[i + 1], out + off);
     }
-    for (int i = 0; i < nowned; i++) free(owned[i]);
+    for (int i = 0; i < nowned; i++) zfree(owned[i]);
     *out_len = off;
     return out;
 }
@@ -1776,7 +1776,7 @@ static char *fanout_agg_command_list(FanoutCtx *ctx, int *out_len) {
         return r;
     }
     if (s->rbuf[0] != '*') {
-        char *r = malloc((size_t)s->rbuf_len);
+        char *r = zmalloc((size_t)s->rbuf_len);
         if (!r) return NULL;
         memcpy(r, s->rbuf, (size_t)s->rbuf_len);
         *out_len = s->rbuf_len;
@@ -1833,7 +1833,7 @@ static char *fanout_agg_command_count(FanoutCtx *ctx, int *out_len) {
     }
     char tmp[32];
     int tl = snprintf(tmp, sizeof(tmp), ":%d\r\n", count);
-    char *r = malloc((size_t)tl);
+    char *r = zmalloc((size_t)tl);
     if (!r) return NULL;
     memcpy(r, tmp, (size_t)tl);
     *out_len = tl;
@@ -1842,9 +1842,9 @@ static char *fanout_agg_command_count(FanoutCtx *ctx, int *out_len) {
 
 void fanout_send_response(Worker *w, ClientConn *client, char *resp, int resp_len) {
     if (client->wbuf_cap < resp_len) {
-        char *tmp = realloc(client->wbuf, (size_t)resp_len);
+        char *tmp = zrealloc(client->wbuf, (size_t)resp_len);
         if (!tmp) {
-            free(resp);
+            zfree(resp);
             client_send_error(w, client, "out of memory");
             /* Drop the command, or the next read would parse and run it
              * again. */
@@ -1861,7 +1861,7 @@ void fanout_send_response(Worker *w, ClientConn *client, char *resp, int resp_le
     memcpy(client->wbuf, resp, (size_t)resp_len);
     client->wbuf_len = resp_len;
     client->wbuf_off = 0;
-    free(resp);
+    zfree(resp);
     client->pbuf_len = 0;
     client->hbuf_len = 0;
     client->using_pbuf = 0;
@@ -1966,7 +1966,7 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
     if (req) {
         req->fanout = NULL;
         mux_req_complete(w, req, resp, resp_len);
-        free(resp);
+        zfree(resp);
         return;
     }
     client->fanout_ctx = NULL;
@@ -2025,7 +2025,7 @@ static int fanout_send_sub_pooled(Worker *w, FanoutSub *sub, int db, const char 
  * such a sub never follows a -MOVED/-ASK (see sub->no_redirect). */
 static int fanout_send_sub_queued(Worker *w, FanoutSub *sub, ConnPool *pool, const char *cmd_buf, int cmd_len) {
     sub->no_redirect = 1;
-    sub->cmd = malloc((size_t)cmd_len);
+    sub->cmd = zmalloc((size_t)cmd_len);
     if (sub->cmd) {
         memcpy(sub->cmd, cmd_buf, (size_t)cmd_len);
         sub->cmd_len = cmd_len;
@@ -2069,7 +2069,7 @@ static int fanout_sub_write(Worker *w, FanoutSub *sub, PoolConn *conn, const cha
     }
 
     if (conn->wbuf_cap < ask_len + len) {
-        char *tmp = realloc(conn->wbuf, (size_t)(ask_len + len));
+        char *tmp = zrealloc(conn->wbuf, (size_t)(ask_len + len));
         if (!tmp) {
             conn->fanout_sub = NULL;
             pool_release(w, conn);
@@ -2095,7 +2095,7 @@ static void fanout_dispatch_sub(Worker *w, FanoutCtx *ctx, int sub_idx, const ch
     /* The command is kept, to resend it after a -MOVED/-ASK (see mux.c and
      * fanout_sub_redirect()); without it such a reply becomes TRYAGAIN. */
     ctx->db = ctx->client->db;
-    sub->cmd = malloc((size_t)cmdlen);
+    sub->cmd = zmalloc((size_t)cmdlen);
     if (sub->cmd) {
         memcpy(sub->cmd, cmdbuf, (size_t)cmdlen);
         sub->cmd_len = cmdlen;
@@ -2218,7 +2218,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
             FANOUT_RESET_CLIENT(client);
             return;
         }
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -2253,7 +2253,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
                 continue;
             }
             fanout_dispatch_sub(w, ctx, i, cmdbuf, cmdlen);
-            free(cmdbuf);
+            zfree(cmdbuf);
         }
         if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
         fanout_mux_dispatched(w, client, fd);
@@ -2261,7 +2261,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
     }
 
     if (is_msetex) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -2298,7 +2298,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
                 continue;
             }
             fanout_dispatch_sub(w, ctx, i, cmdbuf, cmdlen);
-            free(cmdbuf);
+            zfree(cmdbuf);
         }
         if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
         fanout_mux_dispatched(w, client, fd);
@@ -2325,7 +2325,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
         sub_arglens[s]++;
     }
 
-    FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+    FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
     if (!ctx) {
         client_send_error(w, client, "out of memory");
         close_client(w, client);
@@ -2335,8 +2335,8 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
     snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
     if (fanout_init_subs(w, client, ctx, nsubs) < 0) return;
     if (is_mget) {
-        ctx->mget_sub = malloc((size_t)nkeys * sizeof(*ctx->mget_sub));
-        ctx->mget_pos = malloc((size_t)nkeys * sizeof(*ctx->mget_pos));
+        ctx->mget_sub = zmalloc((size_t)nkeys * sizeof(*ctx->mget_sub));
+        ctx->mget_pos = zmalloc((size_t)nkeys * sizeof(*ctx->mget_pos));
         if (!ctx->mget_sub || !ctx->mget_pos) {
             fanout_ctx_free(ctx);
             client_send_error(w, client, "out of memory");
@@ -2407,7 +2407,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
             continue;
         }
         fanout_dispatch_sub(w, ctx, s, cmdbuf, cmdlen);
-        free(cmdbuf);
+        zfree(cmdbuf);
     }
 
     if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
@@ -2421,11 +2421,11 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
         FANOUT_RESET_CLIENT(client);
         return;
     }
-    const char **args = malloc((size_t)argc * 2 * sizeof(*args));
-    int *scratch = malloc((size_t)argc * 7 * sizeof(*scratch));
+    const char **args = zmalloc((size_t)argc * 2 * sizeof(*args));
+    int *scratch = zmalloc((size_t)argc * 7 * sizeof(*scratch));
     if (!args || !scratch) {
-        free(args);
-        free(scratch);
+        zfree(args);
+        zfree(scratch);
         client_send_error(w, client, "out of memory");
         close_client(w, client);
         return;
@@ -2437,8 +2437,8 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
     } else {
         fanout_dispatch_args(w, client, cmd, args, scratch, nargs, args + argc, scratch + argc);
     }
-    free(args);
-    free(scratch);
+    zfree(args);
+    zfree(scratch);
 }
 
 /* ── PUBSUB inspect aggregation helpers ─────────────────────────────── */
@@ -2491,7 +2491,7 @@ static char *fanout_agg_pubsub_channels(FanoutCtx *ctx, int *out_len) {
 
     char hdr[32];
     int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", nkeep);
-    char *out = malloc((size_t)(hdr_len + data_bytes + 1));
+    char *out = zmalloc((size_t)(hdr_len + data_bytes + 1));
     if (!out) return NULL;
     int off = 0;
     memcpy(out, hdr, (size_t)hdr_len);
@@ -2546,7 +2546,7 @@ static char *fanout_agg_pubsub_numsub(FanoutCtx *ctx, int *out_len) {
     if (err || base < 0) {
         if (!err) err = "*0\r\n";
         if (!errlen) errlen = (int)strlen(err);
-        char *r = malloc((size_t)errlen);
+        char *r = zmalloc((size_t)errlen);
         if (!r) return NULL;
         memcpy(r, err, (size_t)errlen);
         *out_len = errlen;
@@ -2556,7 +2556,7 @@ static char *fanout_agg_pubsub_numsub(FanoutCtx *ctx, int *out_len) {
     /* The base reply's names, plus room for each count to grow. */
     const FanoutSub *bs = &ctx->subs[base];
     int cap = bs->rbuf_len + (n / 2 + 1) * 24;
-    char *out = malloc((size_t)cap);
+    char *out = zmalloc((size_t)cap);
     if (!out) return NULL;
     int off = offs[base];
     memcpy(out, bs->rbuf, (size_t)off); /* "*n\r\n" */
@@ -2586,10 +2586,10 @@ static char *fanout_agg_pubsub_numsub(FanoutCtx *ctx, int *out_len) {
     return out;
 
 bad:
-    free(out);
+    zfree(out);
     {
         static const char BAD[] = "-ERR malformed PUBSUB reply from a cluster node\r\n";
-        char *r = malloc(sizeof(BAD) - 1);
+        char *r = zmalloc(sizeof(BAD) - 1);
         if (!r) return NULL;
         memcpy(r, BAD, sizeof(BAD) - 1);
         *out_len = (int)sizeof(BAD) - 1;
@@ -2717,7 +2717,7 @@ static void pubsub_inspect_error(Worker *w, ClientConn *client, const char *msg)
 static void pubsub_inspect_begin(Worker *w, ClientConn *client) {
     client->state = CS_BUFFERING_CMD;
     if (client->pbuf_cap < client->hbuf_len) {
-        char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+        char *tmp = zrealloc(client->pbuf, (size_t)client->hbuf_len + 4096);
         if (!tmp) {
             close_client(w, client);
             return;
@@ -2777,9 +2777,9 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -2790,7 +2790,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
 
         pubsub_inspect_done(w, client);
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -2805,9 +2805,9 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -2818,7 +2818,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
 
         pubsub_inspect_done(w, client);
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -2832,7 +2832,7 @@ void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client) {
             pubsub_inspect_done(w, client);
             return;
         }
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -2883,9 +2883,9 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -2895,7 +2895,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -2917,7 +2917,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
             if (end == tmp || *end || count < -1) count = -1;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -2944,9 +2944,9 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -2956,7 +2956,7 @@ void handle_slowlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -2991,7 +2991,7 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * is forwarded verbatim, so a node rejects extra arguments itself and
      * its error is relayed as-is. */
     if (!strcmp(subcmd, "GET")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -3008,7 +3008,7 @@ void handle_hotkeys_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* HOTKEYS RESET — fan-out to all primary nodes, reply +OK if all succeed.
      * Also forwarded verbatim, for the same arity check. */
     if (!strcmp(subcmd, "RESET")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -3058,7 +3058,7 @@ void handle_config_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client_reject_error(w, client, "unsupport command");
         return;
     }
-    FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+    FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
     if (!ctx) {
         client_send_error(w, client, "out of memory");
         close_client(w, client);
@@ -3097,7 +3097,7 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * nodes, sum the per-node counts. The type argument is forwarded verbatim
      * from the client's original request; the backend validates it. */
     if (!strcmp(subcmd, "LEN")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -3130,7 +3130,7 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
             if (end == tmp || *end || count < -1) count = -1;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -3148,7 +3148,7 @@ void handle_commandlog_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* COMMANDLOG RESET <slow|large-request|large-reply> — fan-out to all
      * primary nodes, reply +OK if all succeed. */
     if (!strcmp(subcmd, "RESET")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -3196,7 +3196,7 @@ void send_multibulk_reply(Worker *w, ClientConn *client, const char **lines, int
     int total = 32;
     for (int i = 0; i < n; i++) total += 32 + (int)strlen(lines[i]);
     if (client->wbuf_cap < total) {
-        char *tmp = realloc(client->wbuf, (size_t)total);
+        char *tmp = zrealloc(client->wbuf, (size_t)total);
         if (!tmp) {
             client_reject_error(w, client, "oom");
             return;
@@ -3385,7 +3385,7 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
         char idbuf[32];
         int idlen = snprintf(idbuf, sizeof(idbuf), ":%lld\r\n", client->id);
         if (client->wbuf_cap < idlen) {
-            char *tmp = realloc(client->wbuf, (size_t)idlen);
+            char *tmp = zrealloc(client->wbuf, (size_t)idlen);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -3408,7 +3408,7 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
     if (!strcmp(subcmd, "GETNAME")) {
         int total = client->namelen + 16;
         if (client->wbuf_cap < total) {
-            char *tmp = realloc(client->wbuf, (size_t)total);
+            char *tmp = zrealloc(client->wbuf, (size_t)total);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -3459,7 +3459,7 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
         line[len++] = '\n';
         int total = len + 16;
         if (client->wbuf_cap < total) {
-            char *tmp = realloc(client->wbuf, (size_t)total);
+            char *tmp = zrealloc(client->wbuf, (size_t)total);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -3495,7 +3495,7 @@ void handle_client_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
         const char *ok = "+OK\r\n";
         if (client->wbuf_cap < 5) {
-            char *tmp = realloc(client->wbuf, 8);
+            char *tmp = zrealloc(client->wbuf, 8);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -3563,7 +3563,7 @@ void handle_cluster_cmd(Worker *w, ClientConn *client, int cmdlen) {
     char reply[16];
     int reply_len = snprintf(reply, sizeof(reply), ":%d\r\n", key_slot(key, keylen));
     if (client->wbuf_cap < reply_len) {
-        char *tmp = realloc(client->wbuf, (size_t)reply_len);
+        char *tmp = zrealloc(client->wbuf, (size_t)reply_len);
         if (!tmp) {
             client_send_error(w, client, "oom");
             client->hbuf_len = 0;
@@ -3643,9 +3643,9 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3655,7 +3655,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3673,9 +3673,9 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3687,7 +3687,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int targets[MAX_FANOUT_SUBS];
         int ntargets = fanout_primary_replica_targets(w, targets);
         fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3711,9 +3711,9 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3725,7 +3725,7 @@ void handle_script_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int targets[MAX_FANOUT_SUBS];
         int ntargets = fanout_primary_replica_targets(w, targets);
         fanout_to_nodes(w, client, ctx, built, built_len, targets, ntargets);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3807,9 +3807,9 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3819,7 +3819,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3836,9 +3836,9 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3848,7 +3848,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3871,9 +3871,9 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3883,7 +3883,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3900,9 +3900,9 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3912,7 +3912,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3955,9 +3955,9 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -3967,7 +3967,7 @@ void handle_function_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_all_primaries(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -3979,7 +3979,7 @@ void send_bulk_reply(Worker *w, ClientConn *client, const char *data, int len) {
     int hdr_len = snprintf(hdr, sizeof(hdr), "$%d\r\n", len);
     int reply_len = hdr_len + len + 2;
     if (client->wbuf_cap < reply_len) {
-        char *tmp = realloc(client->wbuf, (size_t)reply_len);
+        char *tmp = zrealloc(client->wbuf, (size_t)reply_len);
         if (!tmp) {
             client_send_error(w, client, "oom");
             client->hbuf_len = 0;
@@ -4006,7 +4006,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
     /* Bare COMMAND (no subcommand) has the same reply shape as COMMAND INFO
      * with no arguments, so it reuses that path verbatim. */
     if (!resp_get_nth_arg(client->pbuf, client->pbuf_len, 1, &sub, &sublen)) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -4040,7 +4040,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         int tmplen;
         int has_args = resp_get_nth_arg(client->pbuf, client->pbuf_len, 2, &tmp, &tmplen);
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -4058,7 +4058,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * the reply is post-processed so it only reflects what this proxy
      * itself supports (see fanout_agg_command_docs). */
     if (!strcmp(subcmd, "DOCS")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -4076,7 +4076,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
      * the reply is post-processed so it only lists commands this proxy
      * itself supports (see fanout_agg_command_list). */
     if (!strcmp(subcmd, "LIST")) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -4104,9 +4104,9 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
             return;
         }
 
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+        FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
         if (!ctx) {
-            free(built);
+            zfree(built);
             client_send_error(w, client, "out of memory");
             close_client(w, client);
             return;
@@ -4116,7 +4116,7 @@ void handle_command_cmd(Worker *w, ClientConn *client, int cmdlen) {
         client->fanout_ctx = ctx;
 
         fanout_one_primary(w, client, ctx, built, built_len);
-        free(built);
+        zfree(built);
         return;
     }
 
@@ -4216,7 +4216,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         }
         const char *pong = "+PONG\r\n";
         if (client->wbuf_cap < 7) {
-            char *tmp = realloc(client->wbuf, 8);
+            char *tmp = zrealloc(client->wbuf, 8);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -4254,7 +4254,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         int reply_len =
             snprintf(reply, sizeof(reply), "*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", sec_len, sec, usec_len, usec);
         if (client->wbuf_cap < reply_len) {
-            char *tmp = realloc(client->wbuf, (size_t)reply_len);
+            char *tmp = zrealloc(client->wbuf, (size_t)reply_len);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -4303,7 +4303,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         }
         const char *ok = "+OK\r\n";
         if (client->wbuf_cap < 5) {
-            char *tmp = realloc(client->wbuf, 8);
+            char *tmp = zrealloc(client->wbuf, 8);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -4345,9 +4345,9 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
                 return;
             }
             if (client->pbuf_cap < built_len) {
-                char *tmp = realloc(client->pbuf, (size_t)built_len);
+                char *tmp = zrealloc(client->pbuf, (size_t)built_len);
                 if (!tmp) {
-                    free(built);
+                    zfree(built);
                     client_send_error(w, client, "out of memory");
                     client->hbuf_len = 0;
                     return;
@@ -4358,7 +4358,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
             memcpy(client->pbuf, built, (size_t)built_len);
             client->pbuf_len = built_len;
             client->using_pbuf = 1;
-            free(built);
+            zfree(built);
         }
         int ni = topo_first_primary(w);
         route_to_node(w, client, ni);
@@ -4368,7 +4368,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
     int target_nodes[MAX_NODES];
     int ntargets = topo_all_primaries(w, target_nodes);
 
-    FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+    FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
     if (!ctx) {
         client_send_error(w, client, "out of memory");
         close_client(w, client);
@@ -4418,7 +4418,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         }
 
         if (conn->wbuf_cap < cmdlen) {
-            char *tmp = realloc(conn->wbuf, (size_t)cmdlen);
+            char *tmp = zrealloc(conn->wbuf, (size_t)cmdlen);
             if (!tmp) {
                 pool_release(w, conn);
                 sub->error = 1;
@@ -4486,7 +4486,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         const char *resp = "*2\r\n$1\r\n0\r\n*0\r\n";
         int rlen = (int)strlen(resp);
         if (client->wbuf_cap < rlen) {
-            char *tmp = realloc(client->wbuf, (size_t)rlen + 1);
+            char *tmp = zrealloc(client->wbuf, (size_t)rlen + 1);
             if (!tmp) {
                 client_send_error(w, client, "oom");
                 client->hbuf_len = 0;
@@ -4504,7 +4504,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
 
-    FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
+    FanoutCtx *ctx = zcalloc(1, sizeof(FanoutCtx));
     if (!ctx) {
         client_send_error(w, client, "out of memory");
         close_client(w, client);
@@ -4579,14 +4579,14 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
 
         if (client->acl_authenticated) {
             if (acl_send_sub(w, sub, sub_cmd, sub_cmdlen, 0) < 0) fanout_sub_fail(ctx, sub);
-            free(sub_cmd);
+            zfree(sub_cmd);
             continue;
         }
 
         ConnPool *pool = &grp->node_pools[ni].pools[POOL_NORMAL];
         PoolConn *conn = pool_acquire_nb(w, pool);
         if (!conn) {
-            free(sub_cmd);
+            zfree(sub_cmd);
             sub->error = 1;
             sub->done = 1;
             ctx->had_error = 1;
@@ -4604,7 +4604,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
              * SCAN sub-command and let handle_resp3_handshake_readable()
              * flush it once this connection has upgraded. */
             int derr = resp3_defer_append(conn, sub_cmd, sub_cmdlen) < 0 || resp3_start_conn_upgrade(w, conn) < 0;
-            free(sub_cmd);
+            zfree(sub_cmd);
             if (derr) {
                 conn->fanout_sub = NULL;
                 pool_destroy_conn(w, conn);
@@ -4618,9 +4618,9 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         }
 
         if (conn->wbuf_cap < sub_cmdlen) {
-            char *tmp = realloc(conn->wbuf, (size_t)sub_cmdlen);
+            char *tmp = zrealloc(conn->wbuf, (size_t)sub_cmdlen);
             if (!tmp) {
-                free(sub_cmd);
+                zfree(sub_cmd);
                 conn->fanout_sub = NULL;
                 pool_release(w, conn);
                 sub->conn = NULL;
@@ -4636,7 +4636,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         memcpy(conn->wbuf, sub_cmd, (size_t)sub_cmdlen);
         conn->wbuf_len = sub_cmdlen;
         conn->wbuf_off = 0;
-        free(sub_cmd);
+        zfree(sub_cmd);
         fd_watch(w, conn->fd, EL_WRITABLE);
     }
 

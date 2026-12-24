@@ -145,7 +145,7 @@ static void txn_reset_queue(ClientConn *cl) {
 static int txn_push_name(ClientConn *cl) {
     if (cl->txn_ncmds == cl->txn_cmds_cap) {
         int nc = cl->txn_cmds_cap ? cl->txn_cmds_cap * 2 : 16;
-        char(*tmp)[24] = realloc(cl->txn_cmds, (size_t)nc * sizeof(*tmp));
+        char(*tmp)[24] = zrealloc(cl->txn_cmds, (size_t)nc * sizeof(*tmp));
         if (!tmp) return -1; /* only costs the per-element RESP2 downgrade */
         cl->txn_cmds = tmp;
         cl->txn_cmds_cap = nc;
@@ -160,7 +160,7 @@ static int txn_buf_append(ClientConn *cl, const char *buf, int len) {
     if (cl->txn_buf_cap < cl->txn_buf_len + len) {
         int nc = cl->txn_buf_cap ? cl->txn_buf_cap : 4096;
         while (nc < cl->txn_buf_len + len) nc *= 2;
-        char *tmp = realloc(cl->txn_buf, (size_t)nc);
+        char *tmp = zrealloc(cl->txn_buf, (size_t)nc);
         if (!tmp) return -1;
         cl->txn_buf = tmp;
         cl->txn_buf_cap = nc;
@@ -227,7 +227,7 @@ void txn_on_conn(ClientConn *cl, PoolConn *conn) {
 /* Puts buf[0..len) on conn as the next request, the client waiting on it. */
 static int txn_write(Worker *w, ClientConn *cl, PoolConn *conn, const char *buf, int len) {
     if (conn->wbuf_cap < len) {
-        char *tmp = realloc(conn->wbuf, (size_t)len);
+        char *tmp = zrealloc(conn->wbuf, (size_t)len);
         if (!tmp) {
             client_send_error(w, cl, "out of memory");
             close_client(w, cl);
@@ -341,10 +341,10 @@ void txn_client_free(Worker *w, ClientConn *cl) {
         pool_destroy_conn(w, c);
     }
     /* An ACL user's pinned connection goes with acl_teardown_all(). */
-    free(cl->txn_cmds);
+    zfree(cl->txn_cmds);
     cl->txn_cmds = NULL;
     cl->txn_ncmds = cl->txn_cmds_cap = 0;
-    free(cl->txn_buf);
+    zfree(cl->txn_buf);
     cl->txn_buf = NULL;
     cl->txn_buf_len = cl->txn_buf_cap = 0;
 }
@@ -600,11 +600,11 @@ static void txn_queue(Worker *w, ClientConn *cl, const char *cmd, const char *ke
 static void txn_watch_complete(Worker *w, ClientConn *cl) {
     int argc = atoi(cl->pbuf + 1);
     int nkeys = argc - 1;
-    const char **kp = malloc((size_t)(nkeys > 0 ? nkeys : 1) * sizeof(*kp));
-    int *kl = malloc((size_t)(nkeys > 0 ? nkeys : 1) * sizeof(*kl));
+    const char **kp = zmalloc((size_t)(nkeys > 0 ? nkeys : 1) * sizeof(*kp));
+    int *kl = zmalloc((size_t)(nkeys > 0 ? nkeys : 1) * sizeof(*kl));
     if (!kp || !kl) {
-        free(kp);
-        free(kl);
+        zfree(kp);
+        zfree(kl);
         client_send_error(w, cl, "out of memory");
         close_client(w, cl);
         return;
@@ -618,8 +618,8 @@ static void txn_watch_complete(Worker *w, ClientConn *cl) {
         else if (s != slot)
             cross = 1;
     }
-    free(kp);
-    free(kl);
+    zfree(kp);
+    zfree(kl);
     if (n <= 0) {
         client_reject_error(w, cl, "wrong number of arguments for 'watch' command");
         return;
@@ -836,7 +836,7 @@ void txn_dispatch(Worker *w, ClientConn *cl, const char *cmd, const char *key, i
  * just forwarded. -1 if the client had to be closed. */
 static int txn_reply_local(Worker *w, ClientConn *cl, const char *reply, int len) {
     if (cl->wbuf_cap < len) {
-        char *tmp = realloc(cl->wbuf, (size_t)len);
+        char *tmp = zrealloc(cl->wbuf, (size_t)len);
         if (!tmp) {
             client_send_error(w, cl, "out of memory");
             close_client(w, cl);
@@ -886,7 +886,7 @@ static int txn_downgrade_exec(const ClientConn *cl, const char *buf, int len, ch
     if (n <= 0) return resp3_downgrade_reply(buf, len, 0, 0, out, out_len);
     int hdr = (int)(eol - buf) + 1;
     int cap = len + 64, olen = 0;
-    char *o = malloc((size_t)cap);
+    char *o = zmalloc((size_t)cap);
     if (!o) return -1;
     memcpy(o, buf, (size_t)hdr);
     olen = hdr;
@@ -894,7 +894,7 @@ static int txn_downgrade_exec(const ClientConn *cl, const char *buf, int len, ch
     for (int i = 0; i < n; i++) {
         int el = resp_response_len(buf + off, len - off);
         if (el <= 0) {
-            free(o);
+            zfree(o);
             return -1;
         }
         const char *name = i < cl->txn_ncmds ? cl->txn_cmds[i] : "";
@@ -902,22 +902,22 @@ static int txn_downgrade_exec(const ClientConn *cl, const char *buf, int len, ch
         int dl;
         if (resp3_downgrade_reply(buf + off, el, cmd_resp2_nil_array_depth(name), cmd_resp3_pair_transform(name), &d,
                                   &dl) < 0) {
-            free(o);
+            zfree(o);
             return -1;
         }
         if (olen + dl > cap) {
             while (olen + dl > cap) cap *= 2;
-            char *tmp = realloc(o, (size_t)cap);
+            char *tmp = zrealloc(o, (size_t)cap);
             if (!tmp) {
-                free(d);
-                free(o);
+                zfree(d);
+                zfree(o);
                 return -1;
             }
             o = tmp;
         }
         memcpy(o + olen, d, (size_t)dl);
         olen += dl;
-        free(d);
+        zfree(d);
         off += el;
     }
     *out = o;
@@ -936,7 +936,7 @@ static int txn_deliver(Worker *w, ClientConn *cl, PoolConn *conn, const char *bu
             return -1;
         }
         int r = txn_reply_local(w, cl, out, out_len);
-        free(out);
+        zfree(out);
         return r;
     }
     int dr = deliver_backend_reply(w, cl, conn, buf, len);
@@ -1094,7 +1094,7 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
             }
             /* MULTI refused: the command never went out. */
             int op = cl->txn_saved_op;
-            char *copy = malloc((size_t)rlen);
+            char *copy = zmalloc((size_t)rlen);
             if (!copy) {
                 client_send_error(w, cl, "out of memory");
                 close_client(w, cl);
@@ -1109,7 +1109,7 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
                 txn_unbind(w, cl, 0); /* EXEC: may still hold a WATCH */
             }
             client_reject_cmd(w, cl, copy, rlen);
-            free(copy);
+            zfree(copy);
             txn_maybe_finish(cl);
             return 0;
         }
@@ -1163,7 +1163,7 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
                 cl->txn_multi_sent = 1;
                 int extra = phase == TXN_OP_EXEC ? (int)sizeof(CMD_EXEC) - 1 : 0;
                 int total = cl->txn_buf_len + extra;
-                char *payload = malloc((size_t)(total > 0 ? total : 1));
+                char *payload = zmalloc((size_t)(total > 0 ? total : 1));
                 if (!payload) {
                     client_send_error(w, cl, "out of memory");
                     close_client(w, cl);
@@ -1176,7 +1176,7 @@ static int txn_reply(Worker *w, ClientConn *cl, PoolConn *conn, int rlen) {
                 cl->txn_replay_moved = -1;
                 cl->txn_op = TXN_OP_REPLAY;
                 txn_write(w, cl, conn, payload, total);
-                free(payload);
+                zfree(payload);
                 return 0;
             }
             /* MULTI refused on the new node: nothing went out there. */
@@ -1252,7 +1252,7 @@ void txn_conn_readable(Worker *w, PoolConn *conn) {
                 txn_backend_error(w, cl, conn, "response too large");
                 return;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 txn_backend_error(w, cl, conn, "out of memory");
                 return;
