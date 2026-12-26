@@ -243,7 +243,7 @@ static int txn_write(Worker *w, ClientConn *cl, PoolConn *conn, const char *buf,
     cl->pending_conn = conn;
     cl->state = CS_WAITING_RESP;
     fd_unwatch(w, cl->fd, EL_READABLE);
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     fd_watch(w, conn->fd, EL_WRITABLE);
     return 0;
 }
@@ -393,9 +393,7 @@ static void txn_send_cmd(Worker *w, ClientConn *cl) {
     ConnPool *pool = &grp->node_pools[cl->txn_node].pools[POOL_TRANSACTION];
     conn = pool_acquire_nb(w, pool);
     if (!conn) {
-        cl->state = CS_WAITING_CONN;
-        fd_unwatch(w, cl->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, cl);
+        pool_wait_or_fail(w, pool, cl);
         return;
     }
     conn->waiting_client = cl;

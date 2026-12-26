@@ -129,7 +129,7 @@ static int acl_conn_open(Worker *w, ClientConn *client, ConnPool *p, PoolConn **
     conn->acl_authenticating = 1;
     conn->acl_is_login_probe = 0;
     *acl_conn_slot(client, p) = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     fd_watch(w, conn->fd, EL_WRITABLE);
     *out = conn;
     return 0;
@@ -365,7 +365,7 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
     conn->acl_authenticating = 1;
     conn->acl_is_login_probe = 1;
     client->acl_conns[ni] = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
 
     client->pbuf_len = 0;
     client->hbuf_len = 0;
@@ -449,9 +449,7 @@ static void acl_forward_to_one_node(Worker *w, ClientConn *client) {
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
         client->node_idx = ni;
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
+        pool_wait_or_fail(w, pool, client);
         return;
     }
     conn->waiting_client = client;

@@ -261,7 +261,7 @@ typedef struct {
     atomic_ullong wait_us_sum;      /* total time parked clients waited */
     atomic_ullong wait_us_max;      /* longest single wait */
     atomic_ullong wait_abandoned;   /* parked client disconnected */
-    atomic_ullong wait_failed;      /* parked client failed: node gone */
+    atomic_ullong wait_failed;      /* parked waiter failed because its node is gone or no connection could be opened */
     atomic_ullong connects;         /* backend connections opened */
     atomic_ullong connect_failures; /* backend connect (or SELECT) failed */
     atomic_ullong reconnects;       /* reconnected after a topology change */
@@ -835,11 +835,11 @@ void pool_init_sized(Worker *w, ConnPool *p, PoolType type, int node_idx, int db
 const ClusterNode *pool_node(const Worker *w, const ConnPool *p);
 int pool_new_fd(Worker *w, ConnPool *p);
 PoolConn *pool_acquire_nb(Worker *w, ConnPool *p);
-void pool_enqueue_waiter(ConnPool *p, ClientConn *client);
+void pool_wait_or_fail(Worker *w, ConnPool *p, ClientConn *client);
 void pool_remove_waiter(ConnPool *p, ClientConn *client);
 int pool_enqueue_sub(ConnPool *p, FanoutSub *sub);
 void pool_remove_sub(ConnPool *p, FanoutSub *sub);
-void pool_kick_sub_waiters(Worker *w, ConnPool *p);
+void pool_kick_waiters(Worker *w, ConnPool *p);
 void pool_release(Worker *w, PoolConn *c);
 void pool_destroy_conn(Worker *w, PoolConn *c);
 /* Brings this worker's pools in line with g_pool_min/g_pool_max after PROXY
