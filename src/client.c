@@ -407,9 +407,7 @@ void route_to_node(Worker *w, ClientConn *client, int node_idx) {
     ConnPool *pool = &grp->node_pools[node_idx].pools[POOL_NORMAL];
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
+        pool_wait_or_fail(w, pool, client);
         return;
     }
     conn->waiting_client = client;
@@ -479,7 +477,7 @@ void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn) {
 
     client->state = (client->cmd_remaining > 0) ? CS_STREAMING_CMD : CS_WAITING_RESP;
 
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     fd_watch(w, conn->fd, EL_WRITABLE);
 
     if (client->state == CS_STREAMING_CMD)
@@ -1421,9 +1419,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
         PoolConn *conn = pool_acquire_nb(w, pool);
 
         if (!conn) {
-            client->state = CS_WAITING_CONN;
-            fd_unwatch(w, client->fd, EL_READABLE);
-            pool_enqueue_waiter(pool, client);
+            pool_wait_or_fail(w, pool, client);
             return;
         }
         conn->waiting_client = client;

@@ -44,7 +44,7 @@ static void mux_stats_publish(ConnPool *p) {
 /* fd_watch() costs a syscall every time; with many requests or replies
  * per event-loop pass, only the first one needs to arm EL_WRITABLE. */
 static void mux_watch_writable(Worker *w, int fd) {
-    if (fd >= 0 && fd < g_config.max_connection && !(w->fd_mask[fd] & EL_WRITABLE)) fd_watch(w, fd, EL_WRITABLE);
+    if (fd >= 0 && !(w->fd_mask[fd] & EL_WRITABLE)) fd_watch(w, fd, EL_WRITABLE);
 }
 
 /* ── shared connections ─────────────────────────────────────────────── */
@@ -60,7 +60,7 @@ static int mux_conn_connect(Worker *w, PoolConn *c) {
     c->db = c->pool->db;
     c->resp3 = 0;
     c->resp3_handshake = 0;
-    if (fd < g_config.max_connection) w->backend_map[fd] = c;
+    w->backend_map[fd] = c;
     mux_stats_publish(c->pool);
     return 0;
 }
@@ -214,7 +214,7 @@ static void mux_conn_fail(Worker *w, PoolConn *c, const char *msg) {
         LOG_WARN(LC_POOL, "[worker %d] [pool:%s] destroy fd=%d node=%s:%d db=%d in-flight=%d (%s)", w->thread_id,
                  POOL_NAME[p->type], c->fd, nd->ip, nd->port, c->db, c->mq_len, msg);
         fd_unwatch(w, c->fd, EL_READABLE | EL_WRITABLE);
-        if (c->fd < g_config.max_connection) w->backend_map[c->fd] = NULL;
+        w->backend_map[c->fd] = NULL;
         close(c->fd);
         c->fd = -1;
         mux_stat_add(&p->stats.destroys, 1);

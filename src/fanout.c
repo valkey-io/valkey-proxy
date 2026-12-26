@@ -2046,7 +2046,7 @@ static int fanout_sub_write(Worker *w, FanoutSub *sub, PoolConn *conn, const cha
     conn->waiting_client = NULL;
     conn->fanout_sub = sub;
     sub->conn = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
 
     int ask_len = asking ? (int)sizeof(ASKING) - 1 : 0;
     if (resp3_conn_needs_upgrade(conn)) {
@@ -4436,7 +4436,7 @@ void handle_noslot_cmd(Worker *w, ClientConn *client, const char *cmd, int cmdle
         conn->waiting_client = NULL;
         conn->fanout_sub = sub;
         sub->conn = conn;
-        if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+        if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
         fd_watch(w, conn->fd, EL_WRITABLE);
     }
 
@@ -4597,7 +4597,7 @@ void handle_scan_cmd(Worker *w, ClientConn *client, int cmdlen) {
         conn->waiting_client = NULL;
         conn->fanout_sub = sub;
         sub->conn = conn;
-        if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+        if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
 
         if (resp3_conn_needs_upgrade(conn)) {
             /* Same reasoning as fanout_dispatch_sub() above: stash the real

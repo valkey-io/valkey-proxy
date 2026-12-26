@@ -475,9 +475,7 @@ void client_dispatch_to_node(Worker *w, ClientConn *client, int node_idx, PoolTy
     ConnPool *pool = &grp->node_pools[node_idx].pools[pool_type];
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
+        pool_wait_or_fail(w, pool, client);
         return;
     }
     conn->waiting_client = client;
@@ -496,7 +494,7 @@ static PoolConn *sub_conn_get(Worker *w, ClientConn *client, int ni) {
     conn->waiting_client = client;
     conn->sub_chan_count = 0;
     conn->rbuf_len = 0;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     client->sub_conns[ni] = conn;
     client->sub_nconns++;
     if (client->acl_authenticated) {
