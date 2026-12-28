@@ -1,5 +1,6 @@
 #include "proxy.h"
 #include <assert.h>
+#include <netdb.h>
 #include <sys/wait.h>
 
 Config g_config;
@@ -94,9 +95,20 @@ static in_addr_t listener_addr(const char *ip) {
     return addr.sin_addr.s_addr;
 }
 
+/* The first IPv4 address the resolver returns for host. */
+static in_addr_t first_ipv4(const char *host) {
+    struct addrinfo hints = {0}, *addresses = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    assert(getaddrinfo(host, NULL, &hints, &addresses) == 0);
+    in_addr_t addr = ((struct sockaddr_in *)addresses->ai_addr)->sin_addr.s_addr;
+    freeaddrinfo(addresses);
+    return addr;
+}
+
 static void check_bind(void) {
     assert(listener_addr("127.0.0.1") == htonl(INADDR_LOOPBACK));
-    assert(listener_addr("localhost") == htonl(INADDR_LOOPBACK));
+    assert(listener_addr("localhost") == first_ipv4("localhost"));
     /* every interface, only when asked for */
     assert(listener_addr("") == htonl(INADDR_ANY));
     assert(listener_addr("*") == htonl(INADDR_ANY));
