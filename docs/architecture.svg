@@ -118,7 +118,7 @@
         <!-- ===================== CLIENT CONNECTION ===================== -->
         <rect x="410" y="110" width="430" height="56" rx="10" class="box-fill box-line-accent"/>
         <text x="430" y="134" class="t-mono t-title">Client connection</text>
-        <text x="430" y="152" class="t-sans t-sub">RESP parse · pipelined input waits in qbuf · replies in order</text>
+        <text x="430" y="152" class="t-sans t-sub">RESP parse · pipelined input parsed in place · replies in order</text>
 
         <!-- ===================== ROUTER ===================== -->
         <rect x="410" y="186" width="430" height="56" rx="10" class="box-fill box-line-accent"/>
