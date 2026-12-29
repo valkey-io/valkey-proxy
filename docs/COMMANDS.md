@@ -290,7 +290,7 @@ The list below covers every supported command.
 | `LCS` | Fanned out per key to each owning node |
 | `MGET` | Fanned out per key to each owning node |
 | `MSET` | Fanned out per key to each owning node |
-| `MSETEX` | Fanned out per key to each owning node |
+| `MSETEX` | Every key must hash to the same slot, otherwise the proxy returns `-CROSSSLOT` without contacting a backend |
 | `MSETNX` | Every key must hash to the same slot, otherwise the proxy returns `-CROSSSLOT` without contacting a backend |
 | `PSETEX` | |
 | `SET` | |

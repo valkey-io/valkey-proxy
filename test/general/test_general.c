@@ -1204,18 +1204,22 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
 
         args[0] = "MSETEX";
         arglens[0] = 6;
+        args[1] = "257";
+        arglens[1] = 3;
         for (int i = 0; i < 257; i++) {
-            snprintf(keys[i], sizeof(keys[i]), "fe:%d", i);
-            args[i * 3 + 1] = keys[i];
-            arglens[i * 3 + 1] = (int)strlen(keys[i]);
-            args[i * 3 + 2] = "60";
-            arglens[i * 3 + 2] = 2;
-            args[i * 3 + 3] = "value";
-            arglens[i * 3 + 3] = 5;
+            snprintf(keys[i], sizeof(keys[i]), "{fe}:%d", i);
+            args[i * 2 + 2] = keys[i];
+            arglens[i * 2 + 2] = (int)strlen(keys[i]);
+            args[i * 2 + 3] = "value";
+            arglens[i * 2 + 3] = 5;
         }
-        resp_send_raw(fd, 772, args, arglens);
+        args[516] = "EX";
+        arglens[516] = 2;
+        args[517] = "60";
+        arglens[517] = 2;
+        resp_send_raw(fd, 518, args, arglens);
         resp_next_str(fd, r, sizeof(r));
-        CHECK(strcmp(r, "+OK") == 0, "MSETEX 257 keys: succeeds without truncation", pass, fail);
+        CHECK(strcmp(r, ":1") == 0, "MSETEX 257 keys: succeeds without truncation", pass, fail);
         int all_stored = 1;
         for (int i = 0; i < 257; i++) {
             proxy_cmd(fd, r, sizeof(r), 2, "GET", keys[i]);

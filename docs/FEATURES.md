@@ -20,12 +20,11 @@ merged into one reply (`FANOUT_CMDS` in `src/fanout.c`):
 |---|---|
 | `MGET` `JSON.MGET` | Results reassembled in original key order |
 | `MSET` `JSON.MSET` | Broadcast write; returns `+OK` only if every node succeeds |
-| `MSETEX key seconds value [...]` | **A proxy-specific extension** (not a native Valkey command); each triplet is translated into its own `SETEX` and dispatched individually |
 | `DEL` `EXISTS` `TOUCH` `UNLINK` | Integer results summed across nodes; fails with an error if any sub-request fails instead of returning a partial count (for write commands such as `DEL`/`TOUCH`/`UNLINK`, other shards may already have executed their piece) |
 | `LCS` | Dispatched per key pair; the proxy recomputes the LCS result itself (not a simple forward) |
 
-> `MSETNX` is **not** a fan-out command — it's a multi-key, same-slot command (all keys must
-> share a slot, otherwise `-CROSSSLOT`).
+> `MSETNX` and `MSETEX` are **not** fan-out commands — they're multi-key, same-slot commands (all
+> keys must share a slot, otherwise `-CROSSSLOT`).
 
 ## 3. No-key broadcast / single-node forward command details
 

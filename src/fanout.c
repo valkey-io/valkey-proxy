@@ -1892,8 +1892,7 @@ void fanout_aggregate_and_reply(Worker *w, FanoutCtx *ctx) {
         resp_len = (int)strlen(e);
     } else if (!strcmp(ctx->cmd, "MGET") || !strcmp(ctx->cmd, "JSON.MGET")) {
         resp = fanout_agg_mget(ctx, &resp_len);
-    } else if (!strcmp(ctx->cmd, "MSET") || !strcmp(ctx->cmd, "MSETNX") || !strcmp(ctx->cmd, "MSETEX") ||
-               !strcmp(ctx->cmd, "JSON.MSET")) {
+    } else if (!strcmp(ctx->cmd, "MSET") || !strcmp(ctx->cmd, "MSETNX") || !strcmp(ctx->cmd, "JSON.MSET")) {
         resp = fanout_agg_ok(ctx, &resp_len);
     } else if (!strcmp(ctx->cmd, "LCS")) {
         resp = fanout_agg_lcs(ctx, &resp_len);
@@ -2149,7 +2148,6 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
                                  const char **sub_args, int *scratch) {
     int fd = client->fd;
     int is_mset = (!strcmp(cmd, "MSET") || !strcmp(cmd, "MSETNX"));
-    int is_msetex = !strcmp(cmd, "MSETEX");
     int is_json_mset = !strcmp(cmd, "JSON.MSET");
     int is_json_mget = !strcmp(cmd, "JSON.MGET");
     int is_lcs = !strcmp(cmd, "LCS");
@@ -2164,7 +2162,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
     int nkeys;
     if (is_mset)
         nkeys = nargs / 2;
-    else if (is_msetex || is_json_mset)
+    else if (is_json_mset)
         nkeys = nargs / 3;
     else if (is_json_mget)
         nkeys = nargs > 0 ? nargs - 1 : 0;
@@ -2178,7 +2176,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
         return;
     }
     for (int i = 0; i < nkeys; i++) {
-        int ki = is_mset ? i * 2 : (is_msetex || is_json_mset) ? i * 3 : i;
+        int ki = is_mset ? i * 2 : is_json_mset ? i * 3 : i;
         int slot = key_slot(ap[ki], al[ki]);
         key_node[i] = w->topo.slot_map[slot];
         if (key_node[i] < 0 || key_node[i] >= w->topo.node_count) {
@@ -2188,7 +2186,7 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
         }
     }
 
-    if (nkeys == 1 && !is_msetex) {
+    if (nkeys == 1) {
         fanout_route_single(w, client, key_node[0], key_slot(ap[0], al[0]));
         return;
     }
@@ -2245,51 +2243,6 @@ static void fanout_dispatch_args(Worker *w, ClientConn *client, const char *cmd,
         for (int i = 0; i < 2; i++) {
             int cmdlen;
             char *cmdbuf = build_resp_cmd("GET", 3, &ap[i], &al[i], 1, &cmdlen);
-            if (!cmdbuf) {
-                ctx->subs[i].error = 1;
-                ctx->subs[i].done = 1;
-                ctx->had_error = 1;
-                ctx->ndone++;
-                continue;
-            }
-            fanout_dispatch_sub(w, ctx, i, cmdbuf, cmdlen);
-            free(cmdbuf);
-        }
-        if (ctx->ndone == ctx->nsubs) fanout_aggregate_and_reply(w, ctx);
-        fanout_mux_dispatched(w, client, fd);
-        return;
-    }
-
-    if (is_msetex) {
-        FanoutCtx *ctx = calloc(1, sizeof(FanoutCtx));
-        if (!ctx) {
-            client_send_error(w, client, "out of memory");
-            close_client(w, client);
-            return;
-        }
-        ctx->client = client;
-        snprintf(ctx->cmd, sizeof(ctx->cmd), "%s", cmd);
-        if (fanout_init_subs(w, client, ctx, nkeys) < 0) return;
-        ctx->ndone = 0;
-        ctx->had_error = 0;
-        if (fanout_ctx_attach(w, client, ctx) < 0) return;
-        for (int i = 0; i < nkeys; i++) {
-            ctx->subs[i].ctx = ctx;
-            ctx->subs[i].sub_idx = i;
-            ctx->subs[i].node_idx = key_node[i];
-            ctx->subs[i].slot = key_slot(ap[i * 3], al[i * 3]);
-            ctx->subs[i].conn = NULL;
-            ctx->subs[i].rbuf = NULL;
-            ctx->subs[i].rbuf_len = ctx->subs[i].rbuf_cap = 0;
-            ctx->subs[i].done = 0;
-            ctx->subs[i].error = 0;
-        }
-        for (int i = 0; i < nkeys; i++) {
-            int ki = i * 3;
-            const char *sa[3] = {ap[ki], ap[ki + 1], ap[ki + 2]};
-            int sl[3] = {al[ki], al[ki + 1], al[ki + 2]};
-            int cmdlen;
-            char *cmdbuf = build_resp_cmd("SETEX", 5, sa, sl, 3, &cmdlen);
             if (!cmdbuf) {
                 ctx->subs[i].error = 1;
                 ctx->subs[i].done = 1;

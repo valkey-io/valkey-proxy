@@ -481,7 +481,9 @@ int resp_extract_keys(const char *buf, int len, const char *cmd, const char **ke
             nkeys++;
         }
     } else if (!strcmp(cmd, "MSETEX")) {
-        for (int i = 0; i < nargs && nkeys < max_keys; i += 3) {
+        /* MSETEX numkeys key value [key value ...] [NX|XX] [EX seconds|...] */
+        int numkeys = nargs > 0 ? atoi(ap[0]) : 0;
+        for (int i = 1; nkeys < numkeys && i < nargs && nkeys < max_keys; i += 2) {
             key_ptrs[nkeys] = ap[i];
             key_lens[nkeys] = al[i];
             nkeys++;

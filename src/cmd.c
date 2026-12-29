@@ -431,8 +431,8 @@ static const char *MULTI_KEY_CMDS[] = {"BITOP",
                                        "ZUNION",
                                        "ZUNIONSTORE",
                                        NULL};
-static const char *FANOUT_CMDS[] = {"DEL",  "EXISTS", "JSON.MGET", "JSON.MSET", "LCS", "MGET",
-                                    "MSET", "MSETEX", "TOUCH",     "UNLINK",    NULL};
+static const char *FANOUT_CMDS[] = {"DEL",  "EXISTS", "JSON.MGET", "JSON.MSET", "LCS",
+                                    "MGET", "MSET",   "TOUCH",     "UNLINK",    NULL};
 /* Commands not routed by key slot: answered by the proxy itself, broadcast
  * to every primary, or forwarded to an arbitrary node. Some take arguments
  * that look like keys (e.g. CLUSTER KEYSLOT) but are never used for routing. */
