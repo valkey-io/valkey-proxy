@@ -236,8 +236,8 @@ static int append_server(GrowBuf *g) {
                       valkey_version[0] ? "\r\n" : "", valkey_version[0] ? "server_name:valkey\r\n" : "", un.sysname,
                       un.release, un.machine, el_backend_name(), gcc_major, gcc_minor, gcc_patch, (long)getpid(),
                       g_run_id, g_config.proxy_port, (long long)tv.tv_sec * 1000000LL + tv.tv_usec, uptime,
-                      uptime / 86400, g_executable, g_config_file, g_config.tls_enabled ? "tls" : "tcp",
-                      g_config.bind_ip, g_config.proxy_port) < 0)
+                      uptime / 86400, g_executable, g_config_file, PROXY_TLS ? "tls" : "tcp", g_config.bind_ip,
+                      g_config.proxy_port) < 0)
         return -1;
     if (g_config.unix_socket_path[0] &&
         gb_append_fmt(g, "listener1:name=unix,bind=%s\r\n", g_config.unix_socket_path) < 0)
@@ -252,43 +252,27 @@ static int append_server(GrowBuf *g) {
                          proxy_build_id());
 }
 
-#ifdef USE_TLS
-/* Serial (hex) and seconds until expiry of the proxy's server certificate,
- * or "none"/0 when TLS isn't in use. */
-static void server_cert_info(char *serial, size_t cap, long long *expires_in) {
-    snprintf(serial, cap, "none");
-    *expires_in = 0;
-    if (!g_config.tls_enabled || !g_ssl_ctx) return;
-    X509 *cert = SSL_CTX_get0_certificate(g_ssl_ctx);
-    if (!cert) return;
-    BIGNUM *bn = ASN1_INTEGER_to_BN(X509_get_serialNumber(cert), NULL);
-    char *hex = bn ? BN_bn2hex(bn) : NULL;
-    if (hex) snprintf(serial, cap, "%s", hex);
-    OPENSSL_free(hex);
-    BN_free(bn);
-    int days = 0, secs = 0;
-    if (ASN1_TIME_diff(&days, &secs, NULL, X509_get0_notAfter(cert))) *expires_in = (long long)days * 86400 + secs;
-}
-#endif
-
-/* Same fields as Valkey's own TLS section. The proxy has its own server
- * certificate only: it doesn't verify client certificates and doesn't
- * speak TLS to the backends, so the client and CA fields stay none/0. */
+/* Same fields as Valkey's own TLS section. As in Valkey, the client
+ * certificate is the one shown on outgoing connections -- here to the
+ * backends -- and the CA the one those are checked against. All none in a
+ * build without TLS. */
 static int append_tls(GrowBuf *g) {
-    char serial[128] = "none";
-    long long expires_in = 0;
+    char serial[128] = "none", client_serial[128] = "none", ca_serial[128] = "none";
+    long long expires = 0, client_expires = 0, ca_expires = 0;
 #ifdef USE_TLS
-    server_cert_info(serial, sizeof(serial), &expires_in);
+    client_tls_cert_info(serial, sizeof(serial), &expires);
+    backend_tls_cert_info(client_serial, sizeof(client_serial), &client_expires, ca_serial, sizeof(ca_serial),
+                          &ca_expires);
 #endif
     return gb_append_fmt(g,
                          "# TLS\r\n"
                          "tls_server_cert_serial:%s\r\n"
                          "tls_server_cert_expires_in_seconds:%lld\r\n"
-                         "tls_client_cert_serial:none\r\n"
-                         "tls_client_cert_expires_in_seconds:0\r\n"
-                         "tls_ca_cert_serial:none\r\n"
-                         "tls_ca_cert_expires_in_seconds:0\r\n",
-                         serial, expires_in);
+                         "tls_client_cert_serial:%s\r\n"
+                         "tls_client_cert_expires_in_seconds:%lld\r\n"
+                         "tls_ca_cert_serial:%s\r\n"
+                         "tls_ca_cert_expires_in_seconds:%lld\r\n",
+                         serial, expires, client_serial, client_expires, ca_serial, ca_expires);
 }
 
 static int append_clients(GrowBuf *g) {

@@ -24,9 +24,6 @@ atomic_llong g_next_client_id = 0;
 pthread_rwlock_t g_topology_lock = PTHREAD_RWLOCK_INITIALIZER;
 Worker g_workers[MAX_WORKERS];
 int g_tcp_fd = -1, g_unix_fd = -1;
-#ifdef USE_TLS
-SSL_CTX *g_ssl_ctx = NULL;
-#endif
 
 /* Always-active check that still executes and fails under -DNDEBUG. */
 #define TEST_CHECK(cond, msg)                                                                  \

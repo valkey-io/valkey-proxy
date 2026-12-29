@@ -27,9 +27,6 @@ atomic_llong g_next_client_id = 0;
 pthread_rwlock_t g_topology_lock = PTHREAD_RWLOCK_INITIALIZER;
 Worker g_workers[MAX_WORKERS];
 int g_tcp_fd = -1, g_unix_fd = -1;
-#ifdef USE_TLS
-SSL_CTX *g_ssl_ctx = NULL;
-#endif
 
 /* ── resource limits ───────────────────────────────────────────────── */
 /* g_config.max_connection only caps how many fds the proxy's own bookkeeping
@@ -220,8 +217,7 @@ static void unblock_shutdown_signals(void) {
 
 static void shutdown_now(void) {
     unsigned char buf[64];
-    while (read(g_shutdown_r, buf, sizeof(buf)) > 0) {
-    }
+    while (read(g_shutdown_r, buf, sizeof(buf)) > 0) {}
     LOG_WARN(LC_MAIN, "received %s, shutting down", g_shutdown_sig == SIGINT ? "SIGINT" : "SIGTERM");
     if (g_tcp_fd >= 0) close(g_tcp_fd);
     if (g_unix_fd >= 0) {
@@ -296,33 +292,27 @@ static void client_attach(Worker *w, int fd) {
 
     struct sockaddr_storage lsa;
     socklen_t lsalen = sizeof(lsa);
-    if (getsockname(fd, (struct sockaddr *)&lsa, &lsalen) != 0 ||
-        !format_sockaddr(&lsa, client->laddr, sizeof(client->laddr)))
+    if (getsockname(fd, (struct sockaddr *)&lsa, &lsalen) != 0) lsa.ss_family = AF_UNSPEC;
+    if (lsa.ss_family == AF_UNSPEC || !format_sockaddr(&lsa, client->laddr, sizeof(client->laddr)))
         snprintf(client->laddr, sizeof(client->laddr), "%s:0", g_config.unix_socket_path);
 
 #ifdef USE_TLS
-    if (g_config.tls_enabled && g_ssl_ctx) {
-        client->ssl = SSL_new(g_ssl_ctx);
-        SSL_set_fd(client->ssl, fd);
-        int rc;
-        do {
-            rc = SSL_accept(client->ssl);
-        } while (rc <= 0 && SSL_get_error(client->ssl, rc) == SSL_ERROR_WANT_READ);
-        if (rc <= 0) {
-            LOG_WARN(LC_PROXY, "[worker %d] TLS handshake failed: %s fd=%d", w->thread_id, client->addr, fd);
-            ERR_print_errors_fp(stderr);
-            SSL_free(client->ssl);
+    /* Told by our own end of the socket: the peer's address is gone if the
+     * client has already disconnected. */
+    if (lsa.ss_family != AF_UNIX) {
+        if (client_tls_start(fd, client->addr) < 0) {
             close(fd);
             free(client);
             atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
             return;
         }
+        client->tls_handshaking = 1;
     }
 #endif
 
     if (sa.ss_family == AF_INET || sa.ss_family == AF_INET6) {
         LOG_INFO(LC_PROXY, "[worker %d] client connected: %s fd=%d id=%llu%s", w->thread_id, client->addr, fd,
-                 (unsigned long long)client->id, g_config.tls_enabled ? " (TLS)" : "");
+                 (unsigned long long)client->id, PROXY_TLS ? " (TLS)" : "");
     } else {
         LOG_INFO(LC_PROXY, "[worker %d] client connected: unix socket fd=%d id=%llu", w->thread_id, fd,
                  (unsigned long long)client->id);
@@ -455,6 +445,12 @@ static void *worker_thread(void *arg) {
             if (fd < 0 || fd >= g_config.max_connection) continue;
             if (w->client_map[fd]) {
                 ClientConn *cl = w->client_map[fd];
+#ifdef USE_TLS
+                if (cl->tls_handshaking) {
+                    client_tls_handshake(w, cl);
+                    continue;
+                }
+#endif
                 if (mask & EL_READABLE) handle_client_readable(w, cl);
                 if (cl == w->client_map[fd] && (mask & EL_WRITABLE)) handle_client_writable(w, cl);
             } else if (w->backend_map[fd]) {
@@ -496,9 +492,18 @@ static void show_banner(void) {
              (int)(sizeof(long) * 8));
     snprintf(text[3], sizeof(text[3]), "sha=%s  build=%.8s", proxy_git_sha1(), proxy_build_id());
     snprintf(text[5], sizeof(text[5]), "Listen: %s:%d  TLS: %s", g_config.bind_ip, g_config.proxy_port,
-             g_config.tls_enabled ? "yes" : "no");
+             PROXY_TLS ? "yes" : "no");
     snprintf(text[6], sizeof(text[6]), "PID: %-12ld Workers: %d", (long)getpid(), g_config.worker_thread_no);
-    snprintf(text[7], sizeof(text[7]), "Backend: %s:%d", g_config.server_ip, g_config.server_port);
+    snprintf(text[7], sizeof(text[7]), "Backend: %s:%d  TLS: %s", g_config.server_ip, g_config.server_port,
+             PROXY_TLS ? "yes" : "no");
+
+    const char *const *left = logo_link_plain, *const *right = logo_link_plain;
+#ifdef USE_TLS
+    /* Mutual on the left when every client must show a certificate; on the
+     * right when the proxy checks the nodes' and has one to show them. */
+    left = !strcmp(g_config.tls_auth_clients, "yes") ? logo_link_mtls : logo_link_tls;
+    right = g_config.tls_backend_verify_peer && g_config.tls_backend_cert_file[0] ? logo_link_mtls : logo_link_tls;
+#endif
 
     char dashes[LOGO_BOX_INNER + 1];
     memset(dashes, '-', LOGO_BOX_INNER);
@@ -507,14 +512,13 @@ static void show_banner(void) {
     char out[4096];
     int len = snprintf(out, sizeof(out), "\n");
     for (int r = 0; r < LOGO_ROWS && len < (int)sizeof(out); r++) {
-        const char *link = r == LOGO_LINK_ROW ? "  <---->" : "";
         char box[LOGO_BOX_INNER + 3];
         if (r == 0 || r == LOGO_ROWS - 1)
             snprintf(box, sizeof(box), "%c%s%c", r == 0 ? '.' : '\'', dashes, r == 0 ? '.' : '\'');
         else
             snprintf(box, sizeof(box), "|   %-*.*s|", LOGO_BOX_INNER - 3, LOGO_BOX_INNER - 3, text[r]);
         int n = snprintf(out + len, sizeof(out) - len, "%-*s%-*s%s%-*s%s", LOGO_LEFT_WIDTH, logo_client[r],
-                         LOGO_LINK_WIDTH, link, box, LOGO_LINK_WIDTH, link, logo_server[r]);
+                         LOGO_LINK_WIDTH, left[r], box, LOGO_LINK_WIDTH, right[r], logo_server[r]);
         if (n < 0 || len + n >= (int)sizeof(out) - 1) break;
         len += n;
         while (out[len - 1] == ' ') len--; /* no trailing blanks where the server art is empty */
@@ -586,7 +590,8 @@ int main(int argc, char **argv) {
     if (g_config.config_command_enable) config_command_log(1);
 
 #ifdef USE_TLS
-    if (g_config.tls_enabled && init_tls() < 0) exit(1);
+    /* After adjust_open_files_limit(): the fd table is sized from it. */
+    if (tls_init() < 0) exit(1);
 #endif
 
     /* Each worker's wake pipe is made here, before any other thread runs,
@@ -630,7 +635,7 @@ int main(int argc, char **argv) {
 
     g_tcp_fd = create_tcp_listener(g_config.bind_ip, g_config.proxy_port);
     if (g_tcp_fd < 0) exit(1);
-    LOG_INFO(LC_MAIN, "listening on %s:%d (TCP)", g_config.bind_ip, g_config.proxy_port);
+    LOG_INFO(LC_MAIN, "listening on %s:%d (%s)", g_config.bind_ip, g_config.proxy_port, PROXY_TLS ? "TLS" : "TCP");
 
     if (g_config.unix_socket_path[0]) {
         g_unix_fd = create_unix_listener(g_config.unix_socket_path);

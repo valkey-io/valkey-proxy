@@ -34,7 +34,7 @@ static char *recv_bulk(int fd, size_t *out_len) {
             }
             buf = tmp;
         }
-        ssize_t n = read(fd, buf + len, cap - len - 1);
+        ssize_t n = conn_read(fd, buf + len, cap - len - 1);
         if (n <= 0) break;
         len += n;
         buf[len] = '\0';
@@ -143,13 +143,13 @@ static void probe_backend_versions(const ClusterNode *nodes, int count, const in
         int fd = tcp_connect_timeout(nodes[i].ip, nodes[i].port, ms);
         if (fd < 0) continue;
         set_recv_timeout(fd, ms);
-        if (write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
-            close(fd);
+        if (conn_write(fd, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
+            conn_close(fd);
             continue;
         }
         size_t len;
         char *resp = recv_bulk(fd, &len);
-        close(fd);
+        conn_close(fd);
         if (bulk_complete(resp, len)) {
             char v[32], r[32];
             info_field(resp, "valkey_version", v, sizeof(v));
@@ -342,14 +342,14 @@ static int fetch_cluster_nodes_from(const char *ip, int port, ClusterNode *out_n
     /* Without it, one node that accepts but never answers would stall this
      * thread for good, and no later failover would ever be noticed. */
     set_recv_timeout(fd, g_config.backend_connect_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = conn_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
-        close(fd);
+        conn_close(fd);
         return -1;
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    conn_close(fd);
     /* An error reply, a timeout or a cut-off reply: try the next source. */
     if (!bulk_complete(resp, len)) {
         free(resp);
@@ -382,16 +382,16 @@ void fetch_cluster_nodes(void) {
         exit(1);
     }
     set_recv_timeout(fd, g_config.startup_fetch_timeout_ms);
-    ssize_t wn = write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
+    ssize_t wn = conn_write(fd, CLUSTER_NODES_CMD, strlen(CLUSTER_NODES_CMD));
     if (wn < 0) {
         LOG_CRITICAL(LC_CLUSTER, "write CLUSTER NODES to %s:%d: %s", g_config.server_ip, g_config.server_port,
                      strerror(errno));
-        close(fd);
+        conn_close(fd);
         exit(1);
     }
     size_t len;
     char *resp = recv_bulk(fd, &len);
-    close(fd);
+    conn_close(fd);
     if (len > 0 && resp[0] == '-') {
         /* Up to the first CR/LF: the error line, without its terminator. */
         int elen = 0;

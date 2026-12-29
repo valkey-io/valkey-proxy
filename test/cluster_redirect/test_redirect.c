@@ -63,10 +63,27 @@ static int rdr_owner(const char *key) {
     return -1;
 }
 
+/* The port MIGRATE from another node reaches dst on. A node with
+ * tls-cluster yes opens MIGRATE's connection over TLS, so that's dst's
+ * tls-port then (CI's TLS=1 cluster, see tools/ci/integration.sh), not the
+ * plain port this test talks to it on. */
+static void rdr_migrate_port(RdrNode *dst, char *out, size_t cap) {
+    char r[512];
+    snprintf(out, cap, "%d", dst->port);
+    if (NODE_CMD(dst, r, 3, "CONFIG", "GET", "tls-cluster") <= 0 || !strstr(r, "\r\nyes\r\n")) return;
+    if (NODE_CMD(dst, r, 3, "CONFIG", "GET", "tls-port") <= 0 || r[0] != '*') return;
+    /* *2 $8 tls-port $<n> <port>: the last line before the final CRLF. */
+    size_t len = strlen(r);
+    if (len < 3) return;
+    r[len - 2] = '\0';
+    const char *v = strrchr(r, '\n');
+    if (v && atoi(v + 1) > 0) snprintf(out, cap, "%d", atoi(v + 1));
+}
+
 /* Moves every key of slot from src to dst. */
 static int rdr_migrate_keys(RdrNode *src, RdrNode *dst, const char *slot) {
     char r[8192], port[16];
-    snprintf(port, sizeof(port), "%d", dst->port);
+    rdr_migrate_port(dst, port, sizeof(port));
     for (int round = 0; round < 10; round++) {
         int n = NODE_CMD(src, r, 4, "CLUSTER", "GETKEYSINSLOT", slot, "100");
         if (n <= 0 || r[0] != '*') return -1;
@@ -116,9 +133,21 @@ static void rdr_claim(RdrNode *dst, const char *slot) {
         if (&g_nodes[i] != dst) NODE_CMD(&g_nodes[i], r, 5, "CLUSTER", "SETSLOT", slot, "NODE", dst->id);
 }
 
+/* The highest config epoch n has heard of, -1 if it can't be read. */
+static long long rdr_current_epoch(RdrNode *n) {
+    static const char field[] = "cluster_current_epoch:";
+    char r[4096];
+    if (NODE_CMD(n, r, 2, "CLUSTER", "INFO") <= 0) return -1;
+    const char *p = strstr(r, field);
+    return p ? atoll(p + sizeof(field) - 1) : -1;
+}
+
 /* Waits until every primary agrees dst owns slot: dst answers a GET of a
- * key in it, everyone else redirects there. Claims the slot again every
- * second it takes (see rdr_claim()). */
+ * key in it, everyone else redirects there. They must also have heard of
+ * dst's config epoch: the next owner only takes a higher one if it knows
+ * this one, and would otherwise lose the slot, and its keys, back to dst
+ * (issue #91). Claims the slot again every second it takes (see
+ * rdr_claim()). */
 static void rdr_wait_owner(RdrNode *dst, const char *slot) {
     char r[512], want[160];
     snprintf(want, sizeof(want), "-MOVED %s %s:%d\r\n", slot, dst->host, dst->port);
@@ -130,11 +159,15 @@ static void rdr_wait_owner(RdrNode *dst, const char *slot) {
             else if (&g_nodes[i] == dst ? is_redirect(r) : strcmp(r, want) != 0)
                 agreed = 0;
         }
+        long long epoch = agreed ? rdr_current_epoch(dst) : -1;
+        if (epoch < 0) agreed = 0;
+        for (int i = 0; i < g_nnodes && agreed; i++)
+            if (rdr_current_epoch(&g_nodes[i]) < epoch) agreed = 0;
         if (agreed) return;
         usleep(50000);
         if (tries % 20 == 0) rdr_claim(dst, slot);
     }
-    printf("  [NOTE] primaries still disagree on who owns slot %s\n", slot);
+    printf("  [NOTE] primaries still disagree on who owns slot %s, or on its config epoch\n", slot);
 }
 
 static void rdr_finish_migration(RdrNode *src, RdrNode *dst, const char *slot) {
@@ -332,7 +365,7 @@ void run_redirect_tests(const char *host, int port, int *pass, int *fail) {
     rdr_start_migration(src, dst, slot);
     {
         char port_s[16];
-        snprintf(port_s, sizeof(port_s), "%d", dst->port);
+        rdr_migrate_port(dst, port_s, sizeof(port_s));
         NODE_CMD(src, r, 8, "MIGRATE", dst->host, port_s, "", "0", "5000", "KEYS", RDR_KEY);
         CHECK(!strcmp(r, "+OK\r\n"), "ASK: MIGRATE of the test key", pass, fail);
     }

@@ -38,4 +38,12 @@ void run_reported_tests(const char *host, int port, int *pass, int *fail) {
           "reported-modules: RESP3 HELLO sends each module as a map", pass, fail);
 
     close(fd);
+
+    if (tls_client_wanted(host, port)) {
+        /* This proxy runs with tls-auth-clients optional. */
+        CHECK(tls_client_served(host, port, TLS_NO_CERT) == 1, "tls-auth-clients optional: no certificate is fine",
+              pass, fail);
+        CHECK(tls_client_served(host, port, TLS_STRANGER_CERT) == 0,
+              "tls-auth-clients optional: a certificate from an unknown CA is not", pass, fail);
+    }
 }

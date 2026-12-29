@@ -239,7 +239,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
             conn->rbuf = tmp;
             conn->rbuf_cap = nc;
         }
-        ssize_t n = read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
+        ssize_t n = conn_read(conn->fd, conn->rbuf + conn->rbuf_len, (size_t)(conn->rbuf_cap - conn->rbuf_len));
         if (n < 0) {
             if (errno == EAGAIN) return;
             rlen = -1;
@@ -361,9 +361,9 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
     }
 }
 
-static void hello_send_noproto(ClientConn *client) {
+static void hello_send_noproto(Worker *w, ClientConn *client) {
     static const char msg[] = "-NOPROTO unsupported protocol version\r\n";
-    client_send_raw(client, msg, (int)sizeof(msg) - 1);
+    client_send_raw(w, client, msg, (int)sizeof(msg) - 1);
 }
 
 /* Same acceptance rules as Valkey's string2ll(): optional '-', no leading
@@ -543,7 +543,7 @@ void handle_hello_cmd(Worker *w, ClientConn *client, int cmdlen) {
         return;
     }
     if (has_protover && (protover_len != 1 || (protover[0] != '2' && protover[0] != '3'))) {
-        hello_send_noproto(client);
+        hello_send_noproto(w, client);
         client->hbuf_len = 0;
         return;
     }
