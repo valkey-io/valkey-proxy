@@ -1,0 +1,5 @@
+valkey-proxy (0-1) unstable; urgency=medium
+
+  * Placeholder: packaging/build.sh stamps version, distribution and date.
+
+ -- lucasyonge <lucasyonge@gmail.com>  Thu, 01 Jan 1970 00:00:00 +0000

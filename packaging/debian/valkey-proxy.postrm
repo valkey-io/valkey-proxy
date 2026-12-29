@@ -1,0 +1,26 @@
+#!/bin/sh
+
+set -eu
+
+CONFDIR="/etc/valkey-proxy"
+
+# dpkg would follow a symlink planted by the service user and delete its target
+# on purge. One planted after the remove is still followed.
+if [ "$1" = "remove" ] && [ -L "$CONFDIR/proxy.conf" ]
+then
+	rm -f "$CONFDIR/proxy.conf"
+fi
+
+if [ "$1" = "purge" ]
+then
+	for path in "$CONFDIR/proxy.conf" "$CONFDIR"
+	do
+		# 2: no such override
+		dpkg-statoverride --remove "$path" || test $? -eq 2
+	done
+	rm -rf /var/log/valkey-proxy
+fi
+
+#DEBHELPER#
+
+exit 0

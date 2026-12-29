@@ -1,12 +1,13 @@
 name: Release
 
-# Pushing a tag vX.Y.Z (or vX.Y.Z-<suffix> for a pre-release) builds the
-# container image for linux/amd64 and linux/arm64, publishes it to
-# ghcr.io/<owner>/<repo> as a single multi-arch image, and creates the GitHub
-# release with generated release notes.
+# Pushing a tag vX.Y.Z (or vX.Y.Z-rcN for a pre-release) builds the
+# container image for linux/amd64 and linux/arm64 and the RPM and DEB packages,
+# and tests them. If all pass, it tags the image in ghcr.io/<owner>/<repo> as a
+# single multi-arch image, and creates the GitHub release with the packages and
+# generated release notes.
 #
-#   vX.Y.Z          -> :X.Y.Z, :X.Y and :latest
-#   vX.Y.Z-<suffix> -> :X.Y.Z-<suffix> only (marked as a pre-release)
+#   vX.Y.Z     -> :X.Y.Z, :X.Y and :latest
+#   vX.Y.Z-rcN -> :X.Y.Z-rcN only (marked as a pre-release)
 
 on:
   push:
@@ -38,8 +39,9 @@ jobs:
         id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' <<< "$version"; then
-            echo "::error::Tag '${GITHUB_REF_NAME}' is not a valid version. Use vX.Y.Z or vX.Y.Z-<suffix>."
+          # Keep in sync with packaging/build.sh.
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' <<< "$version"; then
+            echo "::error::Tag '${GITHUB_REF_NAME}' is not a valid version. Use vX.Y.Z or vX.Y.Z-rcN."
             exit 1
           fi
 
@@ -124,14 +126,10 @@ jobs:
           provenance: false
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
-      - name: Smoke test image
+      - name: Test image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          # Fail if the binary is missing or any shared library doesn't resolve.
-          docker run --rm --platform "$PLATFORM" "${IMAGE}@${DIGEST}" \
-            sh -c 'ldd /usr/local/bin/valkey-proxy && ! ldd /usr/local/bin/valkey-proxy | grep -q "not found"'
+        run: tools/test-image.sh "${IMAGE}@${DIGEST}"
 
       - name: Export digest
         env:
@@ -146,11 +144,12 @@ jobs:
           name: digests-${{ steps.prep.outputs.pair }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
+          retention-days: 7
 
   publish:
     name: Publish multi-arch image
-    needs: [prepare, build]
+    needs: [prepare, build, packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -202,17 +201,29 @@ jobs:
             < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           while read -r annotation; do args+=(--annotation "$annotation"); done \
             < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          for digest in *; do args+=("${IMAGE}@sha256:${digest}"); done
+          digests=(*)
+          if [[ ${#digests[@]} -ne 2 ]]; then
+            echo "::error::Expected the digests of 2 architectures, got ${#digests[@]}."
+            exit 1
+          fi
+          for digest in "${digests[@]}"; do args+=("${IMAGE}@sha256:${digest}"); done
           docker buildx imagetools create "${args[@]}"
 
       - name: Inspect image
         run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"
 
+  packages:
+    name: Packages
+    needs: [prepare]
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
   release:
     name: Create GitHub release
-    needs: [prepare, publish]
+    needs: [prepare, publish, packages]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
@@ -222,10 +233,41 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: packages-*
+
+      - name: Collect release files
+        run: packaging/collect-release.sh "${RUNNER_TEMP}/artifacts" "${RUNNER_TEMP}/release"
+
       - name: Create release
+        working-directory: ${{ runner.temp }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            echo "Release ${GITHUB_REF_NAME} already exists, leaving it unchanged."
+          # Rebuilt packages have other checksums, so replace all files if any
+          # is missing. SHA256SUMS goes last: it marks a complete set.
+          if release="$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft,isPrerelease)"; then
+            missing="$(comm -23 <(cd release && printf '%s\n' * | sort) \
+              <(jq -r '.assets[] | select(.state == "uploaded").name' <<< "$release" | sort))"
+            if [[ -z "$missing" ]]; then
+              echo "Release ${GITHUB_REF_NAME} already has all files, leaving it unchanged."
+            else
+              if jq -e 'any(.assets[]; .name == "SHA256SUMS")' <<< "$release" > /dev/null; then
+                gh release delete-asset "$GITHUB_REF_NAME" SHA256SUMS --yes
+              fi
+              gh release upload "$GITHUB_REF_NAME" --clobber release/valkey-proxy*
+              gh release upload "$GITHUB_REF_NAME" --clobber release/SHA256SUMS
+            fi
+            if [[ "$(jq .isDraft <<< "$release")" == "true" ]]; then
+              echo "::warning::Release ${GITHUB_REF_NAME} is a draft. Publish it by hand."
+            fi
+            if [[ "$PRERELEASE" == "true" && "$(jq .isPrerelease <<< "$release")" == "false" ]]; then
+              echo "::warning::Release ${GITHUB_REF_NAME} is not marked as a pre-release. Mark it by hand."
+            fi
             exit 0
           fi
 
@@ -237,6 +279,11 @@ jobs:
           \`\`\`
 
           Platforms: \`linux/amd64\`, \`linux/arm64\`
+
+          ## Packages
+
+          The RPM and DEB files below are not signed. Check a download with
+          \`sha256sum --check --ignore-missing SHA256SUMS\`.
 
           EOF
 
@@ -250,4 +297,5 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --notes-file notes.md \
             --generate-notes \
-            "${flags[@]}"
+            "${flags[@]}" \
+            release/*
