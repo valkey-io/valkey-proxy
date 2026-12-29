@@ -109,9 +109,14 @@ void parse_conf(const char *path) {
         } else if (!strcmp(key, "server-port")) {
             g_config.server_port = atoi(val);
             have_server_port = 1;
-        } else if (!strcmp(key, "bind"))
-            snprintf(g_config.bind_ip, 64, "%.63s", val);
-        else if (!strcmp(key, "port")) {
+        } else if (!strcmp(key, "bind")) {
+            if (strlen(val) >= sizeof(g_config.bind_ip)) {
+                LOG_CRITICAL(LC_CONFIG, "%s:%d: bind exceeds the maximum hostname length of %zu characters", path,
+                             lineno, sizeof(g_config.bind_ip) - 1);
+                exit(1);
+            }
+            snprintf(g_config.bind_ip, sizeof(g_config.bind_ip), "%s", val);
+        } else if (!strcmp(key, "port")) {
             g_config.proxy_port = atoi(val);
             have_port = 1;
         } else if (!strcmp(key, "worker-thread-no"))
@@ -339,7 +344,39 @@ int tcp_connect_timeout(const char *host, int port, int timeout_ms) {
     return fd;
 }
 
+/* Resolves the bind option to an IPv4 address: every interface if it is empty
+ * or "*", the first address of a hostname. */
+static int resolve_bind_address(const char *host, struct in_addr *out) {
+    if (!host[0] || !strcmp(host, "*")) {
+        out->s_addr = htonl(INADDR_ANY);
+        return 0;
+    }
+    if (inet_pton(AF_INET, host, out) == 1) return 0;
+
+    struct addrinfo hints = {0}, *addresses = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int err = getaddrinfo(host, NULL, &hints, &addresses);
+    if (err != 0) {
+        LOG_CRITICAL(LC_MAIN, "bind %s: not an IPv4 address or a hostname that resolves to one: %s", host,
+                     gai_strerror(err));
+        return -1;
+    }
+    *out = ((struct sockaddr_in *)addresses->ai_addr)->sin_addr;
+    freeaddrinfo(addresses);
+    if (out->s_addr == htonl(INADDR_ANY)) {
+        LOG_CRITICAL(LC_MAIN, "bind %s: resolves to 0.0.0.0; use \"*\" to listen on every interface", host);
+        return -1;
+    }
+    return 0;
+}
+
 int create_tcp_listener(const char *ip, int port) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    if (resolve_bind_address(ip, &a.sin_addr) < 0) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         LOG_CRITICAL(LC_MAIN, "socket: %s", strerror(errno));
@@ -348,14 +385,6 @@ int create_tcp_listener(const char *ip, int port) {
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     set_nonblocking(fd);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)port);
-    if (ip[0])
-        inet_pton(AF_INET, ip, &a.sin_addr);
-    else
-        a.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
         LOG_CRITICAL(LC_MAIN, "bind %s:%d: %s", ip[0] ? ip : "*", port, strerror(errno));
         close(fd);
