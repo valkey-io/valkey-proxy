@@ -411,40 +411,44 @@ void run_string_tests(const char *host, int port, int *pass, int *fail) {
     proxy_cmd(fd, r, sizeof(r), 4, "DELEX", "{tc:str:delex:b}k", "IFEQ", "vb");
     CHECK(strcmp(r, ":1") == 0, "DELEX slot b: key deleted (returns 1)", pass, fail);
 
-    /* ── MSETEX (multi-key SET with per-key TTL, fan-out) ───────────────── */
-    /* format: MSETEX key1 seconds1 val1 [key2 seconds2 val2 ...] */
-    /* single key first */
-    proxy_cmd(fd, r, sizeof(r), 4, "MSETEX", "{tc:str:mse:1}k", "50", "msev1probe");
-    CHECK(strcmp(r, "+OK") == 0, "MSETEX single key: returns +OK", pass, fail);
-    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse:1}k");
-    CHECK(strcmp(r, "msev1probe") == 0, "MSETEX single: value correct", pass, fail);
-
-    /* multiple keys across different slots (fanout) — different hash tags */
-    proxy_cmd(fd, r, sizeof(r), 7, "MSETEX", "{tc:str:mse:1}k", "100", "msev1", "{tc:str:mse:2}k", "100", "msev2");
-    CHECK(strcmp(r, "+OK") == 0, "MSETEX 2 keys in cross-slot: returns +OK", pass, fail);
-
-    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse:1}k");
-    CHECK(strcmp(r, "msev1") == 0, "MSETEX 2 keys in cross-slot: k1 value correct", pass, fail);
-    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse:2}k");
-    CHECK(strcmp(r, "msev2") == 0, "MSETEX 2 keys in cross-slot: k2 value correct", pass, fail);
-
-    proxy_cmd(fd, r, sizeof(r), 2, "TTL", "{tc:str:mse:1}k");
-    {
+    /* ── MSETEX (multi-key SET with a shared expiry and NX/XX) ──────────── */
+    /* MSETEX numkeys key value [key value ...] [NX|XX] [EX s|PX ms|EXAT|PXAT|KEEPTTL] */
+    proxy_cmd(fd, r, sizeof(r), 8, "MSETEX", "2", "{tc:str:mse}1", "Hello", "{tc:str:mse}2", "World", "EX", "100");
+    CHECK(strcmp(r, ":1") == 0, "MSETEX same-slot EX: returns 1", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse}1");
+    CHECK(strcmp(r, "Hello") == 0, "MSETEX same-slot: k1 value correct", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse}2");
+    CHECK(strcmp(r, "World") == 0, "MSETEX same-slot: k2 value correct", pass, fail);
+    for (int i = 1; i <= 2; i++) {
+        proxy_cmd(fd, r, sizeof(r), 2, "TTL", i == 1 ? "{tc:str:mse}1" : "{tc:str:mse}2");
         long long v = atoll(r + 1);
-        CHECK(r[0] == ':' && v > 0 && v <= 100, "MSETEX 2 keys in cross-slot: k1 TTL in (0,100]", pass, fail);
-    }
-    proxy_cmd(fd, r, sizeof(r), 2, "TTL", "{tc:str:mse:2}k");
-    {
-        long long v = atoll(r + 1);
-        CHECK(r[0] == ':' && v > 0 && v <= 100, "MSETEX 2 keys in cross-slot: k2 TTL in (0,100]", pass, fail);
+        CHECK(r[0] == ':' && v > 0 && v <= 100, "MSETEX same-slot: TTL in (0,100]", pass, fail);
     }
 
-    /* three keys across three different slots */
-    proxy_cmd(fd, r, sizeof(r), 10, "MSETEX", "{tc:str:mse:1}k", "100", "msev1b", "{tc:str:mse:2}k", "100", "msev2b",
-              "{tc:str:mse:3}k", "100", "msev3b");
-    CHECK(strcmp(r, "+OK") == 0, "MSETEX 3 keys in cross-slot: returns +OK", pass, fail);
-    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse:3}k");
-    CHECK(strcmp(r, "msev3b") == 0, "MSETEX 3 keys in cross-slot: k3 value correct", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 4, "MSETEX", "1", "{tc:str:mse}1", "plain");
+    CHECK(strcmp(r, ":1") == 0, "MSETEX single key, no options: returns 1", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "TTL", "{tc:str:mse}1");
+    CHECK(strcmp(r, ":-1") == 0, "MSETEX without expiry: TTL cleared", pass, fail);
+
+    /* NX/XX are all-or-nothing */
+    proxy_cmd(fd, r, sizeof(r), 7, "MSETEX", "2", "{tc:str:mse}1", "x", "{tc:str:mse}3", "x", "NX");
+    CHECK(strcmp(r, ":0") == 0, "MSETEX NX with an existing key: returns 0", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 7, "MSETEX", "2", "{tc:str:mse}1", "x", "{tc:str:mse}3", "x", "XX");
+    CHECK(strcmp(r, ":0") == 0, "MSETEX XX with a missing key: returns 0", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "EXISTS", "{tc:str:mse}3");
+    CHECK(strcmp(r, ":0") == 0, "MSETEX NX/XX not met: missing key not created", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "GET", "{tc:str:mse}1");
+    CHECK(strcmp(r, "plain") == 0, "MSETEX NX/XX not met: existing key unchanged", pass, fail);
+
+    /* A value that hashes elsewhere is not a key; numkeys is not one either */
+    proxy_cmd(fd, r, sizeof(r), 6, "MSETEX", "2", "{tc:str:mse}1", "{other:a}v", "{tc:str:mse}2", "{other:b}v");
+    CHECK(strcmp(r, ":1") == 0, "MSETEX: values don't take part in the slot check", pass, fail);
+
+    proxy_cmd(fd, r, sizeof(r), 8, "MSETEX", "2", "{tc:str:mse:a}k", "va", "{tc:str:mse:b}k", "vb", "EX", "100");
+    CHECK(strcmp(r, "-CROSSSLOT Keys in request don't hash to the same slot") == 0,
+          "MSETEX cross-slot: returns CROSSSLOT error", pass, fail);
+    proxy_cmd(fd, r, sizeof(r), 2, "EXISTS", "{tc:str:mse:a}k");
+    CHECK(strcmp(r, ":0") == 0, "MSETEX cross-slot: nothing written", pass, fail);
 
     proxy_cmd(fd, r, sizeof(r), 1, "FLUSHDB");
     close(fd);
