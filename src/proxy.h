@@ -310,14 +310,13 @@ struct ClientConn {
     CmdLog cmdlog; /* the command in progress, when debug logging is on */
     int in_transaction, in_subscribe;
     ClientState state;
-    char hbuf[HDR_BUF_SIZE];
+    /* hbuf views the current command in input, or its inline-to-RESP
+     * conversion. input[input_off..input_len) holds the following bytes. */
+    char input[HDR_BUF_SIZE];
+    int input_off, input_len;
+    char *hbuf, *inline_resp;
     int hbuf_len;
-    /* Pipelined input already read off the socket but belonging to commands
-     * after the current one: qbuf[qbuf_off..qbuf_len). client_read() drains
-     * it before touching the socket again, client_unread() pushes bytes back
-     * onto its front -- so hbuf/pbuf only ever hold the current command. */
-    char *qbuf;
-    int qbuf_off, qbuf_len, qbuf_cap;
+    int retry_header; /* reparse hbuf after a mux or subscription fence */
     int input_queued; /* 1 = listed in the owning Worker's input_ready[] */
     /* Multiplexed commands (see src/mux.c), oldest first: their replies are
      * appended to wbuf strictly in this order as the head completes.
@@ -326,8 +325,7 @@ struct ClientConn {
     int req_count;
     /* 1 = the command being read goes out over a POOL_SHARED connection. */
     int mux_cmd;
-    /* 1 = a non-multiplexed command is waiting (pushed back to qbuf) for
-     * every multiplexed reply before it to be written out. */
+    /* A non-multiplexed command is waiting for earlier replies to be written. */
     int mux_barrier;
     /* 1 = QUIT was answered: close the connection once its +OK (and
      * everything owed before it) is written out. */
@@ -588,9 +586,8 @@ typedef struct {
      * published, instead of waiting for it to next wake up on its own via
      * client/backend traffic. -1 until worker_thread() sets it up. */
     int wake_r, wake_w;
-    /* Clients that went back to waiting for input while qbuf still holds
-     * pipelined commands -- no epoll event will ever fire for bytes that are
-     * already in user space, so the worker loop runs these itself (see
+    /* Clients that resumed reading with pipelined commands still buffered.
+     * No epoll event reports bytes already read, so the worker runs these (see
      * client_run_buffered_input()). Sized to g_config.max_connection. */
     ClientConn **input_ready;
     int input_ready_len;
@@ -639,7 +636,7 @@ typedef struct {
 typedef struct {
     char server_ip[254]; /* IPv4 address or DNS hostname (up to 253 characters). */
     int server_port;
-    char bind_ip[64];
+    char bind_ip[254]; /* same; "*" or empty for every interface. */
     int proxy_port;
     int worker_thread_no, db;
     char unix_socket_path[256];
@@ -736,14 +733,20 @@ extern int g_tcp_fd, g_unix_fd;
 
 /* ── event mask helpers ─────────────────────────────────────────────── */
 void client_queue_buffered_input(Worker *w, ClientConn *client);
+int conn_read_pending(int fd); /* see src/tls.c */
+/* Input no readable event will report: already in the client's buffer, or
+ * decrypted and still held by OpenSSL. */
+static inline int client_input_pending(const ClientConn *client) {
+    return client->input_off < client->input_len || client->retry_header || conn_read_pending(client->fd) > 0;
+}
 static inline void fd_watch(Worker *w, int fd, int events) {
     if (fd < 0 || fd >= g_config.max_connection) return;
     w->fd_mask[fd] |= (uint8_t)events;
     el_add(w->el, fd, w->fd_mask[fd]);
     /* Every path that finishes a client command hands the client back to
-     * input via fd_watch(EL_READABLE) -- the one choke point where pipelined
-     * commands still sitting in qbuf can be picked up again. */
-    if ((events & EL_READABLE) && w->client_map[fd] && w->client_map[fd]->qbuf_len > 0)
+     * input via fd_watch(EL_READABLE) -- the one choke point where buffered
+     * commands can be picked up again. */
+    if ((events & EL_READABLE) && w->client_map[fd] && client_input_pending(w->client_map[fd]))
         client_queue_buffered_input(w, w->client_map[fd]);
 }
 static inline void fd_unwatch(Worker *w, int fd, int events) {
@@ -774,7 +777,6 @@ int create_unix_listener(const char *path);
 ssize_t conn_read(int fd, void *buf, size_t len);
 ssize_t conn_write(int fd, const void *buf, size_t len);
 int conn_close(int fd);
-int conn_read_pending(int fd);
 int backend_idle_readable_ok(int fd);
 #ifdef USE_TLS
 int tls_init(void);
@@ -814,7 +816,7 @@ static inline int backend_resp3_active_load(void) {
 }
 
 /* ── RESP protocol ──────────────────────────────────────────────────── */
-int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, const char **key_out, int *keylen_out,
+int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, int *key_off_out, int *keylen_out,
                       int *argc_out, int *total_cmd_len_out);
 int resp_response_len(const char *buf, int len);
 int resp_get_nth_arg(const char *buf, int len, int n, const char **out, int *out_len);
@@ -1037,15 +1039,14 @@ void handle_multikey_complete(Worker *w, ClientConn *client, const char *cmd);
 void handle_sub_conn_readable(Worker *w, PoolConn *conn);
 void pubsub_release_all(Worker *w, ClientConn *cl);
 void pubsub_conn_relocated(ClientConn *cl, const PoolConn *old, PoolConn *nw);
-int client_unread(ClientConn *client, const char *data, int len);
 void handle_blocking_complete(Worker *w, ClientConn *client, const char *cmd);
 /* Sends the client's buffered command (hbuf or pbuf) to node_idx over a
  * pool_type connection, or through its ACL connection, waiting for one if needed. */
 void client_dispatch_to_node(Worker *w, ClientConn *client, int node_idx, PoolType pool_type);
 void handle_pubsub_cmd(Worker *w, ClientConn *client, int cmdlen, const char *cmd, const char *key, int keylen);
 /* Before a command that doesn't go to a subscription connection: if replies
- * are still owed on one, fences it and pushes the current command (hbuf)
- * back into the input, to be read again once they are all relayed. Returns
+ * are still owed on one, fences it and retains the current header
+ * to retry once the earlier replies have been relayed. Returns
  * 1 if held (or the client closed), 0 to go on now. */
 int pubsub_hold_before_cmd(Worker *w, ClientConn *client);
 void handle_pubsub_inspect_cmd(Worker *w, ClientConn *client);

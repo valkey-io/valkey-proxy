@@ -195,9 +195,10 @@ of that command's routing decisions are based on the same layout.
 Commands typed as plain text (inline commands, like `PING` in telnet) are converted to the normal
 RESP format first. Any command can be sent this way; a line is at most 16KB.
 
-With pipelining, one read from the socket can contain several commands. Only the current command
-is kept in `hbuf`/`pbuf`; any bytes after it belong to later commands and wait in `qbuf` until their
-turn.
+With pipelining, one socket read can contain several commands. `hbuf` points to the current
+RESP command in the input buffer. A cursor marks the start of the next command. When a partial
+header starts after an earlier command and needs another socket read, the proxy first moves it
+to the front. The key offset stays valid across that move.
 
 ### 2. Deciding where the command goes (`cmd.c`)
 
@@ -392,9 +393,10 @@ The proxy follows both itself, so clients never see them (the behaviour is descr
   unknown target, or when the command isn't held whole (a non-multiplexed command over 16KB is
   streamed: `client_cmd_resendable()`), the client gets `REDIRECT_TRYAGAIN`. An orphaned request
   (its client gone) is just completed.
-- **Fan-out errors:** `fanout_agg_mget()`, `fanout_agg_lcs()` and the count for `DEL`, `EXISTS`,
-  `TOUCH`, `UNLINK` return the first failed piece's error (`fanout_first_error()`) instead of a nil,
-  an empty string or a 0 in its place.
+- **Fan-out errors:** `fanout_agg_mget()`, `fanout_agg_lcs()` and `fanout_agg_sum()` (`DEL`,
+  `EXISTS`, `TOUCH`, `UNLINK`, `DBSIZE`, `SLOWLOG LEN`, `COMMANDLOG LEN`, `PUBSUB NUMPAT`) return
+  the first failed piece's error (`fanout_first_error()`) instead of a nil, an empty string or a
+  partial count in its place.
 
 Transactions follow `-MOVED` their own way (see the next section) and don't follow `-ASK`.
 

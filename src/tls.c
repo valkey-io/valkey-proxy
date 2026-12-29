@@ -24,8 +24,9 @@
  * read-ahead OpenSSL reads one record at a time, so bytes it hasn't handed
  * back yet stay in its buffer exactly as they would have stayed in the
  * socket's, and the next edge drains both. A caller that stops reading
- * before EAGAIN gets no edge for those bytes: it must take them out with
- * conn_read_pending() (client_read() in client.c does).
+ * before EAGAIN gets no edge for those bytes: it must check
+ * conn_read_pending() before waiting (client_input_pending() in proxy.h
+ * does).
  *
  * Writes: SSL_MODE_ENABLE_PARTIAL_WRITE lets conn_write() report a short
  * count like write() (it keeps calling SSL_write() until the socket is full),

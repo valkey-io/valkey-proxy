@@ -81,6 +81,21 @@ static int one_write_pipeline(int fd) {
     return 1;
 }
 
+/* A command bigger than the proxy's input buffer and a PING, in one write:
+ * over TLS the last record holds the end of the one and all of the other,
+ * and no event announces the PING once the first is read. */
+static int big_then_ping(int fd, const char *cmd) {
+    enum { SIZE = 20000 };
+    static char buf[SIZE + 128];
+    int off = snprintf(buf, sizeof(buf), "*3\r\n$%d\r\n%s\r\n$9\r\ntc:io:big\r\n$%d\r\n", (int)strlen(cmd), cmd, SIZE);
+    memset(buf + off, 'b', SIZE);
+    off += SIZE;
+    static const char tail[] = "\r\n*1\r\n$4\r\nPING\r\n";
+    memcpy(buf + off, tail, sizeof(tail) - 1);
+    off += (int)sizeof(tail) - 1;
+    return io_send(fd, buf, (size_t)off) && next_is(fd, "+OK") && next_is(fd, "+PONG");
+}
+
 static int big_value(int fd, int size) {
     char hdr[128], l[64];
     char *v = malloc((size_t)size + 2);
@@ -224,6 +239,12 @@ void run_client_io_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== Client I/O Tests ===\n");
     int fd = io_conn(host, port);
     CHECK(fd >= 0 && one_write_pipeline(fd), "one write: 100 commands, most run one at a time", pass, fail);
+    if (fd >= 0) close(fd);
+    fd = io_conn(host, port);
+    CHECK(fd >= 0 && big_then_ping(fd, "SET"), "one write: 20KB SET (streamed), PING", pass, fail);
+    if (fd >= 0) close(fd);
+    fd = io_conn(host, port);
+    CHECK(fd >= 0 && big_then_ping(fd, "MSET"), "one write: 20KB MSET (buffered), PING", pass, fail);
     if (fd >= 0) close(fd);
     fd = io_conn(host, port);
     CHECK(fd >= 0 && big_value(fd, 20 << 20) && ping_ok(fd), "20MB value: SET, GET", pass, fail);

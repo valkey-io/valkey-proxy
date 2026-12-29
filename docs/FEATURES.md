@@ -21,7 +21,7 @@ merged into one reply (`FANOUT_CMDS` in `src/fanout.c`):
 | `MGET` `JSON.MGET` | Results reassembled in original key order |
 | `MSET` `JSON.MSET` | Broadcast write; returns `+OK` only if every node succeeds |
 | `MSETEX key seconds value [...]` | **A proxy-specific extension** (not a native Valkey command); each triplet is translated into its own `SETEX` and dispatched individually |
-| `DEL` `EXISTS` `TOUCH` `UNLINK` | Integer results summed across nodes |
+| `DEL` `EXISTS` `TOUCH` `UNLINK` | Integer results summed across nodes; fails with an error if any sub-request fails instead of returning a partial count (for write commands such as `DEL`/`TOUCH`/`UNLINK`, other shards may already have executed their piece) |
 | `LCS` | Dispatched per key pair; the proxy recomputes the LCS result itself (not a simple forward) |
 
 > `MSETNX` is **not** a fan-out command — it's a multi-key, same-slot command (all keys must
@@ -50,15 +50,15 @@ whether the target command is on the supported list and rejects it outright (wit
 anything) if it isn't.
 
 ### 3.3 Broadcast to all masters, results merged
-`DBSIZE` (summed), `KEYS` (concatenated), `SCAN` (each node's cursor is encoded into the returned
+`DBSIZE` (summed; errors if any node fails), `KEYS` (concatenated), `SCAN` (each node's cursor is encoded into the returned
 cursor value; scanning proceeds per node and results are reassembled), `FLUSHALL`/`FLUSHDB`
 (`+OK` only if every node succeeds), `PUBSUB CHANNELS` (deduplicated and
-merged), `PUBSUB NUMSUB` (per-channel counts summed), `PUBSUB NUMPAT` (summed),
+merged), `PUBSUB NUMSUB` (per-channel counts summed), `PUBSUB NUMPAT` (summed; errors if any node fails),
 `SLOWLOG GET [count]` (each node's entries merged newest first by timestamp and truncated to
 `count` — default 10, `-1` = all; entry ids are per-node and so not unique across the merged
-reply), `SLOWLOG LEN` (summed), `SLOWLOG RESET` (`+OK` only if every node succeeds), `COMMANDLOG GET <count> <type>`
+reply), `SLOWLOG LEN` (summed; errors if any node fails), `SLOWLOG RESET` (`+OK` only if every node succeeds), `COMMANDLOG GET <count> <type>`
 (merged newest first and truncated to `count`, same as `SLOWLOG GET`; `-1` = all), `COMMANDLOG LEN`
-(summed), `COMMANDLOG RESET` (`+OK` only if every node succeeds), `HOTKEYS GET` (every node's entries
+(summed; errors if any node fails), `COMMANDLOG RESET` (`+OK` only if every node succeeds), `HOTKEYS GET` (every node's entries
 merged by `qps`, highest first, and not truncated, since each node already caps its own list at its
 `hotkeys-top-k`; each entry is a `key`/`db`/`qps` map, a flat array in RESP2; needs Valkey 9.2+ backends
 with `hotkeys-top-k` above 0, otherwise empty; a key whose slot is migrating can show up once per node),
