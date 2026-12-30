@@ -17,6 +17,19 @@ The build decides about TLS, not the config. A `BUILD_TLS=yes` proxy won't start
 any `tls-*` option is set. Clients on `unix-socket` are never TLS. As on Valkey,
 clients must show a certificate signed by `tls-ca-cert-file` unless `tls-auth-clients` says otherwise.
 
+### Allocator backend
+
+The proxy's own allocations go through `src/zmalloc.c` (valkey-style `zmalloc`/`zfree`), so the allocator can be selected at build time without affecting third-party libraries (OpenSSL, Lua, ...), which keep using libc `malloc`:
+
+```bash
+make                        # libc (default)
+make MALLOC_LIB=jemalloc    # needs libjemalloc-dev / brew install jemalloc
+make MALLOC_LIB=tcmalloc    # needs libgoogle-perftools-dev / brew install gperftools
+make test-zmalloc           # allocator unit tests: semantics, alignment, accounting, no leaks
+```
+
+Accounting uses the allocator's usable-size query (no per-allocation prefix); `INFO` / `PROXY INFO` report `proxy_used_memory` (bytes) and `proxy_allocator` (active backend) in the `# Proxy` section. On platforms without a usable-size query, and in ASan builds, `proxy_used_memory` is 0. Switching `MALLOC_LIB` rebuilds all objects automatically.
+
 ### Memory-leak testing (sanitizer builds)
 
 ```bash
@@ -45,7 +58,7 @@ run-test:   PASSED
 ========================================
 ```
 
-It exits non-zero when a leak, another sanitizer error or a failed test was found.
+It exits non-zero when a leak, another sanitizer error or a failed test was found. ASan/LSan builds always use the libc backend internally (ASan intercepts libc `malloc` and cannot inspect jemalloc/tcmalloc arenas), regardless of `MALLOC_LIB`; UBSan/TSan run against the requested `MALLOC_LIB` as-is. `make sanitizer-test` prints the effective backend.
 
 To check by hand instead, run the sanitizer build as usual and stop it with `kill -TERM <pid>` or a single Ctrl+C (a second Ctrl+C exits at once, without the leak check). LeakSanitizer prints the leaks to stderr on exit, which is the log file when `log-path` is set.
 

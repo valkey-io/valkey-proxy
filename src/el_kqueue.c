@@ -8,17 +8,17 @@ typedef struct {
 } KqueueState;
 
 static int el_api_create(EventLoop *el) {
-    KqueueState *s = malloc(sizeof(*s));
+    KqueueState *s = zmalloc(sizeof(*s));
     if (!s) return -1;
-    s->evbuf = malloc(sizeof(struct kevent) * el->max_events);
+    s->evbuf = zmalloc(sizeof(struct kevent) * el->max_events);
     if (!s->evbuf) {
-        free(s);
+        zfree(s);
         return -1;
     }
     s->kqfd = kqueue();
     if (s->kqfd < 0) {
-        free(s->evbuf);
-        free(s);
+        zfree(s->evbuf);
+        zfree(s);
         return -1;
     }
     el->state = s;
@@ -28,8 +28,8 @@ static int el_api_create(EventLoop *el) {
 static void el_api_free(EventLoop *el) {
     KqueueState *s = el->state;
     close(s->kqfd);
-    free(s->evbuf);
-    free(s);
+    zfree(s->evbuf);
+    zfree(s);
 }
 
 static int el_api_add(EventLoop *el, int fd, int mask) {

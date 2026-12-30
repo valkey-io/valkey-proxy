@@ -57,7 +57,7 @@ static void pool_totals_add(PoolTotals *t, PoolStats *s, int pool_max) {
 static int db_totals_index(DbTotals **dbs, int *ndb, int db) {
     for (int i = 0; i < *ndb; i++)
         if ((*dbs)[i].db == db) return i;
-    DbTotals *tmp = realloc(*dbs, (size_t)(*ndb + 1) * sizeof(DbTotals));
+    DbTotals *tmp = zrealloc(*dbs, (size_t)(*ndb + 1) * sizeof(DbTotals));
     if (!tmp) return -1;
     *dbs = tmp;
     memset(&tmp[*ndb], 0, sizeof(DbTotals));
@@ -88,7 +88,7 @@ static int snapshot_groups(Worker *ow, GroupRef **refs, int *cap) {
             return n;
         }
         pthread_mutex_unlock(&ow->db_lock);
-        GroupRef *tmp = realloc(*refs, (size_t)n * sizeof(GroupRef));
+        GroupRef *tmp = zrealloc(*refs, (size_t)n * sizeof(GroupRef));
         if (!tmp) return -1;
         *refs = tmp;
         *cap = n;
@@ -118,9 +118,9 @@ static int collect_pool_totals(DbTotals **dbs_out, int *ndb_out) {
                     pool_totals_add(&dbs[di].t[ni][pt], &refs[gi].node_pools[ni].pools[pt].stats, g_pool_max[pt]);
         }
     }
-    free(refs);
+    zfree(refs);
     if (rc < 0) {
-        free(dbs);
+        zfree(dbs);
         return -1;
     }
     *dbs_out = dbs;
@@ -199,7 +199,7 @@ int proxy_pools_append(Worker *w, GrowBuf *g) {
     int ndb;
     if (collect_pool_totals(&dbs, &ndb) < 0) return -1;
     int rc = format_pool_totals(w, dbs, ndb, g);
-    free(dbs);
+    zfree(dbs);
     if (rc == 0) rc = format_replica_pools(w, g);
     return rc;
 }
@@ -207,13 +207,13 @@ int proxy_pools_append(Worker *w, GrowBuf *g) {
 static void handle_proxy_pools(Worker *w, ClientConn *client) {
     GrowBuf g = {0};
     if (proxy_pools_append(w, &g) < 0) {
-        free(g.buf);
+        zfree(g.buf);
         client_send_error(w, client, "oom");
         client->hbuf_len = 0;
         return;
     }
     send_bulk_reply(w, client, g.buf, g.len);
-    free(g.buf);
+    zfree(g.buf);
 }
 
 void handle_proxy_cmd(Worker *w, ClientConn *client, int cmdlen) {
