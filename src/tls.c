@@ -194,7 +194,7 @@ int tls_init(void) {
     struct rlimit lim;
     if (getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur > cap) cap = lim.rlim_cur;
     if (cap > (1 << 20)) cap = 1 << 20;
-    g_fd_ssl = calloc((size_t)cap, sizeof(*g_fd_ssl));
+    g_fd_ssl = zcalloc((size_t)cap, sizeof(*g_fd_ssl));
     if (!g_fd_ssl) {
         LOG_CRITICAL(LC_CONFIG, "TLS: out of memory");
         return -1;

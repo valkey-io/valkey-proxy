@@ -31,7 +31,7 @@ static int backend_send_hello3(Worker *w, PoolConn *conn) {
     static const char HELLO3[] = "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n";
     int len = (int)sizeof(HELLO3) - 1;
     if (conn->wbuf_cap < len) {
-        char *tmp = realloc(conn->wbuf, (size_t)len);
+        char *tmp = zrealloc(conn->wbuf, (size_t)len);
         if (!tmp) return -1;
         conn->wbuf = tmp;
         conn->wbuf_cap = len;
@@ -62,7 +62,7 @@ int resp3_start_probe(Worker *w, PoolConn *conn) {
 int resp3_defer_append(PoolConn *conn, const char *data, int len) {
     if (conn->resp3_deferred_cap - conn->resp3_deferred_len < len) {
         int nc = conn->resp3_deferred_len + len + 256;
-        char *tmp = realloc(conn->resp3_deferred_cmd, (size_t)nc);
+        char *tmp = zrealloc(conn->resp3_deferred_cmd, (size_t)nc);
         if (!tmp) return -1;
         conn->resp3_deferred_cmd = tmp;
         conn->resp3_deferred_cap = nc;
@@ -160,7 +160,7 @@ static void build_and_send_hello_reply(Worker *w, ClientConn *client) {
     }
 
     if (client->wbuf_cap < off) {
-        char *tmp = realloc(client->wbuf, (size_t)off);
+        char *tmp = zrealloc(client->wbuf, (size_t)off);
         if (!tmp) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -231,7 +231,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
                 rlen = -1;
                 break;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 rlen = -1;
                 break;
@@ -285,7 +285,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
              * release it instead of destroying it. Nothing global changes:
              * a later client's "HELLO 3" is free to probe again. */
             if (cl->wbuf_cap < rlen) {
-                char *tmp = realloc(cl->wbuf, (size_t)rlen);
+                char *tmp = zrealloc(cl->wbuf, (size_t)rlen);
                 if (!tmp) {
                     conn->rbuf_len = 0;
                     client_recover_after_backend_error(w, cl, conn, "out of memory");
@@ -341,7 +341,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
      * leaves it (see acl_route_business_cmd() in acl.c). */
     if (conn->resp3_deferred_len > 0) {
         if (conn->wbuf_cap < conn->resp3_deferred_len) {
-            char *tmp = realloc(conn->wbuf, (size_t)conn->resp3_deferred_len);
+            char *tmp = zrealloc(conn->wbuf, (size_t)conn->resp3_deferred_len);
             if (!tmp) {
                 resp3_handshake_fail(w, conn, cl, is_fanout, "out of memory");
                 return;
@@ -352,7 +352,7 @@ void handle_resp3_handshake_readable(Worker *w, PoolConn *conn) {
         memcpy(conn->wbuf, conn->resp3_deferred_cmd, (size_t)conn->resp3_deferred_len);
         conn->wbuf_len = conn->resp3_deferred_len;
         conn->wbuf_off = 0;
-        free(conn->resp3_deferred_cmd);
+        zfree(conn->resp3_deferred_cmd);
         conn->resp3_deferred_cmd = NULL;
         conn->resp3_deferred_len = conn->resp3_deferred_cap = 0;
         fd_watch(w, conn->fd, EL_WRITABLE);
@@ -423,9 +423,9 @@ static void hello_start_auth_login(Worker *w, ClientConn *client) {
         cmd = build_resp_cmd("AUTH", 4, args, arglens, 2, &len);
     }
     if (cmd && conn->wbuf_cap < len) {
-        char *tmp = realloc(conn->wbuf, (size_t)len);
+        char *tmp = zrealloc(conn->wbuf, (size_t)len);
         if (!tmp) {
-            free(cmd);
+            zfree(cmd);
             cmd = NULL;
         } else {
             conn->wbuf = tmp;
@@ -441,7 +441,7 @@ static void hello_start_auth_login(Worker *w, ClientConn *client) {
     memcpy(conn->wbuf, cmd, (size_t)len);
     conn->wbuf_len = len;
     conn->wbuf_off = 0;
-    free(cmd);
+    zfree(cmd);
 
     conn->waiting_client = client;
     conn->acl_authenticating = 1;
@@ -466,7 +466,7 @@ void handle_hello_auth_reply(Worker *w, PoolConn *conn, ClientConn *cl, int rlen
         /* Relay the real reason (WRONGPASS, NOPROTO, ...) verbatim, like a
          * failed AUTH does; nothing about the client changes. */
         if (cl->wbuf_cap < rlen) {
-            char *tmp = realloc(cl->wbuf, (size_t)rlen);
+            char *tmp = zrealloc(cl->wbuf, (size_t)rlen);
             if (!tmp) {
                 conn->rbuf_len = 0;
                 client_send_error(w, cl, "out of memory");

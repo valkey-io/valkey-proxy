@@ -14,7 +14,7 @@ static void log_if_oom(const ClientConn *client, const char *msg) {
 static int client_obuf_put(ClientConn *client, const char *data, int len) {
     if (client->obuf_cap < client->obuf_len + len) {
         int nc = client->obuf_len + len + 4096;
-        char *tmp = realloc(client->obuf, (size_t)nc);
+        char *tmp = zrealloc(client->obuf, (size_t)nc);
         if (!tmp) return -1;
         client->obuf = tmp;
         client->obuf_cap = nc;
@@ -97,7 +97,7 @@ int client_buffer_cmd(Worker *w, ClientConn *client) {
     }
     client->state = CS_BUFFERING_CMD;
     if (client->pbuf_cap < client->hbuf_len) {
-        char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+        char *tmp = zrealloc(client->pbuf, (size_t)client->hbuf_len + 4096);
         if (!tmp) {
             close_client(w, client);
             return -1;
@@ -132,7 +132,7 @@ static ssize_t client_fill_header(ClientConn *client) {
     /* Inline conversion produces a complete command. A fence retries it
      * without refilling; the next refill starts a new header. */
     if (client->inline_resp) {
-        free(client->inline_resp);
+        zfree(client->inline_resp);
         client->inline_resp = NULL;
         client->hbuf_len = 0;
     }
@@ -270,12 +270,12 @@ void close_client(Worker *w, ClientConn *client) {
     mux_client_release(client);
     client_unqueue_buffered_input(w, client);
     atomic_fetch_sub_explicit(&w->client_count, 1, memory_order_relaxed);
-    free(client->wbuf);
-    free(client->obuf);
-    free(client->pbuf);
-    free(client->inline_resp);
+    zfree(client->wbuf);
+    zfree(client->obuf);
+    zfree(client->pbuf);
+    zfree(client->inline_resp);
     conn_close(fd);
-    free(client);
+    zfree(client);
 }
 
 /* A backend connection just failed (write error, read error/EOF, garbled
@@ -348,7 +348,7 @@ int resp3_downgrade_reply(const char *buf, int len, int nil_array_depth, int pai
         int rc = (pair_transform == 1) ? resp3_flatten_pairs(*out, *out_len, &out2, &out2_len)
                                        : resp3_nest_pairs(*out, *out_len, &out2, &out2_len);
         if (rc == 0) {
-            free(*out);
+            zfree(*out);
             *out = out2;
             *out_len = out2_len;
         }
@@ -365,9 +365,9 @@ int deliver_backend_reply(Worker *w, ClientConn *cl, PoolConn *conn, const char 
             return -1;
 
         if (cl->wbuf_cap < out_len) {
-            char *tmp = realloc(cl->wbuf, (size_t)out_len);
+            char *tmp = zrealloc(cl->wbuf, (size_t)out_len);
             if (!tmp) {
-                free(out);
+                zfree(out);
                 client_send_error(w, cl, "out of memory");
                 close_client(w, cl);
                 return -2;
@@ -378,11 +378,11 @@ int deliver_backend_reply(Worker *w, ClientConn *cl, PoolConn *conn, const char 
         memcpy(cl->wbuf, out, (size_t)out_len);
         cl->wbuf_len = out_len;
         cl->wbuf_off = 0;
-        free(out);
+        zfree(out);
         return 0;
     }
     if (cl->wbuf_cap < len) {
-        char *tmp = realloc(cl->wbuf, (size_t)len);
+        char *tmp = zrealloc(cl->wbuf, (size_t)len);
         if (!tmp) {
             client_send_error(w, cl, "out of memory");
             close_client(w, cl);
@@ -460,7 +460,7 @@ void resume_client_after_conn(Worker *w, ClientConn *client, PoolConn *conn) {
     static const char ASKING[] = "*1\r\n$6\r\nASKING\r\n";
     int ask_len = client->asking_next ? (int)sizeof(ASKING) - 1 : 0;
     if (conn->wbuf_cap < ask_len + src_len) {
-        char *tmp = realloc(conn->wbuf, (size_t)(ask_len + src_len));
+        char *tmp = zrealloc(conn->wbuf, (size_t)(ask_len + src_len));
         if (!tmp) {
             client_send_error(w, client, "out of memory");
             close_client(w, client);
@@ -637,7 +637,7 @@ void handle_backend_readable(Worker *w, PoolConn *conn) {
                 client_recover_after_backend_error(w, cl, conn, "response too large");
                 return;
             }
-            char *tmp = realloc(conn->rbuf, (size_t)nc);
+            char *tmp = zrealloc(conn->rbuf, (size_t)nc);
             if (!tmp) {
                 client_recover_after_backend_error(w, cl, conn, "out of memory");
                 return;
@@ -796,7 +796,7 @@ static void client_quit(Worker *w, ClientConn *client, int argc, int total_cmd_l
     client->last_interaction = time(NULL);
     record_last_cmd(client, "QUIT", "", 0);
     if (client->wbuf_cap < (int)sizeof(OK) - 1) {
-        char *tmp = realloc(client->wbuf, sizeof(OK));
+        char *tmp = zrealloc(client->wbuf, sizeof(OK));
         if (!tmp) {
             close_client(w, client);
             return;
@@ -919,7 +919,7 @@ static int client_inline_to_resp(Worker *w, ClientConn *client) {
     int resp_len;
     char *resp = build_resp_cmd(argv[0], argl[0], argv + 1, argl + 1, argc - 1, &resp_len);
     if (!resp || resp_len > HDR_BUF_SIZE) {
-        free(resp);
+        zfree(resp);
         client_send_error(w, client, resp ? "command header too large" : "out of memory");
         close_client(w, client);
         return -1;
@@ -1035,7 +1035,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
             int want = (int)(client->cmd_remaining < 65536 ? client->cmd_remaining : 65536);
             if (conn->wbuf_cap < conn->wbuf_len + want) {
                 int nc = conn->wbuf_len + conn->wbuf_len / 2 + want + 4096;
-                char *tmp = realloc(conn->wbuf, (size_t)nc);
+                char *tmp = zrealloc(conn->wbuf, (size_t)nc);
                 if (!tmp) {
                     close_client(w, client);
                     return;
@@ -1085,7 +1085,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
             if (client->pbuf_cap - client->pbuf_len < 4096 && client->pbuf_cap < max_payload) {
                 long long grown = client->pbuf_cap ? (long long)client->pbuf_cap * 2 : 4096;
                 int nc = grown > max_payload ? max_payload : (int)grown;
-                char *tmp = realloc(client->pbuf, (size_t)nc);
+                char *tmp = zrealloc(client->pbuf, (size_t)nc);
                 if (!tmp) {
                     close_client(w, client);
                     return;
@@ -1300,7 +1300,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
          * MULTI_KEY/BLOCKING commands before handling it. */
         client->state = CS_BUFFERING_CMD;
         if (client->pbuf_cap < client->hbuf_len) {
-            char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+            char *tmp = zrealloc(client->pbuf, (size_t)client->hbuf_len + 4096);
             if (!tmp) {
                 close_client(w, client);
                 return;
@@ -1428,7 +1428,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
     } else if (cls == CMD_CLASS_MULTI_KEY) {
         client->state = CS_BUFFERING_CMD;
         if (client->pbuf_cap < client->hbuf_len) {
-            char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+            char *tmp = zrealloc(client->pbuf, (size_t)client->hbuf_len + 4096);
             if (!tmp) {
                 close_client(w, client);
                 return;
@@ -1445,7 +1445,7 @@ static void client_process_input(Worker *w, ClientConn *client) {
     } else if (cls == CMD_CLASS_BLOCKING && strcmp(cmd, "WAIT") != 0 && strcmp(cmd, "WAITAOF") != 0) {
         client->state = CS_BUFFERING_CMD;
         if (client->pbuf_cap < client->hbuf_len) {
-            char *tmp = realloc(client->pbuf, (size_t)client->hbuf_len + 4096);
+            char *tmp = zrealloc(client->pbuf, (size_t)client->hbuf_len + 4096);
             if (!tmp) {
                 close_client(w, client);
                 return;

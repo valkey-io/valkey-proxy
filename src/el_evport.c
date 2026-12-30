@@ -9,21 +9,21 @@ typedef struct {
 } EvportState;
 
 static int el_api_create(EventLoop *el) {
-    EvportState *s = calloc(1, sizeof(*s));
+    EvportState *s = zcalloc(1, sizeof(*s));
     if (!s) return -1;
-    s->evbuf = malloc(sizeof(port_event_t) * el->max_events);
-    s->masks = calloc(FD_SETSIZE, sizeof(int));
+    s->evbuf = zmalloc(sizeof(port_event_t) * el->max_events);
+    s->masks = zcalloc(FD_SETSIZE, sizeof(int));
     if (!s->evbuf || !s->masks) {
-        free(s->evbuf);
-        free(s->masks);
-        free(s);
+        zfree(s->evbuf);
+        zfree(s->masks);
+        zfree(s);
         return -1;
     }
     s->portfd = port_create();
     if (s->portfd < 0) {
-        free(s->evbuf);
-        free(s->masks);
-        free(s);
+        zfree(s->evbuf);
+        zfree(s->masks);
+        zfree(s);
         return -1;
     }
     el->state = s;
@@ -33,9 +33,9 @@ static int el_api_create(EventLoop *el) {
 static void el_api_free(EventLoop *el) {
     EvportState *s = el->state;
     close(s->portfd);
-    free(s->evbuf);
-    free(s->masks);
-    free(s);
+    zfree(s->evbuf);
+    zfree(s->masks);
+    zfree(s);
 }
 
 static int el_api_add(EventLoop *el, int fd, int mask) {

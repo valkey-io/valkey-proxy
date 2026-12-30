@@ -7,7 +7,7 @@ typedef struct {
 } SelectState;
 
 static int el_api_create(EventLoop *el) {
-    SelectState *s = calloc(1, sizeof(*s));
+    SelectState *s = zcalloc(1, sizeof(*s));
     if (!s) return -1;
     s->maxfd = -1;
     el->state = s;
@@ -15,7 +15,7 @@ static int el_api_create(EventLoop *el) {
 }
 
 static void el_api_free(EventLoop *el) {
-    free(el->state);
+    zfree(el->state);
 }
 
 static int el_api_add(EventLoop *el, int fd, int mask) {
