@@ -304,14 +304,8 @@ static int pool_enqueue_waiter(ConnPool *p, ClientConn *client) {
 static void pool_fail_waiter(Worker *w, ConnPool *p, ClientConn *client, const char *msg) {
     stat_add(&p->stats.wait_failed, 1);
     if (p->type == POOL_TRANSACTION) txn_cmd_failed(w, client);
-    client_send_error(w, client, msg);
-    client->pending_conn = NULL;
-    client->hbuf_len = 0;
-    client->pbuf_len = 0;
-    client->using_pbuf = 0;
     client->waiting_pool = NULL;
-    client->state = CS_READING_HDR;
-    fd_watch(w, client->fd, EL_READABLE);
+    client_reject_error(w, client, msg);
 }
 
 /* Parks client, which found no free connection in p, until one is released

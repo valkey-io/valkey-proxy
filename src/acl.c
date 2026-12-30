@@ -56,13 +56,8 @@ static void acl_reply_ok(Worker *w, ClientConn *client) {
 }
 
 static void acl_soft_fail(Worker *w, ClientConn *client, const char *msg) {
-    client_send_error(w, client, msg);
     client->waiting_admin_check = 0;
-    client->pbuf_len = 0;
-    client->hbuf_len = 0;
-    client->using_pbuf = 0;
-    client->state = CS_READING_HDR;
-    fd_watch(w, client->fd, EL_READABLE);
+    client_reject_error(w, client, msg);
 }
 
 static void acl_conn_drop(Worker *w, PoolConn **slot) {
@@ -265,6 +260,7 @@ void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why) {
 /* Top-level AUTH command: client->pbuf/pbuf_len holds the fully-buffered
  * "AUTH [user] pass" command. */
 void handle_auth_cmd(Worker *w, ClientConn *client) {
+    client->using_pbuf = 1;
     const char *args[8];
     int arglens[8];
     int nargs = resp_extract_all_args(client->pbuf, client->pbuf_len, args, arglens, 8);
