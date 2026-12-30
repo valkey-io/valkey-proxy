@@ -56,13 +56,8 @@ static void acl_reply_ok(Worker *w, ClientConn *client) {
 }
 
 static void acl_soft_fail(Worker *w, ClientConn *client, const char *msg) {
-    client_send_error(w, client, msg);
     client->waiting_admin_check = 0;
-    client->pbuf_len = 0;
-    client->hbuf_len = 0;
-    client->using_pbuf = 0;
-    client->state = CS_READING_HDR;
-    fd_watch(w, client->fd, EL_READABLE);
+    client_reject_error(w, client, msg);
 }
 
 static void acl_conn_drop(Worker *w, PoolConn **slot) {
@@ -129,7 +124,7 @@ static int acl_conn_open(Worker *w, ClientConn *client, ConnPool *p, PoolConn **
     conn->acl_authenticating = 1;
     conn->acl_is_login_probe = 0;
     *acl_conn_slot(client, p) = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     fd_watch(w, conn->fd, EL_WRITABLE);
     *out = conn;
     return 0;
@@ -265,6 +260,7 @@ void acl_fanout_conn_fail(Worker *w, PoolConn *conn, const char *why) {
 /* Top-level AUTH command: client->pbuf/pbuf_len holds the fully-buffered
  * "AUTH [user] pass" command. */
 void handle_auth_cmd(Worker *w, ClientConn *client) {
+    client->using_pbuf = 1;
     const char *args[8];
     int arglens[8];
     int nargs = resp_extract_all_args(client->pbuf, client->pbuf_len, args, arglens, 8);
@@ -366,7 +362,7 @@ void handle_auth_cmd(Worker *w, ClientConn *client) {
     conn->acl_authenticating = 1;
     conn->acl_is_login_probe = 1;
     client->acl_conns[ni] = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
 
     client->pbuf_len = 0;
     client->hbuf_len = 0;
@@ -450,9 +446,7 @@ static void acl_forward_to_one_node(Worker *w, ClientConn *client) {
     PoolConn *conn = pool_acquire_nb(w, pool);
     if (!conn) {
         client->node_idx = ni;
-        client->state = CS_WAITING_CONN;
-        fd_unwatch(w, client->fd, EL_READABLE);
-        pool_enqueue_waiter(pool, client);
+        pool_wait_or_fail(w, pool, client);
         return;
     }
     conn->waiting_client = client;

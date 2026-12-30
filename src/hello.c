@@ -40,7 +40,7 @@ static int backend_send_hello3(Worker *w, PoolConn *conn) {
     conn->wbuf_len = len;
     conn->wbuf_off = 0;
     conn->resp3_handshake = 1;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     fd_watch(w, conn->fd, EL_WRITABLE);
     return 0;
 }
@@ -449,7 +449,7 @@ static void hello_start_auth_login(Worker *w, ClientConn *client) {
     conn->acl_hello_login = 1;
     conn->acl_hello_resp3 = (ver == 3);
     client->hello_auth_conn = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
 
     client->hbuf_len = 0;
     client->state = CS_WAITING_RESP;
@@ -642,7 +642,7 @@ void handle_hello_cmd(Worker *w, ClientConn *client, int cmdlen) {
     }
     conn->waiting_client = client;
     client->pending_conn = conn;
-    if (conn->fd >= 0 && conn->fd < g_config.max_connection) w->backend_map[conn->fd] = conn;
+    if (conn->fd >= 0) w->backend_map[conn->fd] = conn;
     /* The held-back state is committed by handle_resp3_handshake_readable()
      * only if the probe succeeds. */
     if (resp3_start_probe(w, conn) < 0) {
